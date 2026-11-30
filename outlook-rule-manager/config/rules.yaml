@@ -11,13 +11,13 @@ folders:
   Executive_Board:
     - Directors:
         - ceo@company.com
-  Engineering_Team:
     - Omron_Unit:
         - coo@company.com
         - lead.scada@company.com
         - sales@vendor.com
         - '@mitsubishi.com'
         - '@omron.com'
+  Engineering_Team:
     - SCADA_Part:
         - PLC_Unit:
             - eng1@company.com
