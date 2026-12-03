@@ -33,10 +33,22 @@ class Step:
     drag_start: Optional[Tuple[int, int]] = None  # (x, y) start point of drag
     drag_end: Optional[Tuple[int, int]] = None    # (x, y) release point of drag
 
+    # Positions inside the screenshot (not on the desktop), used to redraw annotations.
+    # cursor_x/cursor_y are desktop coordinates and only match the image on a primary
+    # monitor at (0, 0) with full-monitor capture.
+    image_cursor: Optional[Tuple[int, int]] = None
+    image_drag_start: Optional[Tuple[int, int]] = None
+    image_drag_end: Optional[Tuple[int, int]] = None
+
     # SOP Section / Chapter markers
     is_section_header: bool = False
     section_title: Optional[str] = None
     section_description: Optional[str] = None
+
+    # Privacy: set once the screenshot has been blurred, redacted or cropped in the editor.
+    # The raw capture, the pre-click "before" frame and the focus zoom crop are all taken
+    # from the unedited screen, so they must never be shown or exported for such a step.
+    redacted: bool = False
 
     # Conditional / Branching Workflow (Yes/No Decision Point)
     is_decision_point: bool = False
@@ -128,7 +140,9 @@ class Step:
         self.image_before_bytes = None
 
     def get_focus_crop_bytes(self) -> Optional[bytes]:
-        """Get focus zoom cropped image bytes."""
+        """Get focus zoom cropped image bytes (never for a redacted step)."""
+        if self.redacted:
+            return None
         if self.focus_crop_bytes is not None:
             return self.focus_crop_bytes
         if self.spool_focus_crop_path and os.path.exists(self.spool_focus_crop_path):
@@ -140,7 +154,9 @@ class Step:
         return None
 
     def get_before_bytes(self) -> Optional[bytes]:
-        """Get pre-action (before) image bytes if available."""
+        """Get pre-action (before) image bytes if available (never for a redacted step)."""
+        if self.redacted:
+            return None
         if self.image_before_bytes is not None:
             return self.image_before_bytes
         if self.spool_before_path and os.path.exists(self.spool_before_path):
@@ -288,6 +304,9 @@ class Step:
             "cursor_y": self.cursor_y,
             "drag_start": self.drag_start,
             "drag_end": self.drag_end,
+            "image_cursor": self.image_cursor,
+            "image_drag_start": self.image_drag_start,
+            "image_drag_end": self.image_drag_end,
             "highlight_rect": self.highlight_rect,
             "user_comment": self.user_comment,
             "typed_text": self.typed_text,
@@ -295,6 +314,7 @@ class Step:
             "is_section_header": self.is_section_header,
             "section_title": self.section_title,
             "section_description": self.section_description,
+            "redacted": self.redacted,
             "is_decision_point": self.is_decision_point,
             "condition_question": self.condition_question,
             "yes_branch_text": self.yes_branch_text,
@@ -325,6 +345,14 @@ class Step:
         elif not isinstance(ts, datetime):
             ts = datetime.now()
 
+        if "image_cursor" in data:
+            image_cursor = tuple(data["image_cursor"]) if data.get("image_cursor") else None
+        elif data.get("cursor_x") is not None and data.get("cursor_y") is not None:
+            # Sessions saved before image_cursor existed: desktop coordinates are the best guess
+            image_cursor = (data["cursor_x"], data["cursor_y"])
+        else:
+            image_cursor = None
+
         return cls(
             step_id=data.get("step_id", 1),
             timestamp=ts,
@@ -340,6 +368,9 @@ class Step:
             cursor_y=data.get("cursor_y"),
             drag_start=tuple(data["drag_start"]) if data.get("drag_start") else None,
             drag_end=tuple(data["drag_end"]) if data.get("drag_end") else None,
+            image_cursor=image_cursor,
+            image_drag_start=tuple(data["image_drag_start"]) if data.get("image_drag_start") else None,
+            image_drag_end=tuple(data["image_drag_end"]) if data.get("image_drag_end") else None,
             highlight_rect=tuple(data["highlight_rect"]) if data.get("highlight_rect") else None,
             user_comment=data.get("user_comment"),
             typed_text=data.get("typed_text"),
@@ -347,6 +378,7 @@ class Step:
             is_section_header=data.get("is_section_header", False),
             section_title=data.get("section_title"),
             section_description=data.get("section_description"),
+            redacted=bool(data.get("redacted", False)),
             is_decision_point=data.get("is_decision_point", False),
             condition_question=data.get("condition_question"),
             yes_branch_text=data.get("yes_branch_text"),

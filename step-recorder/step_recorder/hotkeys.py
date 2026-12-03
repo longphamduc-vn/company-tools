@@ -5,7 +5,7 @@ Enables hands-free recording control while interacting with external application
 
 import sys
 import threading
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Set, Tuple
 from pynput import keyboard
 
 
@@ -30,6 +30,27 @@ class GlobalHotkeyManager:
 
         self._hotkeys_listener: Optional[keyboard.GlobalHotKeys] = None
         self._running = False
+
+    def reserved_keys(self) -> Tuple[Set[str], Set[str]]:
+        """
+        Keys this manager uses, as (function key names, Ctrl+Alt letters).
+        The recorder skips them so pressing a hotkey is not recorded as a step.
+        """
+        fkeys: Set[str] = set()
+        chars: Set[str] = set()
+        for callback, fkey, char in (
+            (self.on_start_stop, "f7", "s"),
+            (self.on_pause_resume, "f8", "p"),
+            (self.on_comment, "f9", "c"),
+            (self.on_mark_section, "f10", "m"),
+            (self.on_open_review, "f11", "r"),
+            (self.on_open_saved, None, "o"),
+        ):
+            if callback:
+                if fkey:
+                    fkeys.add(fkey)
+                chars.add(char)
+        return fkeys, chars
 
     def start(self) -> bool:
         """Start global hotkeys listener in background thread."""

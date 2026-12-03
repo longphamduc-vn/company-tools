@@ -206,6 +206,59 @@ def _inspect_element_via_uia(cx: int, cy: int) -> Optional[dict]:
         return None
 
 
+def is_focused_element_password() -> bool:
+    """
+    Return True if the element that currently has keyboard focus is a password field.
+
+    Typing goes to the focused element, not to whatever is under the mouse cursor,
+    so this is the check that decides whether typed text must be masked.
+    Returns False when it cannot be determined (non-Windows, UIA unavailable).
+    """
+    if sys.platform != "win32":
+        return False
+
+    # Option A: external uiautomation package if installed
+    try:
+        import uiautomation as auto
+        ctrl = auto.GetFocusedControl()
+        if ctrl is not None:
+            return bool(getattr(ctrl, "IsPassword", False))
+    except Exception:
+        pass
+
+    # Option B: native IUIAutomation::GetFocusedElement (vtable index 8)
+    try:
+        import ctypes
+        from ctypes import c_void_p, c_int, POINTER, byref, WINFUNCTYPE, HRESULT
+
+        p_uia = _get_uia_instance()
+        if not p_uia:
+            return False
+
+        vtbl = ctypes.cast(p_uia, POINTER(POINTER(c_void_p))).contents
+        fn_get_focused = WINFUNCTYPE(HRESULT, c_void_p, POINTER(c_void_p))(vtbl[8])
+        p_elem = c_void_p()
+        if fn_get_focused(p_uia, byref(p_elem)) != 0 or not p_elem.value:
+            return False
+
+        elem_vtbl = ctypes.cast(p_elem, POINTER(POINTER(c_void_p))).contents
+        try:
+            # IUIAutomationElement::get_CurrentIsPassword (vtable index 35)
+            fn_get_is_pwd = WINFUNCTYPE(HRESULT, c_void_p, POINTER(c_int))(elem_vtbl[35])
+            is_pwd_val = c_int(0)
+            if fn_get_is_pwd(p_elem, byref(is_pwd_val)) == 0:
+                return bool(is_pwd_val.value)
+            return False
+        finally:
+            try:
+                fn_release = WINFUNCTYPE(ctypes.c_ulong, c_void_p)(elem_vtbl[2])
+                fn_release(p_elem)
+            except Exception:
+                pass
+    except Exception:
+        return False
+
+
 def get_active_window_info(cursor_pos: Optional[Tuple[int, int]] = None) -> WindowDetails:
     """
     Returns WindowDetails containing window_title, process_name, pid, ui_control, bounds.

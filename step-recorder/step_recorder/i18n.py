@@ -815,8 +815,11 @@ class I18nManager:
         return cls._current_lang
 
     @classmethod
-    def t(cls, key: str, **kwargs: Any) -> str:
-        """Lookup localized string by key with fallback and string formatting."""
+    def t(cls, key: str, /, **kwargs: Any) -> str:
+        """
+        Lookup localized string by key with fallback and string formatting.
+        `key` is positional-only so templates may use a {key} placeholder (action_key_press).
+        """
         item = TRANSLATIONS.get(key)
         if not item:
             return key
@@ -830,7 +833,7 @@ class I18nManager:
 
 
 # Convenient top-level helper function
-def t(key: str, **kwargs: Any) -> str:
+def t(key: str, /, **kwargs: Any) -> str:
     """Convenient alias for I18nManager.t."""
     return I18nManager.t(key, **kwargs)
 

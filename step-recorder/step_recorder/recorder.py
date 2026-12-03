@@ -11,6 +11,7 @@ import tempfile
 import threading
 import queue
 import platform
+import functools
 from datetime import datetime
 from typing import Optional, List, Callable, Tuple, Set, Any
 from PIL import Image
@@ -21,7 +22,7 @@ from .models import Step, SessionMetadata
 from .config import RecorderConfig
 from .capture import ScreenCapture
 from .annotator import annotate_screenshot, has_ui_changed, draw_drag_arrow, generate_focus_crop
-from .window_info import get_active_window_info
+from .window_info import get_active_window_info, is_focused_element_password
 from .i18n import t, I18nManager
 
 
@@ -36,6 +37,39 @@ def safe_print(msg: str) -> None:
             print(clean_msg)
         except Exception:
             pass
+
+
+# Spool folders older than this are leftovers from sessions that never closed cleanly
+STALE_SPOOL_MAX_AGE_SECONDS = 3 * 24 * 3600
+
+_MODIFIER_KEYS = {
+    "ctrl": "ctrl", "ctrl_l": "ctrl", "ctrl_r": "ctrl",
+    "alt": "alt", "alt_l": "alt", "alt_r": "alt", "alt_gr": "altgr",
+    "shift": "shift", "shift_l": "shift", "shift_r": "shift",
+    "cmd": "cmd", "cmd_l": "cmd", "cmd_r": "cmd",
+}
+
+
+def _key_letter(key) -> Optional[str]:
+    """Base letter/digit of a key, even when Ctrl turns its char into a control code."""
+    vk = getattr(key, "vk", None)
+    if vk is not None and (0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A or 0x61 <= vk <= 0x7A):
+        return chr(vk).lower()
+    ch = getattr(key, "char", None)
+    if ch and ch.isprintable():
+        return ch.lower()
+    return None
+
+
+class _TypingContext:
+    """Window details and pre-typing snapshot for one typing burst, gathered off the input hook."""
+
+    def __init__(self, cursor_pos: Optional[Tuple[int, int]]):
+        self.cursor_pos = cursor_pos
+        self.win_details: Any = None
+        self.snapshot: Optional[Image.Image] = None
+        self.is_password = False
+        self.ready = threading.Event()
 
 
 class RecordingEngine:
@@ -84,6 +118,20 @@ class RecordingEngine:
 
         # Tiered Storage & L2 Disk Spooling
         self._spool_dir: Optional[str] = None
+        # Every spool folder this engine created. Steps of an earlier session (e.g. still open
+        # in the editor) keep reading from theirs, so all are removed together on close().
+        self._spool_dirs: List[str] = []
+
+        # After stop_recording() has drained in-flight work, late events must not add steps
+        self._accept_pending_steps = False
+
+        # Typing context for the current keystroke burst (filled in a background thread)
+        self._typing_ctx: Optional[_TypingContext] = None
+
+        # Keyboard modifiers currently held, and app hotkeys that must not be recorded as steps
+        self._held_modifiers: Set[str] = set()
+        self._suppressed_keys: Set[str] = set()
+        self._suppressed_ctrl_alt_chars: Set[str] = set()
 
         # Tracking active asynchronous background tasks (clicks, drag, typing flush)
         self._active_async_tasks = 0
@@ -122,7 +170,12 @@ class RecordingEngine:
     def _reserve_step_id(self) -> Optional[int]:
         """Atomically reserve the next monotonic step_id if within max_steps."""
         with self._lock:
-            if self.state not in ("recording", "stopped"):
+            # "paused"/"stopped" still accept work that began while recording (a click waiting
+            # for its result shot, typing flushed by the pause); new events are gated by the
+            # listeners, which only act while recording.
+            if self.state not in ("recording", "paused", "stopped"):
+                return None
+            if self.state == "stopped" and not self._accept_pending_steps:
                 return None
             if self._step_counter >= self.config.max_steps:
                 return None
@@ -267,6 +320,9 @@ class RecordingEngine:
             cursor_y=cursor_y,
             drag_start=drag_start,
             drag_end=drag_end,
+            image_cursor=rel_cursor,
+            image_drag_start=drag_start_rel,
+            image_drag_end=drag_end_rel,
             highlight_rect=highlight_rect,
             typed_text=typed_text,
             user_comment=user_comment,
@@ -286,8 +342,13 @@ class RecordingEngine:
             image_mime_type=mime
         )
 
+        # Steps can finish out of order (a click waits for its result shot while a later key
+        # press is processed), so insert by step_id to keep the list in event order.
         with self._lock:
-            self.steps.append(step)
+            idx = len(self.steps)
+            while idx > 0 and self.steps[idx - 1].step_id > step_id:
+                idx -= 1
+            self.steps.insert(idx, step)
 
         tag_str = f" ({log_tag})" if log_tag else ""
         safe_print(f"[StepRecorder] Step #{step_id}{tag_str}: {description}")
@@ -347,13 +408,35 @@ class RecordingEngine:
             return (None, None, None, None, None, raw_bytes, ann_bytes, thumb_bytes, bef_bytes, crop_bytes, mime_type)
 
     def cleanup_spool(self, force: bool = False) -> None:
-        """Clean up temporary disk spool directory."""
-        if self._spool_dir and os.path.exists(self._spool_dir):
+        """Remove every temporary disk spool directory this engine created."""
+        dirs = list(self._spool_dirs)
+        if self._spool_dir and self._spool_dir not in dirs:
+            dirs.append(self._spool_dir)
+        for d in dirs:
             try:
-                shutil.rmtree(self._spool_dir, ignore_errors=True)
-                self._spool_dir = None
+                if os.path.exists(d):
+                    shutil.rmtree(d, ignore_errors=True)
             except Exception as e:
                 safe_print(f"[StepRecorder] Warning cleaning spool dir: {e}")
+        self._spool_dirs = []
+        self._spool_dir = None
+
+    @staticmethod
+    def _sweep_stale_spools(base_dir: str) -> None:
+        """Delete spool folders left behind by sessions that crashed or were never closed."""
+        try:
+            now = time.time()
+            for name in os.listdir(base_dir):
+                if not name.startswith("steprec_spool_"):
+                    continue
+                path = os.path.join(base_dir, name)
+                try:
+                    if os.path.isdir(path) and now - os.path.getmtime(path) > STALE_SPOOL_MAX_AGE_SECONDS:
+                        shutil.rmtree(path, ignore_errors=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def close(self) -> None:
         """Release capture driver, drain worker queue, and clean up temporary spool resources."""
@@ -397,6 +480,12 @@ class RecordingEngine:
         self._apps_used.clear()
         self._click_counter = 0
         self._step_counter = 0
+        self._accept_pending_steps = True
+        self._last_screen_for_timer = None
+        self._held_modifiers.clear()
+        with self._text_buffer_lock:
+            self._text_buffer.clear()
+            self._typing_ctx = None
 
         # Reset and start the sequential processing worker
         while not self._event_queue.empty():
@@ -417,8 +506,11 @@ class RecordingEngine:
         session_id = datetime.now().strftime("rec_%Y%m%d_%H%M%S")
         if getattr(self.config, "enable_disk_spooling", True):
             base_dir = self.config.disk_spool_dir or tempfile.gettempdir()
+            self._sweep_stale_spools(base_dir)
             self._spool_dir = os.path.join(base_dir, f"steprec_spool_{session_id}_{os.getpid()}")
             os.makedirs(self._spool_dir, exist_ok=True)
+            if self._spool_dir not in self._spool_dirs:
+                self._spool_dirs.append(self._spool_dir)
         else:
             self._spool_dir = None
 
@@ -463,6 +555,7 @@ class RecordingEngine:
 
             # Ensure all queued frames are fully processed and saved before returning
             self.drain_queue(timeout=10.0)
+            self._accept_pending_steps = False
             self._worker_stop_event.set()
             if self._worker_thread and self._worker_thread.is_alive():
                 self._worker_thread.join(timeout=2.0)
@@ -553,9 +646,11 @@ class RecordingEngine:
 
             typed_str = "".join(self._text_buffer).strip()
             self._text_buffer.clear()
+            typing_ctx = self._typing_ctx
             win_details = self._typing_win_details
-            cursor_pos = self._typing_cursor_pos
+            cursor_pos = typing_ctx.cursor_pos if typing_ctx else self._typing_cursor_pos
             early_snapshot = self._typing_early_snapshot
+            self._typing_ctx = None
             self._typing_win_details = None
             self._typing_cursor_pos = None
             self._typing_early_snapshot = None
@@ -563,19 +658,39 @@ class RecordingEngine:
         if not typed_str:
             return
 
-        if self.state not in ("recording", "stopped"):
+        # Text typed while recording is kept even if it is flushed by a pause or a stop
+        if self.state == "idle":
             return
 
         if sync or (self._worker_thread is None or not self._worker_thread.is_alive()):
-            self._process_type_text_step(typed_str, trigger_key, win_details, cursor_pos, early_snapshot=early_snapshot, sync=True)
+            self._process_type_text_step(typed_str, trigger_key, win_details, cursor_pos, early_snapshot=early_snapshot, sync=True, typing_ctx=typing_ctx)
         else:
             self._async_task_started()
             def _runner():
                 try:
-                    self._process_type_text_step(typed_str, trigger_key, win_details, cursor_pos, early_snapshot=early_snapshot, sync=False)
+                    self._process_type_text_step(typed_str, trigger_key, win_details, cursor_pos, early_snapshot=early_snapshot, sync=False, typing_ctx=typing_ctx)
                 finally:
                     self._async_task_done()
             threading.Thread(target=_runner, daemon=True).start()
+
+    def _fill_typing_context(self, ctx: _TypingContext) -> None:
+        """Gather window details, password state and the pre-typing snapshot off the input hook."""
+        try:
+            ctx.win_details = get_active_window_info(cursor_pos=ctx.cursor_pos)
+            ctx.is_password = bool(getattr(ctx.win_details, "is_password", False)) or is_focused_element_password()
+            try:
+                ctx.snapshot, _, _ = self.capture.capture_for_event(
+                    cursor_pos=ctx.cursor_pos,
+                    window_rect=ctx.win_details.window_rect if ctx.win_details else None,
+                    scope=getattr(self.config, "capture_scope", "cursor_monitor"),
+                    padding=getattr(self.config, "active_window_padding", 24)
+                )
+            except Exception:
+                ctx.snapshot = None
+        except Exception as e:
+            safe_print(f"[StepRecorder] Error preparing typing context: {e}")
+        finally:
+            ctx.ready.set()
 
     def _process_type_text_step(
         self,
@@ -584,14 +699,23 @@ class RecordingEngine:
         win_details: Optional[Any],
         cursor_pos: Optional[Tuple[int, int]],
         early_snapshot: Optional[Image.Image] = None,
-        sync: bool = False
+        sync: bool = False,
+        typing_ctx: Optional[_TypingContext] = None
     ) -> None:
         """Create and record an aggregated type_text step."""
         try:
+            ctx_pwd = False
+            if typing_ctx is not None:
+                typing_ctx.ready.wait(timeout=3.0)
+                win_details = typing_ctx.win_details or win_details
+                early_snapshot = typing_ctx.snapshot if typing_ctx.snapshot is not None else early_snapshot
+                ctx_pwd = typing_ctx.is_password
             if not win_details:
                 win_details = get_active_window_info(cursor_pos)
 
-            is_pwd = getattr(win_details, "is_password", False)
+            # Mask if either the field focused when typing began or the one focused now is a password
+            # field. The control under the mouse cursor is not a reliable signal for keyboard input.
+            is_pwd = ctx_pwd or getattr(win_details, "is_password", False) or is_focused_element_password()
             display_text = "••••••••" if is_pwd else typed_str
 
             step_id = self._reserve_step_id()
@@ -657,7 +781,8 @@ class RecordingEngine:
 
         if self.config.capture_keys:
             self._keyboard_listener = keyboard.Listener(
-                on_press=self._on_key_press
+                on_press=self._on_key_press,
+                on_release=self._on_key_release
             )
             self._keyboard_listener.daemon = True
             self._keyboard_listener.start()
@@ -906,17 +1031,20 @@ class RecordingEngine:
         self._enqueue_or_execute(task, sync=False)
 
     def _start_interval_timer(self) -> None:
-        """Start background interval timer capture thread."""
+        """Start background interval timer capture thread (keeps running across pause/resume)."""
         interval = getattr(self.config, "interval_capture_seconds", 0)
         if interval <= 0:
             return
-        self._interval_stop_event.clear()
+        # Each timer thread owns its stop event, so a thread from a previous session that is
+        # still waiting can never be revived by the next start_recording().
+        stop_evt = threading.Event()
+        self._interval_stop_event = stop_evt
+        self._last_screen_for_timer = None
 
         def _loop():
-            while not self._interval_stop_event.is_set() and self.state == "recording":
-                time.sleep(interval)
-                if self.state != "recording" or self._interval_stop_event.is_set():
-                    break
+            while not stop_evt.wait(interval):
+                if self.state != "recording":
+                    continue  # paused: skip this tick, resume capturing after resume_recording()
                 try:
                     win_details = get_active_window_info()
                     raw_img, mon_left, mon_top = self.capture.capture_for_event(
@@ -929,10 +1057,11 @@ class RecordingEngine:
 
                     step_id = self._reserve_step_id()
                     if step_id is None:
-                        break
+                        continue
 
                     desc = t("action_timer_capture", window=win_details.title)
-                    task = lambda: self._commit_step(
+                    task = functools.partial(
+                        self._commit_step,
                         step_id=step_id,
                         action_type="timer_capture",
                         description=desc,
@@ -1047,16 +1176,29 @@ class RecordingEngine:
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
 
-            # Check if recording is still active after delay
-            if self.state != "recording":
-                if sync:
-                    self.drain_queue()
-                return
-
-            # If user clicked again during the sleep, skip this intermediate delayed shot
-            if click_id > 0 and self._click_counter > click_id:
-                if sync:
-                    self.drain_queue()
+            # The click itself was captured above and its step_id is reserved, so it must be
+            # committed. Only the delayed "result" shot is skipped when recording is no longer
+            # active or the user has already clicked again (the next click shows the result).
+            superseded = click_id > 0 and self._click_counter > click_id
+            if self.state != "recording" or superseded:
+                task_action_only = lambda: self._commit_step(
+                    step_id=step_id,
+                    action_type=action_type,
+                    description=desc,
+                    window_title=window_title,
+                    process_name=process_name,
+                    pid=win_details.pid,
+                    ui_control=win_details.ui_control,
+                    control_rect=getattr(win_details, "control_rect", None),
+                    window_rect=win_details.window_rect,
+                    relative_cursor=win_details.relative_cursor,
+                    cursor_x=x,
+                    cursor_y=y,
+                    raw_img=raw_img,
+                    rel_cursor=(rel_x, rel_y),
+                    log_tag="Click"
+                )
+                self._enqueue_or_execute(task_action_only, sync=sync)
                 return
 
             # Capture 2: Result screen after delay
@@ -1175,14 +1317,26 @@ class RecordingEngine:
         except Exception as e:
             safe_print(f"[StepRecorder] Error processing click: {e}")
 
-    def _on_key_press(self, key) -> None:
-        """Triggered on key press event."""
-        if self.state != "recording":
-            return
-        with self._lock:
-            if self._step_counter >= self.config.max_steps:
-                return
+    def set_suppressed_hotkeys(self, key_names, ctrl_alt_chars) -> None:
+        """Keys the app uses as its own hotkeys (e.g. "f9", Ctrl+Alt+"c"): never recorded as steps."""
+        self._suppressed_keys = {k.lower() for k in key_names}
+        self._suppressed_ctrl_alt_chars = {c.lower() for c in ctrl_alt_chars}
 
+    def _on_key_release(self, key) -> None:
+        """Track modifier release so shortcuts can be told apart from typing."""
+        name = getattr(key, "name", None) if isinstance(key, keyboard.Key) else None
+        mod = _MODIFIER_KEYS.get(name or "")
+        if mod:
+            self._held_modifiers.discard(mod)
+
+    def _on_key_press(self, key) -> None:
+        """
+        Triggered on key press event.
+
+        Runs inside the OS keyboard hook: anything slow here (UI Automation, screen capture)
+        delays the user's typing and can make Windows silently remove the hook, so that
+        work is handed to background threads.
+        """
         key_name = ""
         is_special = False
 
@@ -1195,8 +1349,35 @@ class RecordingEngine:
         except Exception:
             return
 
-        if key_name in ("ctrl_l", "ctrl_r", "shift", "shift_r", "alt_l", "alt_r", "cmd", "cmd_r"):
+        mod = _MODIFIER_KEYS.get(key_name) if is_special else None
+        if mod:
+            self._held_modifiers.add(mod)
             return
+
+        if self.state != "recording":
+            return
+        with self._lock:
+            if self._step_counter >= self.config.max_steps:
+                return
+
+        held = self._held_modifiers
+        # AltGr reports Ctrl+Alt on Windows but types characters, so it is not a shortcut
+        is_shortcut = (not is_special) and bool(held & {"ctrl", "alt", "cmd"}) and "altgr" not in held
+        letter = _key_letter(key) if not is_special else None
+
+        # The app's own hotkeys (F7..F11, Ctrl+Alt+S/P/C/M/R/O) control the recorder: not steps
+        if is_special and key_name.lower() in self._suppressed_keys:
+            self.flush_text_buffer()
+            return
+        if is_shortcut and {"ctrl", "alt"} <= held and letter in self._suppressed_ctrl_alt_chars:
+            self.flush_text_buffer()
+            return
+
+        if is_shortcut:
+            # Ctrl+C and the like: record the shortcut, never add its control code to typed text
+            order = [m for m in ("ctrl", "alt", "shift", "cmd") if m in held]
+            key_name = "+".join(order + [letter or key_name])
+            is_special = True
 
         # Always capture current mouse cursor position so key presses also have coordinates
         try:
@@ -1218,17 +1399,9 @@ class RecordingEngine:
                             pass
                     if not self._text_buffer:
                         cursor_tuple = (cur_x, cur_y) if (cur_x is not None and cur_y is not None) else None
-                        self._typing_win_details = get_active_window_info(cursor_pos=cursor_tuple)
-                        self._typing_cursor_pos = cursor_tuple
-                        try:
-                            self._typing_early_snapshot, self._typing_mon_left, self._typing_mon_top = self.capture.capture_for_event(
-                                cursor_pos=cursor_tuple,
-                                window_rect=self._typing_win_details.window_rect if self._typing_win_details else None,
-                                scope=getattr(self.config, "capture_scope", "cursor_monitor"),
-                                padding=getattr(self.config, "active_window_padding", 24)
-                            )
-                        except Exception:
-                            self._typing_early_snapshot = None
+                        ctx = _TypingContext(cursor_tuple)
+                        self._typing_ctx = ctx
+                        threading.Thread(target=self._fill_typing_context, args=(ctx,), daemon=True).start()
                     self._text_buffer.append(char_to_add)
                     timeout_sec = getattr(self.config, "keystroke_flush_timeout_ms", 1200) / 1000.0
                     self._text_flush_timer = threading.Timer(timeout_sec, lambda: self.flush_text_buffer())
@@ -1266,16 +1439,30 @@ class RecordingEngine:
         if self.config.special_keys_only and not is_special:
             return
 
-        threading.Thread(
-            target=self._process_key_event,
-            args=(key_name, cur_x, cur_y),
-            kwargs={"sync": False},
-            daemon=True
-        ).start()
+        self._async_task_started()
 
-    def _process_key_event(self, key_name: str, cur_x: Optional[int], cur_y: Optional[int], sync: bool = True) -> None:
+        def _key_runner():
+            try:
+                self._process_key_event(key_name, cur_x, cur_y, sync=False, mask_if_password=not is_special)
+            finally:
+                self._async_task_done()
+
+        threading.Thread(target=_key_runner, daemon=True).start()
+
+    def _process_key_event(
+        self,
+        key_name: str,
+        cur_x: Optional[int],
+        cur_y: Optional[int],
+        sync: bool = True,
+        mask_if_password: bool = False
+    ) -> None:
         """Process keyboard action step."""
         try:
+            # Never log individual characters typed into a password field
+            if mask_if_password and is_focused_element_password():
+                key_name = "•"
+
             if self.config.screenshot_delay_ms > 0:
                 time.sleep(self.config.screenshot_delay_ms / 1000.0)
 

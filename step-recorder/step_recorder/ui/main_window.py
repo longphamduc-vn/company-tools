@@ -399,6 +399,10 @@ class MainWindow:
             on_open_saved=lambda: self.root.after(0, self._cmd_open_saved_session),
         )
         self.hotkey_mgr.start()
+        # F7..F11 also work as window-local bindings, so suppress them even if the global
+        # listener could not start
+        fkeys, ctrl_alt_chars = self.hotkey_mgr.reserved_keys()
+        self.engine.set_suppressed_hotkeys(fkeys, ctrl_alt_chars)
 
     def _hotkey_toggle_start_stop(self) -> None:
         if self.engine.state in ("idle", "stopped"):
@@ -682,9 +686,18 @@ class MainWindow:
         if self.engine.state in ("recording", "paused"):
             if messagebox.askyesno("Exit Step Recorder", "Recording is in progress. Stop and exit?"):
                 self.engine.stop_recording()
+                self._release_engine()
                 self.root.destroy()
         else:
+            self._release_engine()
             self.root.destroy()
+
+    def _release_engine(self) -> None:
+        """Release capture handles and delete temporary spool folders (raw screenshots)."""
+        try:
+            self.engine.close()
+        except Exception as e:
+            log_error(f"Error releasing recording engine: {e}")
 
     def run(self) -> None:
         """Start the GUI main loop."""

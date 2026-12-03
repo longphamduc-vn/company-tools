@@ -5,6 +5,7 @@ Comprehensive test suite for Python Step Recorder.
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from PIL import Image
@@ -1152,6 +1153,333 @@ class TestStepRecorder(unittest.TestCase):
         self.assertEqual(step.action_type, "left_click")
         # Pre-action image (before) should be captured
         self.assertIsNotNone(step.get_before_bytes())
+
+
+class TestPrivacyAndStepLossFixes(unittest.TestCase):
+    """Regression tests: redaction leaks, stale re-exports, password masking, dropped clicks."""
+
+    def _make_engine(self, **cfg_kwargs):
+        config = RecorderConfig(
+            capture_clicks=False, capture_keys=False, enable_disk_spooling=False,
+            language="en", **cfg_kwargs
+        )
+        engine = RecordingEngine(config)
+        engine.start_recording("Regression")
+        img = Image.new("RGB", (300, 200), color=(50, 60, 70))
+        engine.capture.capture_full_screen = lambda: (img, 0, 0)
+        return engine
+
+    def test_superseded_click_is_still_recorded(self):
+        """A second click during the result delay must not delete the first click's step."""
+        from pynput.mouse import Button
+        engine = self._make_engine(dual_capture_on_click=True, second_capture_delay_ms=20,
+                                   dual_capture_smart_detect=False)
+        engine._click_counter = 2  # click #2 happened while click #1 was waiting
+        engine._process_click_event(100, 100, Button.left, is_double_click=False, click_id=1)
+        self.assertEqual(len(engine.steps), 1)
+        self.assertEqual(engine.steps[0].step_id, 1)
+        self.assertEqual(engine.steps[0].action_type, "left_click")
+        engine.stop_recording()
+        engine.close()
+
+    def test_click_is_recorded_when_paused_during_result_delay(self):
+        from pynput.mouse import Button
+        engine = self._make_engine(dual_capture_on_click=True, second_capture_delay_ms=150,
+                                   dual_capture_smart_detect=False)
+        import threading
+        th = threading.Thread(target=engine._process_click_event,
+                              args=(100, 100, Button.left, False, 1), kwargs={"sync": True})
+        th.start()
+        time.sleep(0.05)
+        engine.state = "paused"  # paused mid-delay, after the click itself was captured
+        th.join(timeout=5)
+        engine.drain_queue()
+        self.assertEqual([s.step_id for s in engine.steps], [1])
+        engine.state = "recording"
+        engine.stop_recording()
+        engine.close()
+
+    def test_type_text_masked_when_focused_field_is_password(self):
+        """Mouse over a normal control but keyboard focus in a password field: text is masked."""
+        import step_recorder.recorder as rec
+        engine = self._make_engine()
+        original = rec.is_focused_element_password
+        rec.is_focused_element_password = lambda: True
+        try:
+            details = WindowDetails(title="Login", process_name="app.exe", is_password=False)
+            engine._process_type_text_step("hunter2", None, details, (10, 10), sync=True)
+        finally:
+            rec.is_focused_element_password = original
+        self.assertEqual(len(engine.steps), 1)
+        self.assertNotIn("hunter2", engine.steps[0].typed_text)
+        self.assertNotIn("hunter2", engine.steps[0].description)
+        engine.stop_recording()
+        engine.close()
+
+    def test_redacted_step_hides_before_and_focus_crop(self):
+        img_bytes = ScreenCapture.image_to_bytes(Image.new("RGB", (40, 30), "white"))
+        step = Step(step_id=1, timestamp=datetime.now(), action_type="left_click", description="x",
+                    annotated_image_bytes=img_bytes, image_before_bytes=img_bytes,
+                    focus_crop_bytes=img_bytes)
+        self.assertIsNotNone(step.image_before_data_uri)
+        self.assertIsNotNone(step.focus_crop_data_uri)
+        step.redacted = True
+        self.assertIsNone(step.image_before_data_uri)
+        self.assertIsNone(step.focus_crop_data_uri)
+        self.assertTrue(Step.from_dict(step.to_dict()).redacted)
+        self.assertFalse(Step.from_dict({"step_id": 1}).redacted)
+
+    def test_reexport_writes_current_bytes_and_drops_raw_for_redacted(self):
+        import zipfile
+        original = ScreenCapture.image_to_bytes(Image.new("RGB", (40, 30), "white"), format="PNG")
+        edited = ScreenCapture.image_to_bytes(Image.new("RGB", (40, 30), "black"), format="PNG")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = RecorderConfig(output_dir=tmpdir, image_format="PNG", save_raw_screenshots=True)
+            exporter = ReportExporter(config)
+            meta = SessionMetadata(session_id="sess", title="T")
+            step = Step(step_id=1, timestamp=datetime.now(), action_type="left_click", description="x",
+                        raw_image_bytes=original, annotated_image_bytes=original)
+
+            first = os.path.join(tmpdir, "first")
+            exporter.export([step], meta, first)
+            raw_file = os.path.join(first, "images", "raw_step_001_left_click.png")
+            self.assertTrue(os.path.exists(raw_file))
+
+            # Redact in the editor, then export again to the same folder
+            step.annotated_image_bytes = edited
+            step.redacted = True
+            exporter.export([step], meta, first)
+            ann_file = os.path.join(first, "images", "step_001_left_click.png")
+            with open(ann_file, "rb") as f:
+                self.assertEqual(f.read(), edited)
+            self.assertFalse(os.path.exists(raw_file))
+            self.assertIsNone(step.raw_image_path)
+            with zipfile.ZipFile(os.path.join(first, "sess.zip")) as zf:
+                self.assertEqual(
+                    sorted(n for n in zf.namelist() if n.startswith("images/")),
+                    ["images/step_001_left_click.png"]
+                )
+
+            # Export to a new folder: the image must be written there too
+            second = os.path.join(tmpdir, "second")
+            exporter.export([step], meta, second)
+            self.assertTrue(os.path.exists(os.path.join(second, "images", "step_001_left_click.png")))
+
+    def test_highlight_after_redact_keeps_redaction(self):
+        import tkinter as tk
+        from types import SimpleNamespace
+        from step_recorder.ui.step_editor import StepEditorWindow
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            cfg = RecorderConfig(show_step_badge_on_screenshot=False)
+            raw = ScreenCapture.image_to_bytes(Image.new("RGB", (400, 300), (200, 200, 200)), format="PNG")
+            step = Step(step_id=1, timestamp=datetime.now(), action_type="left_click", description="x",
+                        raw_image_bytes=raw, annotated_image_bytes=raw)
+            editor = StepEditorWindow(root, [step], SessionMetadata(session_id="s"), cfg, ReportExporter(cfg))
+            editor.current_index = 0
+
+            def drag(tool, x1, y1, x2, y2):
+                editor.active_tool = tool
+                editor.preview_scale_x = editor.preview_scale_y = 1.0
+                editor.canvas_img_offset = (0, 0)
+                editor.drag_start_x, editor.drag_start_y = x1, y1
+                editor._on_canvas_release(SimpleNamespace(x=x2, y=y2))
+
+            drag("redact", 20, 20, 120, 120)
+            s = editor.steps[0]
+            self.assertTrue(s.redacted)
+            drag("highlight", 200, 150, 300, 250)
+
+            img = Image.open(__import__("io").BytesIO(s.get_annotated_bytes())).convert("RGB")
+            self.assertEqual(img.getpixel((25, 25)), (15, 23, 42))  # redaction survived the highlight
+            self.assertTrue(s.redacted)
+        finally:
+            root.destroy()
+
+
+class TestRecorderRobustnessFixes(unittest.TestCase):
+    """Regression tests: ordering, pause, timer, hotkeys, badges, geometry, spool cleanup, hook latency."""
+
+    def _make_engine(self, **cfg_kwargs):
+        cfg_kwargs.setdefault("enable_disk_spooling", False)
+        config = RecorderConfig(capture_clicks=False, capture_keys=False, language="en", **cfg_kwargs)
+        engine = RecordingEngine(config)
+        engine.start_recording("Robustness")
+        img = Image.new("RGB", (300, 200), color=(50, 60, 70))
+        engine.capture.capture_full_screen = lambda: (img, 0, 0)
+        return engine
+
+    def _commit(self, engine, step_id):
+        return engine._commit_step(
+            step_id=step_id, action_type="left_click", description=f"s{step_id}",
+            window_title="W", process_name="p.exe", pid=1, ui_control=None, control_rect=None,
+            window_rect=None, relative_cursor=None, cursor_x=None, cursor_y=None,
+            raw_img=Image.new("RGB", (50, 50), "white")
+        )
+
+    def test_steps_kept_in_step_id_order_when_committed_late(self):
+        engine = self._make_engine()
+        self._commit(engine, 2)
+        self._commit(engine, 1)
+        self._commit(engine, 3)
+        self.assertEqual([s.step_id for s in engine.steps], [1, 2, 3])
+        engine.stop_recording()
+        engine.close()
+
+    def test_pause_keeps_pending_typed_text_and_comments(self):
+        engine = self._make_engine()
+        engine._text_buffer = list("draft")
+        engine._typing_win_details = WindowDetails(title="Editor", process_name="notepad.exe")
+        engine._typing_cursor_pos = (10, 10)
+        engine.pause_recording()
+        self.assertEqual([s.typed_text for s in engine.steps], ["draft"])
+
+        engine.add_comment("note while paused")
+        self.assertEqual(engine.steps[-1].action_type, "comment")
+        engine.stop_recording()
+        engine.close()
+
+    def test_no_steps_accepted_after_stop_finishes(self):
+        engine = self._make_engine()
+        engine.stop_recording()
+        self.assertIsNone(engine._reserve_step_id())
+        engine.close()
+
+    def test_interval_timer_survives_pause_and_is_not_duplicated(self):
+        engine = self._make_engine(interval_capture_seconds=1)
+        engine._start_interval_timer()
+        first_thread = engine._interval_timer_thread
+        first_event = engine._interval_stop_event
+        engine.pause_recording()
+        engine.resume_recording()
+        time.sleep(0.2)
+        self.assertTrue(first_thread.is_alive())
+        self.assertFalse(first_event.is_set())
+
+        engine.stop_recording()
+        engine.start_recording("again")
+        engine._start_interval_timer()
+        first_thread.join(timeout=3)
+        self.assertFalse(first_thread.is_alive())  # old thread did not survive the restart
+        self.assertTrue(engine._interval_timer_thread.is_alive())
+        engine.stop_recording()
+        engine.close()
+
+    def test_hotkeys_not_recorded_and_shortcuts_not_typed(self):
+        from pynput.keyboard import Key, KeyCode
+        engine = self._make_engine(screenshot_delay_ms=0)
+        engine.set_suppressed_hotkeys({"f9"}, {"c"})
+
+        engine._on_key_press(Key.f9)
+        engine._on_key_press(Key.ctrl_l)
+        engine._on_key_press(Key.alt_l)
+        engine._on_key_press(KeyCode(vk=0x43, char="c"))  # Ctrl+Alt+C: app hotkey
+        engine._on_key_release(Key.alt_l)
+        engine._on_key_press(KeyCode(vk=0x43, char="\x03"))  # Ctrl+C: a shortcut, not typing
+        engine._on_key_release(Key.ctrl_l)
+        engine.drain_queue()
+
+        self.assertEqual(engine._text_buffer, [])
+        self.assertEqual(len(engine.steps), 1)
+        self.assertEqual(engine.steps[0].action_type, "key_press")
+        self.assertIn("CTRL+C", engine.steps[0].description)
+        engine.stop_recording()
+        engine.close()
+
+    def test_first_keystroke_does_not_block_the_input_hook(self):
+        from pynput.keyboard import KeyCode
+        engine = self._make_engine()
+        real_capture = engine.capture.capture_for_event
+
+        def slow_capture(*args, **kwargs):
+            time.sleep(0.5)
+            return real_capture(*args, **kwargs)
+
+        engine.capture.capture_for_event = slow_capture
+        started = time.time()
+        engine._on_key_press(KeyCode.from_char("a"))
+        self.assertLess(time.time() - started, 0.3)
+
+        engine.flush_text_buffer(sync=True)
+        engine.drain_queue()
+        self.assertEqual(len(engine.steps), 1)
+        self.assertEqual(engine.steps[0].typed_text, "a")
+        self.assertIsNotNone(engine.steps[0].get_before_bytes())  # early snapshot still attached
+        engine.stop_recording()
+        engine.close()
+
+    def test_close_removes_every_spool_dir_and_start_sweeps_stale_ones(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stale = os.path.join(tmpdir, "steprec_spool_rec_20200101_000000_1")
+            os.makedirs(stale)
+            old = time.time() - 10 * 24 * 3600
+            os.utime(stale, (old, old))
+            unrelated = os.path.join(tmpdir, "keep_me")
+            os.makedirs(unrelated)
+
+            engine = self._make_engine(enable_disk_spooling=True, disk_spool_dir=tmpdir)
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.exists(unrelated))
+            first_spool = engine._spool_dir
+            engine.stop_recording()
+            time.sleep(1.1)  # session ids have one-second resolution
+            engine.start_recording("second")
+            second_spool = engine._spool_dir
+            self.assertNotEqual(first_spool, second_spool)
+            self.assertTrue(os.path.exists(first_spool))  # earlier session's steps may still be open
+
+            engine.stop_recording()
+            engine.close()
+            self.assertFalse(os.path.exists(first_spool))
+            self.assertFalse(os.path.exists(second_spool))
+
+    def test_step_geometry_roundtrip_and_legacy_fallback(self):
+        step = Step(step_id=1, timestamp=datetime.now(), action_type="drag_and_drop", description="d",
+                    cursor_x=2500, cursor_y=300, image_cursor=(580, 300),
+                    image_drag_start=(10, 10), image_drag_end=(580, 300))
+        loaded = Step.from_dict(step.to_dict())
+        self.assertEqual(loaded.image_cursor, (580, 300))
+        self.assertEqual(loaded.image_drag_start, (10, 10))
+        legacy = Step.from_dict({"step_id": 1, "cursor_x": 5, "cursor_y": 6})
+        self.assertEqual(legacy.image_cursor, (5, 6))
+
+    def test_editor_redraws_marker_at_image_position_and_rebadges_spooled_steps(self):
+        import io
+        import tkinter as tk
+        from step_recorder.ui.step_editor import StepEditorWindow
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg = RecorderConfig(show_step_badge_on_screenshot=True, highlight_style="solid")
+                gray = (120, 120, 120)
+                raw_path = os.path.join(tmpdir, "raw.png")
+                Image.new("RGB", (400, 300), gray).save(raw_path)
+
+                def spooled(i):
+                    # Spooled like a live recording: no raw bytes in RAM. Clicked on a second
+                    # monitor, so desktop coords (2100, 150) are outside the 400x300 image.
+                    return Step(step_id=i, timestamp=datetime.now(), action_type="left_click",
+                                description=f"s{i}", cursor_x=2100, cursor_y=150,
+                                image_cursor=(100, 150), spool_raw_path=raw_path,
+                                annotated_image_bytes=b"OLD")
+
+                steps = [spooled(1), spooled(2), spooled(3)]
+                editor = StepEditorWindow(root, steps, SessionMetadata(session_id="s"), cfg, ReportExporter(cfg))
+                editor.steps.pop(0)
+                editor._renumber_steps(from_index=0)
+                if editor._active_badge_thread:
+                    editor._active_badge_thread.join(timeout=5)
+
+                for s in editor.steps:
+                    self.assertNotEqual(s.annotated_image_bytes, b"OLD")
+                    img = Image.open(io.BytesIO(s.annotated_image_bytes)).convert("RGB")
+                    self.assertNotEqual(img.getpixel((100, 150)), gray)  # marker at image position
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

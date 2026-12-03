@@ -24,6 +24,7 @@ from ..annotator import (
     apply_redact_region,
     crop_image,
     draw_box_annotation,
+    draw_drag_arrow,
 )
 from ..capture import ScreenCapture
 from ..config import RecorderConfig
@@ -1460,22 +1461,28 @@ class StepEditorWindow:
         if self.active_tool == "highlight":
             self._push_undo(step)
             step.highlight_rect = rect
-            base_img = Image.open(io.BytesIO(raw_bytes))
-            annotated = annotate_screenshot(
-                base_img,
-                cursor_pos=(step.cursor_x, step.cursor_y) if step.cursor_x is not None else None,
-                step_id=step.step_id,
-                highlight_rect=rect,
-                color_hex=self.config.highlight_color,
-                radius=self.config.highlight_radius,
-                style=self.config.highlight_style,
-                show_badge=self.config.show_step_badge_on_screenshot
-            )
+            # Re-annotating from the raw capture would silently discard any blur, redaction,
+            # box or crop already applied, so draw on top of the edited image in that case.
+            # The edited image already carries its cursor marker and badge, so add only the box.
+            if getattr(step, "_is_custom_edited", False) or step.redacted:
+                annotated = annotate_screenshot(
+                    Image.open(io.BytesIO(base_bytes)),
+                    cursor_pos=None,
+                    step_id=step.step_id,
+                    highlight_rect=rect,
+                    color_hex=self.config.highlight_color,
+                    radius=self.config.highlight_radius,
+                    style=self.config.highlight_style,
+                    show_badge=False
+                )
+            else:
+                annotated = self._annotate_from_raw(step, Image.open(io.BytesIO(raw_bytes)), rect)
             _finish_tool_apply(annotated)
 
         elif self.active_tool == "blur":
             self._push_undo(step)
             step._is_custom_edited = True
+            step.redacted = True
             base_img = Image.open(io.BytesIO(base_bytes))
             blurred = apply_blur_region(base_img, rect, radius=18)
             _finish_tool_apply(blurred)
@@ -1483,6 +1490,7 @@ class StepEditorWindow:
         elif self.active_tool == "redact":
             self._push_undo(step)
             step._is_custom_edited = True
+            step.redacted = True
             base_img = Image.open(io.BytesIO(base_bytes))
             redacted = apply_redact_region(base_img, rect)
             _finish_tool_apply(redacted)
@@ -1504,9 +1512,52 @@ class StepEditorWindow:
             ):
                 self._push_undo(step)
                 step._is_custom_edited = True
+                step.redacted = True
                 base_img = Image.open(io.BytesIO(base_bytes))
                 cropped = crop_image(base_img, rect)
                 _finish_tool_apply(cropped)
+
+    def _annotate_from_raw(
+        self,
+        step: Step,
+        raw_img: Image.Image,
+        highlight_rect: Optional[Tuple[int, int, int, int]],
+        step_id: Optional[int] = None
+    ) -> Image.Image:
+        """
+        Redraw a step's annotations on its raw screenshot the way the recorder drew them:
+        a drag arrow for drag & drop, otherwise the click marker. Uses positions inside the
+        screenshot (image_cursor), not desktop coordinates, so it is correct on any monitor
+        and with active-window capture.
+        """
+        sid = step.step_id if step_id is None else step_id
+        show_badge = self.config.show_step_badge_on_screenshot
+        if step.action_type == "drag_and_drop" and step.image_drag_start and step.image_drag_end:
+            img = draw_drag_arrow(
+                raw_img,
+                start_pos=step.image_drag_start,
+                end_pos=step.image_drag_end,
+                color_hex=self.config.highlight_color,
+                step_id=sid,
+                show_badge=show_badge
+            )
+            if highlight_rect:
+                img = annotate_screenshot(
+                    img, cursor_pos=None, step_id=sid, highlight_rect=highlight_rect,
+                    color_hex=self.config.highlight_color, radius=self.config.highlight_radius,
+                    style=self.config.highlight_style, show_badge=False
+                )
+            return img
+        return annotate_screenshot(
+            raw_img,
+            cursor_pos=step.image_cursor,
+            step_id=sid,
+            highlight_rect=highlight_rect,
+            color_hex=self.config.highlight_color,
+            radius=self.config.highlight_radius,
+            style=self.config.highlight_style,
+            show_badge=show_badge
+        )
 
     def _reset_to_raw(self) -> None:
         """Reset current step back to original raw unedited screenshot."""
@@ -1517,18 +1568,7 @@ class StepEditorWindow:
                 self._push_undo(step)
                 step.highlight_rect = None
                 step._is_custom_edited = False
-                base_img = Image.open(io.BytesIO(raw_b))
-                c_pos = (step.cursor_x, step.cursor_y) if step.cursor_x is not None else None
-                annotated = annotate_screenshot(
-                    base_img,
-                    cursor_pos=c_pos,
-                    step_id=step.step_id,
-                    highlight_rect=None,
-                    color_hex=self.config.highlight_color,
-                    radius=self.config.highlight_radius,
-                    style=self.config.highlight_style,
-                    show_badge=self.config.show_step_badge_on_screenshot
-                )
+                annotated = self._annotate_from_raw(step, Image.open(io.BytesIO(raw_b)), None)
                 step.annotated_image_bytes = ScreenCapture.image_to_bytes(annotated)
                 step.thumbnail_bytes = ScreenCapture.image_to_bytes(ScreenCapture.create_thumbnail(annotated))
                 if hasattr(self, "_preview_cache"):
@@ -1687,7 +1727,8 @@ class StepEditorWindow:
             # Only steps at or after the modification point whose ID changed
             # and that have not been manually edited/blurred/cropped need badge re-burning
             if i >= from_index and old_id != new_id:
-                if self.config.show_step_badge_on_screenshot and s.raw_image_bytes and not getattr(s, "_is_custom_edited", False):
+                has_raw = s.raw_image_bytes is not None or bool(s.spool_raw_path)
+                if self.config.show_step_badge_on_screenshot and has_raw and not getattr(s, "_is_custom_edited", False) and not s.redacted:
                     needs_badge_refresh.append(s)
 
         if needs_badge_refresh:
@@ -1701,29 +1742,26 @@ class StepEditorWindow:
         # Snapshot task items to avoid race conditions
         tasks = []
         for s in steps:
-            if s.raw_image_bytes and not getattr(s, "_is_custom_edited", False):
-                tasks.append((s, s.step_id, s.cursor_x, s.cursor_y, s.highlight_rect, s.raw_image_bytes))
+            has_raw = s.raw_image_bytes is not None or bool(s.spool_raw_path)
+            if has_raw and not getattr(s, "_is_custom_edited", False) and not s.redacted:
+                tasks.append((s, s.step_id, s.highlight_rect))
 
         if not tasks:
             return
 
         def _worker():
-            for step_obj, target_step_id, cx, cy, h_rect, raw_bytes in tasks:
+            for step_obj, target_step_id, h_rect in tasks:
                 if gen != self._badge_refresh_generation:
                     return
 
                 try:
-                    base_img = Image.open(io.BytesIO(raw_bytes))
-                    c_pos = (cx, cy) if cx is not None else None
-                    annotated = annotate_screenshot(
-                        base_img,
-                        cursor_pos=c_pos,
-                        step_id=target_step_id,
-                        highlight_rect=h_rect,
-                        color_hex=self.config.highlight_color,
-                        radius=self.config.highlight_radius,
-                        style=self.config.highlight_style,
-                        show_badge=self.config.show_step_badge_on_screenshot
+                    # Raw bytes may live in the disk spool during a live session: read them here,
+                    # off the UI thread
+                    raw_bytes = step_obj.get_raw_bytes()
+                    if not raw_bytes:
+                        continue
+                    annotated = self._annotate_from_raw(
+                        step_obj, Image.open(io.BytesIO(raw_bytes)), h_rect, step_id=target_step_id
                     )
                     png_bytes = ScreenCapture.image_to_bytes(annotated)
 
@@ -1745,6 +1783,9 @@ class StepEditorWindow:
         """Safely refresh preview canvas on main thread if the viewed step was updated."""
         if gen != self._badge_refresh_generation:
             return
+        # The preview cache is keyed by step_id, so drop the stale render of the re-badged image
+        if hasattr(self, "_preview_cache"):
+            self._preview_cache = {k: v for k, v in self._preview_cache.items() if k[0] != step_id}
         if 0 <= self.current_index < len(self.steps):
             if self.steps[self.current_index].step_id == step_id:
                 self._render_step_preview(self.steps[self.current_index])

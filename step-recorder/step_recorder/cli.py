@@ -102,15 +102,19 @@ def run_cli_mode(config: RecorderConfig, title: str):
     print("\nStopping recording...")
     engine.stop_recording()
 
-    if not engine.steps:
-        print("No steps were captured. Exiting.")
-        return
+    try:
+        if not engine.steps:
+            print("No steps were captured. Exiting.")
+            return
 
-    session_folder = Path(config.output_dir) / engine.metadata.session_id
-    session_folder.mkdir(parents=True, exist_ok=True)
+        session_folder = Path(config.output_dir) / engine.metadata.session_id
+        session_folder.mkdir(parents=True, exist_ok=True)
 
-    print(f"Exporting {len(engine.steps)} steps to {session_folder}...")
-    results = exporter.export(engine.steps, engine.metadata, str(session_folder))
+        print(f"Exporting {len(engine.steps)} steps to {session_folder}...")
+        results = exporter.export(engine.steps, engine.metadata, str(session_folder))
+    finally:
+        # Delete the temporary spool folder of raw screenshots
+        engine.close()
 
     print("\n✅ Successfully exported:")
     for k, v in results.items():

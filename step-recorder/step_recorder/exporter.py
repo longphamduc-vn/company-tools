@@ -46,26 +46,39 @@ class ReportExporter:
         # 1. Save individual image files (WebP or PNG based on config)
         fmt = getattr(self.config, "image_format", "WEBP").upper()
         ext = "webp" if fmt == "WEBP" else "png"
+        written_images: List[Path] = []
         for step in steps:
             img_filename = f"step_{step.step_id:03d}_{step.action_type}.{ext}"
             dest_img_path = images_dir / img_filename
 
-            if not step.annotated_image_path or not os.path.exists(step.annotated_image_path):
-                ann_data = step.get_annotated_bytes()
-                if ann_data:
-                    with open(dest_img_path, "wb") as f:
-                        f.write(ann_data)
-                    step.annotated_image_path = str(dest_img_path)
+            # Always write the step's current image into this export folder. The bytes may
+            # have been edited (blurred, redacted, re-badged) since an earlier export, and an
+            # older annotated_image_path may point at another folder entirely.
+            ann_data = step.get_annotated_bytes()
+            if ann_data:
+                with open(dest_img_path, "wb") as f:
+                    f.write(ann_data)
+                step.annotated_image_path = str(dest_img_path)
+                written_images.append(dest_img_path)
 
-            if getattr(self.config, "save_raw_screenshots", True):
-                raw_filename = f"raw_step_{step.step_id:03d}_{step.action_type}.{ext}"
-                raw_dest_path = images_dir / raw_filename
-                if not step.raw_image_path or not os.path.exists(step.raw_image_path):
-                    raw_data = step.get_raw_bytes()
-                    if raw_data:
-                        with open(raw_dest_path, "wb") as f:
-                            f.write(raw_data)
-                        step.raw_image_path = str(raw_dest_path)
+            raw_filename = f"raw_step_{step.step_id:03d}_{step.action_type}.{ext}"
+            raw_dest_path = images_dir / raw_filename
+            if step.redacted:
+                # The raw capture still shows whatever was blurred or redacted: never export it,
+                # and remove a copy left behind by an earlier export to this folder.
+                step.raw_image_path = None
+                if raw_dest_path.exists():
+                    try:
+                        raw_dest_path.unlink()
+                    except OSError:
+                        pass
+            elif getattr(self.config, "save_raw_screenshots", True):
+                raw_data = step.get_raw_bytes()
+                if raw_data:
+                    with open(raw_dest_path, "wb") as f:
+                        f.write(raw_data)
+                    step.raw_image_path = str(raw_dest_path)
+                    written_images.append(raw_dest_path)
 
         # 2. Render & Save HTML Report
         is_vi = getattr(self.config, "language", "vi") == "vi"
@@ -119,7 +132,9 @@ class ReportExporter:
                 zf.write(html_file, arcname="report.html")
                 zf.write(md_file, arcname="report.md")
                 zf.write(json_file, arcname="session.json")
-                for img_file in list(images_dir.glob("*.png")) + list(images_dir.glob("*.webp")):
+                # Only images written by this export: images/ may still hold stale files from an
+                # earlier export of the same session (old step numbers, unredacted versions).
+                for img_file in written_images:
                     zf.write(img_file, arcname=f"images/{img_file.name}")
             results["zip"] = str(zip_file)
 
