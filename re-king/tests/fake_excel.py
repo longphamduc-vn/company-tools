@@ -1,0 +1,148 @@
+"""Tiny stand-ins for Excel COM objects (Workbook, Application, VBProject...)."""
+
+from __future__ import annotations
+
+from typing import List, Optional
+
+
+class FakeComError(Exception):
+    def __init__(self, hresult: int, text: str = "com error"):
+        super().__init__(hresult, text)
+        self.hresult = hresult
+
+
+BUSY = -2147418111
+GONE = -2147023174
+
+
+class FakeComponent:
+    def __init__(self, name: str, type_: int = 1, code: str = ""):
+        self.Name, self.Type, self.code = name, type_, code
+
+
+class FakeComponents(list):
+    def __init__(self, items, project):
+        super().__init__(items)
+        self._project = project
+
+    def Remove(self, comp):  # noqa: N802
+        if self._project.remove_error:
+            raise self._project.remove_error
+        self.remove(comp)
+        self._project.wb.Saved = False
+
+
+class FakeVBProject:
+    def __init__(self, wb, comps: List[FakeComponent], protection: int = 0):
+        self.wb = wb
+        self._comps = FakeComponents(comps, self)
+        self.Protection = protection
+        self.denied = False
+        self.remove_error: Optional[Exception] = None
+
+    @property
+    def VBComponents(self):  # noqa: N802
+        if self.denied:
+            raise FakeComError(-2146827284, "Programmatic access to Visual Basic Project is not trusted")
+        return self._comps
+
+
+class FakeSheet:
+    def __init__(self, wb, name: str, visible: int = -1):
+        self.wb, self.Name, self.Visible = wb, name, visible
+
+    def Delete(self):  # noqa: N802
+        if self.wb.ProtectStructure:
+            raise FakeComError(-2146827284, "workbook is protected")
+        self.wb.Sheets.remove(self)
+        self.wb.Saved = False
+
+
+class FakeName:
+    def __init__(self, wb, name: str, refers_to: str):
+        self.wb, self.Name, self.RefersTo = wb, name, refers_to
+
+    def Delete(self):  # noqa: N802
+        self.wb.Names.remove(self)
+        self.wb.Saved = False
+
+
+class FakeWorkbooks(list):
+    def __call__(self, name):
+        for wb in self:
+            if wb.Name.upper() == name.upper():
+                return wb
+        for wb in self.hidden_addins:
+            if wb.Name.upper() == name.upper():
+                return wb
+        raise FakeComError(-2147352565, "Subscript out of range")
+
+    hidden_addins: list = []
+
+
+class FakeApp:
+    def __init__(self):
+        self.busy_reads = 0
+        self.EnableEvents = True
+        self.DisplayAlerts = True
+        self.StartupPath = ""
+        self.AltStartupPath = ""
+        for p in ("OnSheetActivate", "OnSheetDeactivate", "OnWindow", "OnDoubleClick",
+                  "OnEntry", "OnCalculate", "OnData"):
+            setattr(self, p, "")
+        self.Workbooks = FakeWorkbooks()
+        self.Workbooks.hidden_addins = []
+
+    def __getattribute__(self, item):
+        if item == "Workbooks" and object.__getattribute__(self, "busy_reads") > 0:
+            self.busy_reads -= 1
+            raise FakeComError(BUSY, "Call was rejected by callee")
+        return object.__getattribute__(self, item)
+
+
+class FakeWorkbook:
+    def __init__(self, app: FakeApp, name: str, path: str = r"C:\data",
+                 sheets=(("Data", -1),), names=(), modules=(("ThisWorkbook", 100),),
+                 saved: bool = True, read_only: bool = False, protect_structure: bool = False,
+                 addin: bool = False):
+        self.Application = app
+        self.Name = name
+        self.Path = path
+        self.FullName = f"{path}\\{name}" if path else name
+        self.Saved = saved
+        self.ReadOnly = read_only
+        self.ProtectStructure = protect_structure
+        self.protect_password: Optional[str] = None
+        self.Sheets = [FakeSheet(self, n, v) for n, v in sheets]
+        self.Names = [FakeName(self, n, r) for n, r in names]
+        self.VBProject = FakeVBProject(self, [FakeComponent(n, t) for n, t in modules])
+        self.save_calls = 0
+        self.save_saw_events = None
+        self.closed = None
+        (app.Workbooks.hidden_addins if addin else app.Workbooks).append(self)
+
+    def Save(self):  # noqa: N802
+        self.save_calls += 1
+        self.save_saw_events = self.Application.EnableEvents
+        self.Saved = True
+
+    def Close(self, save_changes):  # noqa: N802
+        self.closed = save_changes
+        for coll in (self.Application.Workbooks, self.Application.Workbooks.hidden_addins):
+            if self in coll:
+                coll.remove(self)
+
+    def Unprotect(self, password=""):  # noqa: N802
+        if self.protect_password:
+            raise FakeComError(-2146827284, "wrong password")
+        self.ProtectStructure = False
+
+    def Protect(self, password="", structure=True):  # noqa: N802
+        self.ProtectStructure = bool(structure)
+
+    # helpers for assertions
+    def sheet_names(self):
+        return [s.Name for s in self.Sheets]
+
+    def module_names(self):
+        return [c.Name for c in self.VBProject._comps]

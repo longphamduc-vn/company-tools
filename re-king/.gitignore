@@ -1,0 +1,7 @@
+# Never commit real workbooks: they hold company data and may carry the virus.
+*.xls
+*.xlsb
+*.xlsm
+*.xlsx
+*.xla
+*.xlam

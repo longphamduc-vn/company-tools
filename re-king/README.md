@@ -1,102 +1,77 @@
-# RE-KING — Công Cụ Xử Lý Virus Macro & Sửa Lỗi Excel
+# RE-KING 2 — Gỡ virus macro KING khỏi Excel
 
-Công cụ chuyên dụng trên Windows giúp phát hiện, vô hiệu hóa virus macro Excel (mặc định nhắm vào họ `KING`: `KING.XLS`, `KING.XLSM`, `KING.XLSB`, `KING.XLA`), dọn dẹp thư mục khởi động `XLSTART` và sửa chữa các file Excel bị hỏng cấu trúc hoặc lỗi VBA.
+> Đang viết lại từ đầu. Bản cũ (`app_core.py`, `gui.py`, `main.py`, `main_2.py`) đã bị gỡ bỏ.
 
----
+## Mục tiêu
 
-## ✨ Tính Năng Chính
+- `ReKing.exe` (PyInstaller) chạy ở khay hệ thống **khi người dùng mở**; máy không cần Python.
+- Khi mở: dọn XLSTART + quét một lần mọi workbook đang mở.
+- Sau đó **chỉ theo sự kiện**: `WorkbookOpen` của Excel, cửa sổ Excel mới (`SetWinEventHook`), thay đổi thư mục XLSTART (`ReadDirectoryChangesW`). Không quét định kỳ.
+- Gỡ trực tiếp khi file đang mở, **không đóng file người dùng**; chỉ thông báo đã xử lý.
+- Chỉ đụng tới thành phần KING (khớp tên chính xác):
 
-### 1. Diệt Virus Macro & Bảo Vệ Real-time
-- **Bảo vệ Real-time đa tiến trình Excel**: Theo dõi các tiến trình `EXCEL.EXE` đang chạy qua COM, chặn sự kiện tự kích hoạt và vô hiệu hóa workbook phát tán virus ngay khi mở.
-- **Quét ngay 1 lần**: Kiểm tra toàn bộ các cửa sổ/workbook Excel đang mở mà không cần bật chế độ chạy nền.
-- **Dọn thư mục `XLSTART`**: Tự động dò tìm và xóa các file virus trong các đường dẫn `XLSTART` của người dùng và Microsoft Office.
-- **Tùy biến mục tiêu nhận diện**: Cho phép thay đổi từ khóa mục tiêu (mặc định `KING`) và bổ sung danh sách tên file độc hại cần quét.
-- **Đóng nhanh toàn bộ Excel**: Dừng toàn bộ tiến trình `EXCEL.EXE` đang chạy khi cần giải phóng khóa file trước khi sửa.
+| Dấu hiệu | Điều kiện |
+|---|---|
+| Module VBA | module chuẩn tên đúng `KING` |
+| Sheet | tên đúng `KING` **và** `veryHidden` (kể cả bản ghi sheet mồ côi không có part) |
+| Defined name | trỏ tới `KING!` (khi sheet KING là của virus hoặc đã mất) |
+| Hook ứng dụng | `Application.OnSheetActivate`… chứa `KING.XLS!` / `!ck_files` |
+| File phát tán | `KING.XLS/.XLSM/.XLSB/.XLA` |
 
-### 2. Sửa Lỗi File Excel (`.xlsb`, `.xlsm`, `.xlsx`)
-Mọi thao tác sửa file đều tự động tạo bản sao lưu dạng `<tên_file>_BACKUP_<YYYYMMDD_HHMMSS>.<ext>` trước khi ghi đè:
-1. **Kiểm tra cấu trúc file**: Phân tích file offline (dung lượng, `xl/vbaProject.bin`, `xl/calcChain.xml`, danh sách sheet, sheet bị ẩn, `defined names` đáng ngờ, trạng thái Read-Only).
-2. **Thay thế `vbaProject.bin` mới**: Tạo `vbaProject.bin` sạch thông qua Excel COM để thay thế phần VBA bị hỏng trong `.xlsb` / `.xlsm` (yêu cầu đóng Excel trước và bật *Trust access to the VBA project object model*).
-3. **Xóa bỏ VBA/Macro & sửa lỗi XML (Offline)**: Gỡ bỏ `vbaProject.bin`, `calcChain.xml` và các định nghĩa tên độc hại mà không cần mở Excel.
-4. **Hiện tất cả Sheet ẩn & xóa sheet/tên `KING`**: Chuyển các sheet `hidden` / `veryHidden` về trạng thái hiển thị bình thường trong `.xlsx` / `.xlsm` và dọn thành phần chứa từ khóa mục tiêu.
-5. **Bỏ Read-Only & mở khóa tải về (`Zone.Identifier`)**: Gỡ thuộc tính chỉ đọc và chặn Protected View đối với file tải từ Internet/mạng nội bộ.
+## Tiến độ
 
----
+- [x] Bước 0 — `tools/probe_excel.ps1`: kiểm chứng hành vi Excel (cần máy có Excel)
+- [x] Bước 1 — lõi phân tích offline, không cần Excel:
+  - `reking/vba_ole.py` — đọc OLE + nén/giải nén MS-OVBA, trạng thái module (`ok/empty/missing/corrupt`), dấu vết p-code
+  - `reking/xlsb.py` — bản ghi BIFF12 của `workbook.bin` (sheet, trạng thái ẩn, relId, defined names)
+  - `reking/signatures.py` — luật nhận diện (thuần logic)
+  - `reking/filescan.py` + `python -m reking scan <file>`
+- [x] Bước 2 — app khay (chưa kiểm chứng với Excel thật, xem bước 0):
+  - `reking/live.py` — gỡ KING trong workbook đang mở qua COM, chính sách lưu
+  - `reking/engine.py` — điều phối, thử lại khi Excel bận, gộp/chống lặp thông báo
+  - `reking/excel_instances.py` — tìm mọi tiến trình Excel, nghe `WorkbookOpen`
+  - `reking/winevents.py` — `SetWinEventHook`: biết khi cửa sổ Excel xuất hiện
+  - `reking/xlstart.py` — quét/cách ly/theo dõi XLSTART (`ReadDirectoryChangesW`)
+  - `reking/vbom.py` — bật AccessVBOM khi chạy, trả lại giá trị gốc khi thoát (kể cả sau crash)
+  - `reking/tray.py`, `reking/app.py` — icon khay, thông báo, vòng lặp sự kiện
+- [ ] Bước 3 — sửa offline khi file được nhả khóa (sheet KING mồ côi, VBA hỏng)
+- [ ] Bước 4 — đóng gói `ReKing.exe`
 
-## 📋 Yêu Cầu Hệ Thống
-
-- **Hệ điều hành**: Windows
-- **Python**: 3.10 trở lên (khuyến nghị 3.12)
-- **Microsoft Excel**: Cần thiết cho chế độ Bảo vệ Real-time và chức năng thay thế `vbaProject.bin` qua COM.
-- **Thư viện Python** (`requirements.txt`):
-  - `pywin32>=306`
-  - `psutil>=5.9.0`
-  - `openpyxl>=3.1.0`
-  - `pyxlsb>=1.0.10`
-
----
-
-## 🚀 Cài Đặt & Sử Dụng
-
-### Cài đặt thư viện
-```powershell
-cd re-king
-pip install -r requirements.txt
-```
-
-### Chạy giao diện đồ họa (GUI - Khuyến nghị)
-```powershell
-python gui.py
-```
-
-### Chạy bằng dòng lệnh (CLI)
-- Quét và dọn virus macro theo thời gian thực qua console:
-  ```powershell
-  python main.py
-  ```
-- Script thay thế `vbaProject.bin` cho file Excel bị lỗi VBA:
-  ```powershell
-  python main_2.py
-  ```
-
----
-
-## 🧪 Chạy Kiểm Thử (Tests)
+## Dùng thử
 
 ```powershell
 cd re-king
-pytest test_app_core.py
+pip install pywin32
+python -m reking                           # app khay (Thoát: chuột phải icon > Thoát RE-KING)
+python -m reking restore-vbom              # trả AccessVBOM về giá trị gốc nếu app bị tắt đột ngột
+python -m reking scan "file.xlsb"          # chỉ đọc, không sửa
+python -m reking scan "file.xlsb" --json
+python -m pytest
 ```
 
----
+Mã thoát `1` = có dấu hiệu KING, `0` = sạch.
 
-## 📦 Đóng Gói Thành File Thực Thi (`.exe`)
+## Bước 0 — chạy trên máy có Excel
 
-Sử dụng `PyInstaller` trong môi trường build riêng để xuất ra file `dist\ReKing.exe` chạy độc lập không cần cài Python:
+Đóng hết Excel, rồi:
 
 ```powershell
-cd re-king
-
-python -m venv .build_venv
-.\.build_venv\Scripts\python.exe -m pip install --upgrade pip
-.\.build_venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
-
-.\.build_venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --onefile --windowed --name "ReKing" gui.py
+powershell -ExecutionPolicy Bypass -File tools\probe_excel.ps1 -Sample "C:\path\file.xlsb"
 ```
 
-File sau khi build nằm tại: `re-king\dist\ReKing.exe`.
+Script chỉ làm việc trên bản sao trong `%TEMP%\reking_probe`, khóa macro, tạm đổi rồi khôi phục `AccessVBOM`. Gửi lại `%TEMP%\reking_probe\probe_report.json`.
 
----
+## Chính sách lưu khi đã gỡ
 
-## 📁 Cấu Trúc Thư Mục
+| Tình trạng workbook | Hành động |
+|---|---|
+| Không có thay đổi chưa lưu | Tự `Save` (file vẫn mở) |
+| Người dùng đang sửa dở | Không lưu hộ; báo "sẽ được lưu khi bạn bấm Save" |
+| Chỉ đọc / file mới chưa lưu | Báo người dùng |
+| `KING.XLS` (file phát tán) | Đóng không lưu, cách ly file |
 
-```text
-re-king/
-├── app_core.py         # Lõi xử lý: VirusGuardEngine, ExcelRepairEngine, tiện ích XLSTART & tiến trình Excel
-├── gui.py              # Giao diện Tkinter (2 tab: Diệt Virus Macro & Sửa Lỗi File Excel + Activity Log)
-├── main.py             # Phiên bản CLI quét & bảo vệ macro virus theo vòng lặp
-├── main_2.py           # Script độc lập thay thế xl/vbaProject.bin
-├── test_app_core.py    # Unit tests cho các chức năng sửa lỗi và vô hiệu hóa dropper
-├── requirements.txt    # Danh sách thư viện phụ thuộc
-└── README.md           # Tài liệu hướng dẫn dự án
-```
+Nhật ký: `%LOCALAPPDATA%\ReKing\logs\reking.log`. File cách ly: `%LOCALAPPDATA%\ReKing\quarantine\`.
+
+## Lưu ý
+
+File Excel thật không được commit (`.gitignore`). Test dùng file tổng hợp trong `tests/builders.py`; muốn chạy với file thật: `set REKING_SAMPLE=C:\path\copy.xlsb`.

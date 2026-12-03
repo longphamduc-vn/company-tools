@@ -1,0 +1,146 @@
+import pytest
+
+from reking import live
+from tests.builders import DOC_HEADER, build_vba_bin, build_xlsb
+from tests.fake_excel import BUSY, GONE, FakeApp, FakeComError, FakeWorkbook
+
+KING_SHEET = ("KING", 2)          # xlSheetVeryHidden
+KING_MODULE = ("KING", 1)         # vbext_ct_StdModule
+
+
+def infected(app, **kw):
+    kw.setdefault("sheets", (("Data", -1), ("WORKING", 0), KING_SHEET))
+    kw.setdefault("names", (("Auto_Open", "=KING!$A$1"), ("Total", "=Data!$B$1")))
+    kw.setdefault("modules", (("ThisWorkbook", 100), ("Module1", 1), ("WORKING", 1), KING_MODULE))
+    return FakeWorkbook(app, "Report.xlsb", **kw)
+
+
+def test_removes_only_king_parts_and_saves_clean_workbook():
+    app = FakeApp()
+    wb = infected(app)
+    res = live.scan_and_fix(wb)
+    assert res.handled
+    assert wb.sheet_names() == ["Data", "WORKING"]
+    assert [n.Name for n in wb.Names] == ["Total"]
+    assert wb.module_names() == ["ThisWorkbook", "Module1", "WORKING"]
+    assert res.save == live.SAVE_DONE and wb.save_calls == 1
+    assert wb.save_saw_events is True             # user's BeforeSave macros still run
+    assert app.EnableEvents is True and app.DisplayAlerts is True
+    assert "Đã gỡ virus KING khỏi “Report.xlsb”" in res.message()
+    assert "Đã lưu file." in res.message()
+
+
+def test_clean_workbook_untouched():
+    app = FakeApp()
+    wb = FakeWorkbook(app, "Clean.xlsx", sheets=(("King", -1),), names=(("K", "=King!A1"),),
+                      modules=(("Module1", 1),))
+    res = live.scan_and_fix(wb)
+    assert not res.infected and res.message() is None
+    assert wb.save_calls == 0 and wb.sheet_names() == ["King"]
+
+
+def test_unsaved_user_edits_are_not_saved_for_them():
+    app = FakeApp()
+    wb = infected(app, saved=False)
+    res = live.scan_and_fix(wb)
+    assert res.handled and res.save == live.SAVE_PENDING and wb.save_calls == 0
+    assert "khi bạn bấm Save" in res.message()
+
+
+@pytest.mark.parametrize("kw,expected", [
+    (dict(read_only=True), live.SAVE_READ_ONLY),
+    (dict(path=""), live.SAVE_NEW_FILE),
+])
+def test_cannot_save_cases(kw, expected):
+    wb = infected(FakeApp(), **kw)
+    res = live.scan_and_fix(wb)
+    assert res.save == expected and wb.save_calls == 0 and res.handled
+
+
+def test_ems_like_half_removed_case():
+    # Excel may still expose an empty KING module and the very hidden sheet
+    wb = FakeWorkbook(FakeApp(), "EMS.xlsb",
+                      sheets=(("Info", -1), KING_SHEET, ("Done", 0)),
+                      modules=(("ThisWorkbook", 100), ("Sheet1", 100), KING_MODULE))
+    res = live.scan_and_fix(wb)
+    assert res.handled
+    assert wb.sheet_names() == ["Info", "Done"]
+    assert wb.module_names() == ["ThisWorkbook", "Sheet1"]
+
+
+def test_protected_structure_with_empty_password_is_restored():
+    wb = infected(FakeApp(), protect_structure=True)
+    res = live.scan_and_fix(wb)
+    assert res.handled and "KING" not in wb.sheet_names()
+    assert wb.ProtectStructure is True
+
+
+def test_protected_structure_with_password_reports_failure():
+    wb = infected(FakeApp(), protect_structure=True)
+    wb.protect_password = "secret"
+    res = live.scan_and_fix(wb)
+    assert not res.handled
+    assert "KING" in wb.sheet_names()
+    assert "mật khẩu" in res.message()
+    assert "KING" not in wb.module_names()          # the rest was still cleaned
+
+
+def test_vba_access_denied_falls_back_to_disk_and_reports(tmp_path):
+    vba = build_vba_bin([("ThisWorkbook", "document", DOC_HEADER.format("ThisWorkbook")),
+                         ("KING", "standard", "Sub ck_files()\r\nEnd Sub\r\n")])
+    (tmp_path / "Report.xlsb").write_bytes(build_xlsb([("Data", "visible", "rId1")], vba))
+    wb = infected(FakeApp(), path=str(tmp_path), sheets=(("Data", -1),), names=())
+    wb.VBProject.denied = True
+    res = live.scan_and_fix(wb)
+    assert res.vba_error and [f.kind.value for f in res.findings] == ["king_module"]
+    assert not res.handled and live.VBA_ACCESS_MESSAGE in res.message()
+
+
+def test_vba_locked_project():
+    wb = infected(FakeApp())
+    wb.VBProject.Protection = 1
+    wb.VBProject.remove_error = FakeComError(-2146827284, "Project is locked")
+    res = live.scan_and_fix(wb)
+    assert "VBA project đang khóa bằng mật khẩu" in res.message()
+
+
+def test_dropper_workbook_is_closed_without_saving():
+    app = FakeApp()
+    drop = FakeWorkbook(app, "KING.XLS", path=r"C:\Users\u\AppData\Roaming\Microsoft\Excel\XLSTART")
+    closed = []
+    res = live.scan_and_fix(drop, on_dropper_closed=closed.append)
+    assert drop.closed is False and res.save == live.SAVE_CLOSED_DROPPER
+    assert closed == [drop.FullName]
+    assert "Đã chặn và đóng file phát tán" in res.message()
+
+
+def test_app_hooks_reset_only_when_pointing_to_dropper():
+    app = FakeApp()
+    app.OnSheetActivate = "KING.XLS!ck_files"
+    app.OnWindow = "Book1.xlsb!MyHandler"
+    found = live.fix_app_hooks(app)
+    assert [f.target for f in found] == ["OnSheetActivate"]
+    assert app.OnSheetActivate == "" and app.OnWindow == "Book1.xlsb!MyHandler"
+
+
+def test_list_workbooks_includes_hidden_dropper_addin():
+    app = FakeApp()
+    FakeWorkbook(app, "A.xlsx")
+    FakeWorkbook(app, "KING.XLA", addin=True)
+    assert [w.Name for w in live.list_workbooks(app)] == ["A.xlsx", "KING.XLA"]
+
+
+def test_busy_and_gone_are_classified():
+    app = FakeApp()
+    app.busy_reads = 1
+    with pytest.raises(live.ExcelBusy):
+        live.list_workbooks(app)
+    assert isinstance(live.classify(FakeComError(GONE)), live.ExcelGone)
+    assert isinstance(live.classify(FakeComError(BUSY)), live.ExcelBusy)
+
+
+def test_decide_save():
+    assert live.decide_save(True, False, r"C:\x") == live.SAVE_DONE
+    assert live.decide_save(False, False, r"C:\x") == live.SAVE_PENDING
+    assert live.decide_save(True, True, r"C:\x") == live.SAVE_READ_ONLY
+    assert live.decide_save(True, False, "") == live.SAVE_NEW_FILE

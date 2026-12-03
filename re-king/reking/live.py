@@ -1,0 +1,374 @@
+"""Remove KING artefacts from workbooks that are OPEN in Excel (via COM).
+
+Works on duck-typed objects (Excel's COM Workbook / Application) so the
+logic is testable with fakes. Rules come from :mod:`reking.signatures`;
+nothing outside those findings is ever touched.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Callable, Iterator, List, Optional, Tuple
+
+from . import signatures as sig
+
+log = logging.getLogger(__name__)
+
+# VBIDE vbext_ComponentType
+_VBEXT_KIND = {1: "standard", 2: "class", 3: "form", 11: "designer", 100: "document"}
+XL_SHEET_VISIBLE = -1
+VBA_ACCESS_MESSAGE = ("Excel chưa cho phép truy cập VBA — hãy đóng hẳn Excel rồi mở lại "
+                      "để RE-KING gỡ được module KING")
+
+# HRESULTs meaning "Excel is busy, try later" (modal dialog, cell edit, ...).
+BUSY_HRESULTS = frozenset({
+    -2147418111,  # RPC_E_CALL_REJECTED
+    -2147417846,  # RPC_E_SERVERCALL_RETRYLATER
+    -2146777998,  # VBA_E_IGNORE (0x800AC472)
+})
+# HRESULTs meaning the Excel process is gone.
+GONE_HRESULTS = frozenset({
+    -2147023174,  # RPC_S_SERVER_UNAVAILABLE
+    -2147417848,  # RPC_E_DISCONNECTED
+    -2147023170,  # RPC_S_CALL_FAILED
+})
+
+
+class ExcelBusy(RuntimeError):
+    """Excel rejected the call; retry later."""
+
+
+class ExcelGone(RuntimeError):
+    """The Excel process behind the object has exited."""
+
+
+def hresult_of(exc: BaseException) -> Optional[int]:
+    hr = getattr(exc, "hresult", None)
+    if hr is None and getattr(exc, "args", None):
+        hr = exc.args[0] if isinstance(exc.args[0], int) else None
+    return hr
+
+
+def classify(exc: BaseException) -> BaseException:
+    hr = hresult_of(exc)
+    if hr in BUSY_HRESULTS:
+        return ExcelBusy(str(exc))
+    if hr in GONE_HRESULTS:
+        return ExcelGone(str(exc))
+    return exc
+
+
+def _raise_if_transient(exc: BaseException) -> None:
+    c = classify(exc)
+    if isinstance(c, (ExcelBusy, ExcelGone)):
+        raise c from exc
+
+
+# --------------------------------------------------------------------------
+# result & user message
+# --------------------------------------------------------------------------
+
+SAVE_DONE = "saved"
+SAVE_PENDING = "pending_user_save"      # user had unsaved edits: we do not save for them
+SAVE_NEW_FILE = "new_unsaved_file"      # never saved workbook (no path)
+SAVE_READ_ONLY = "read_only"
+SAVE_FAILED = "save_failed"
+SAVE_NOT_NEEDED = "not_needed"
+SAVE_CLOSED_DROPPER = "closed_dropper"
+
+
+@dataclass
+class LiveResult:
+    workbook: str
+    full_name: str = ""
+    findings: List[sig.Finding] = field(default_factory=list)
+    removed: List[str] = field(default_factory=list)
+    failed: List[str] = field(default_factory=list)
+    vba_error: Optional[str] = None
+    save: str = SAVE_NOT_NEEDED
+
+    @property
+    def infected(self) -> bool:
+        return bool(self.findings)
+
+    @property
+    def handled(self) -> bool:
+        return self.infected and not self.failed
+
+    def message(self) -> Optional[str]:
+        """Vietnamese notification text; None when there is nothing to say."""
+        if not self.infected:
+            return None
+        name = self.workbook
+        if self.save == SAVE_CLOSED_DROPPER:
+            return f"Đã chặn và đóng file phát tán virus “{name}”."
+        what = sig.summarize(self.findings)
+        if self.failed:
+            return (f"Phát hiện virus KING trong “{name}” ({what}) nhưng chưa gỡ hết: "
+                    + "; ".join(self.failed))
+        tail = {
+            SAVE_DONE: "Đã lưu file.",
+            SAVE_PENDING: "File đang có thay đổi chưa lưu — phần đã gỡ sẽ được lưu khi bạn bấm Save.",
+            SAVE_NEW_FILE: "Hãy lưu file như bình thường.",
+            SAVE_READ_ONLY: "File đang mở chỉ đọc nên chưa lưu được — hãy Save As sang file khác.",
+            SAVE_FAILED: "Chưa lưu được file — hãy bấm Save.",
+        }.get(self.save, "")
+        return f"Đã gỡ virus KING khỏi “{name}” ({what}). {tail}".strip()
+
+
+def decide_save(saved_before: bool, read_only: bool, path: str) -> str:
+    if not path:
+        return SAVE_NEW_FILE
+    if read_only:
+        return SAVE_READ_ONLY
+    return SAVE_DONE if saved_before else SAVE_PENDING
+
+
+# --------------------------------------------------------------------------
+# reading
+# --------------------------------------------------------------------------
+
+def _get(obj, attr, default=None):
+    try:
+        return getattr(obj, attr)
+    except Exception as exc:  # COM property errors
+        _raise_if_transient(exc)
+        return default
+
+
+def read_snapshot(wb) -> Tuple[sig.WorkbookSnapshot, Optional[str]]:
+    """Snapshot of an open workbook. Returns (snapshot, vba_error)."""
+    snap = sig.WorkbookSnapshot(name=_get(wb, "Name", "") or "")
+    try:
+        for sh in wb.Sheets:
+            snap.sheets.append(sig.SheetInfo(sh.Name, sig.visibility_from_com(_get(sh, "Visible", -1))))
+        for nm in wb.Names:
+            snap.names.append(sig.NameInfo(_get(nm, "Name", ""), _get(nm, "RefersTo", None)))
+    except Exception as exc:
+        _raise_if_transient(exc)
+        raise
+
+    vba_error = None
+    try:
+        for comp in wb.VBProject.VBComponents:
+            snap.modules.append(sig.ModuleInfo(comp.Name, _VBEXT_KIND.get(int(comp.Type), "other")))
+    except Exception as exc:
+        _raise_if_transient(exc)
+        vba_error = str(exc) or exc.__class__.__name__
+    return snap, vba_error
+
+
+def modules_from_disk(path: str) -> Optional[List[sig.ModuleInfo]]:
+    """Fallback when VBA is not accessible through COM: read the file on disk
+    (Excel allows shared reads of open workbooks)."""
+    if not path or not os.path.isfile(path):
+        return None
+    from .filescan import scan_file
+    try:
+        return scan_file(path).snapshot.modules
+    except (OSError, ValueError):
+        return None
+
+
+# --------------------------------------------------------------------------
+# fixing
+# --------------------------------------------------------------------------
+
+@contextmanager
+def quiet_app(app) -> Iterator[None]:
+    """Disable events and alerts for the duration, then restore them."""
+    prev = {}
+    for prop, value in (("EnableEvents", False), ("DisplayAlerts", False)):
+        try:
+            prev[prop] = getattr(app, prop)
+            setattr(app, prop, value)
+        except Exception as exc:
+            _raise_if_transient(exc)
+    try:
+        yield
+    finally:
+        for prop, value in prev.items():
+            try:
+                setattr(app, prop, value)
+            except Exception:
+                log.warning("could not restore Application.%s", prop)
+
+
+def fix_app_hooks(app) -> List[sig.Finding]:
+    """Reset Application.OnSheetActivate & co. that call into the dropper."""
+    hooks = {p: _get(app, p, None) for p in sig.APP_HOOK_PROPERTIES}
+    findings = sig.evaluate_app_hooks(hooks)
+    for f in findings:
+        try:
+            setattr(app, f.target, "")
+            log.info("reset Application.%s (was %r)", f.target, f.detail)
+        except Exception as exc:
+            _raise_if_transient(exc)
+            log.warning("could not reset Application.%s: %s", f.target, exc)
+    return findings
+
+
+def _remove_module(wb, name: str) -> Optional[str]:
+    try:
+        comps = wb.VBProject.VBComponents
+        for comp in comps:
+            if comp.Name == name and _VBEXT_KIND.get(int(comp.Type)) == "standard":
+                comps.Remove(comp)
+                return None
+        return None  # already gone
+    except Exception as exc:
+        _raise_if_transient(exc)
+        if _get(_get(wb, "VBProject"), "Protection", 0) == 1:
+            return "VBA project đang khóa bằng mật khẩu"
+        return f"không xóa được module {name} ({_short(exc)})"
+
+
+def _remove_name(wb, name: str) -> Optional[str]:
+    try:
+        for nm in wb.Names:
+            if nm.Name == name:
+                nm.Delete()
+                return None
+        return None
+    except Exception as exc:
+        _raise_if_transient(exc)
+        return f"không xóa được tên {name} ({_short(exc)})"
+
+
+def _remove_sheet(wb, name: str) -> Optional[str]:
+    target = None
+    for sh in wb.Sheets:
+        if sh.Name == name:
+            target = sh
+            break
+    if target is None:
+        return None
+    protected = bool(_get(wb, "ProtectStructure", False))
+    try:
+        if protected:
+            try:
+                wb.Unprotect("")
+            except Exception as exc:
+                _raise_if_transient(exc)
+                return "cấu trúc workbook đang khóa bằng mật khẩu"
+        target.Visible = XL_SHEET_VISIBLE
+        target.Delete()
+        return None
+    except Exception as exc:
+        _raise_if_transient(exc)
+        return f"không xóa được sheet {name} ({_short(exc)})"
+    finally:
+        if protected:
+            try:
+                wb.Protect("", True)
+            except Exception:
+                log.warning("could not re-protect workbook structure of %s", _get(wb, "Name"))
+
+
+def _short(exc: BaseException) -> str:
+    text = str(exc)
+    return text if len(text) <= 120 else text[:117] + "..."
+
+
+def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) -> LiveResult:
+    """Detect KING artefacts in one open workbook and remove only those.
+
+    Raises ExcelBusy / ExcelGone for the caller to retry or drop.
+    """
+    snap, vba_error = read_snapshot(wb)
+    full_name = _get(wb, "FullName", "") or ""
+    if vba_error:
+        disk = modules_from_disk(full_name)
+        if disk is not None:
+            snap.modules = disk
+    result = LiveResult(workbook=snap.name, full_name=full_name, vba_error=vba_error)
+    result.findings = sig.evaluate_workbook(snap)
+    if not result.findings:
+        return result
+
+    app = _get(wb, "Application")
+
+    if any(f.kind == sig.FindingKind.DROPPER_WORKBOOK for f in result.findings):
+        try:
+            with quiet_app(app):
+                wb.Close(False)
+            result.save = SAVE_CLOSED_DROPPER
+            result.removed.append(snap.name)
+            if on_dropper_closed and full_name:
+                on_dropper_closed(full_name)
+        except Exception as exc:
+            _raise_if_transient(exc)
+            result.failed.append(f"không đóng được file phát tán ({_short(exc)})")
+        return result
+
+    saved_before = bool(_get(wb, "Saved", True))
+    with quiet_app(app):
+        # names first (they point at the sheet), then the module, then the sheet
+        order = {sig.FindingKind.KING_NAME: 0, sig.FindingKind.KING_MODULE: 1, sig.FindingKind.KING_SHEET: 2}
+        for f in sorted(result.findings, key=lambda f: order.get(f.kind, 9)):
+            if f.kind == sig.FindingKind.KING_NAME:
+                err = _remove_name(wb, f.target)
+            elif f.kind == sig.FindingKind.KING_MODULE:
+                err = (VBA_ACCESS_MESSAGE if vba_error else _remove_module(wb, f.target))
+            elif f.kind == sig.FindingKind.KING_SHEET:
+                err = _remove_sheet(wb, f.target)
+            else:
+                continue
+            if err:
+                result.failed.append(err)
+            else:
+                result.removed.append(f"{f.kind.value}:{f.target}")
+
+    if not result.removed:
+        return result
+    result.save = decide_save(saved_before, bool(_get(wb, "ReadOnly", False)), _get(wb, "Path", "") or "")
+    if result.save == SAVE_DONE:
+        try:
+            with quiet_app_alerts(app):
+                wb.Save()
+        except Exception as exc:
+            _raise_if_transient(exc)
+            log.warning("save failed for %s: %s", snap.name, exc)
+            result.save = SAVE_FAILED
+    return result
+
+
+@contextmanager
+def quiet_app_alerts(app) -> Iterator[None]:
+    """Only DisplayAlerts off (events stay on so the user's own BeforeSave macros run)."""
+    prev = None
+    try:
+        prev = app.DisplayAlerts
+        app.DisplayAlerts = False
+    except Exception as exc:
+        _raise_if_transient(exc)
+    try:
+        yield
+    finally:
+        if prev is not None:
+            try:
+                app.DisplayAlerts = prev
+            except Exception:
+                pass
+
+
+def list_workbooks(app) -> List[object]:
+    """All open workbooks, plus dropper add-ins (add-ins are not enumerated)."""
+    books = []
+    try:
+        books.extend(app.Workbooks)
+    except Exception as exc:
+        _raise_if_transient(exc)
+        raise
+    seen = {(_get(b, "Name", "") or "").upper() for b in books}
+    for name in sig.DROPPER_FILENAMES:
+        if name in seen:
+            continue
+        try:
+            books.append(app.Workbooks(name))
+        except Exception as exc:
+            _raise_if_transient(exc)
+    return books

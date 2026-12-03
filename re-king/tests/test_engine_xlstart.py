@@ -1,0 +1,164 @@
+import os
+
+import pytest
+
+from reking import engine as engine_mod
+from reking import signatures as sig
+from reking import vba_ole, xlstart
+from tests.builders import build_cfb, build_vba_bin
+from tests.fake_excel import FakeApp, FakeWorkbook
+
+
+def dropper_bytes(with_virus=True):
+    src = "Sub ck_files()\r\nEnd Sub\r\n" if with_virus else "Sub Hello()\r\nEnd Sub\r\n"
+    name = "KING" if with_virus else "Module1"
+    inner = vba_ole.CompoundFile(build_vba_bin([(name, "standard", src)]))
+    streams = {f"_VBA_PROJECT_CUR/{p}": inner.read(p) for p in inner.streams()}
+    streams["Workbook"] = b"\0" * 64
+    return build_cfb(streams)
+
+
+class Harness:
+    def __init__(self, tmp_path):
+        self.timers, self.notes, self.gone = [], [], []
+        self.qdir = str(tmp_path / "quarantine")
+        self.eng = engine_mod.Engine(schedule=lambda d, fn: self.timers.append((d, fn)),
+                                     notify=lambda t, w: self.notes.append((t, w)),
+                                     on_instance_gone=self.gone.append,
+                                     quarantine_dir=self.qdir)
+
+    def run_timers(self):
+        while self.timers:
+            _, fn = self.timers.pop(0)
+            fn()
+
+
+def test_xlstart_quarantines_real_dropper_and_keeps_lookalike(tmp_path):
+    start = tmp_path / "XLSTART"
+    start.mkdir()
+    (start / "KING.XLS").write_bytes(dropper_bytes(True))
+    (start / "king.xlsb").write_bytes(b"not a workbook")     # name matches, no virus content
+    (start / "PERSONAL.XLSB").write_bytes(b"x")
+    (start / "MARKING.XLS").write_bytes(dropper_bytes(True))  # not a dropper name
+    h = Harness(tmp_path)
+    h.eng.sweep_xlstart([str(start)])
+    assert sorted(os.listdir(start)) == ["MARKING.XLS", "PERSONAL.XLSB", "king.xlsb"]
+    q = os.listdir(h.qdir)
+    assert len(q) == 1 and q[0].endswith("_KING.XLS.quarantined")
+    texts = [t for t, _ in h.notes]
+    assert any("Đã cách ly file phát tán virus “KING.XLS”" in t for t in texts)
+    assert any("“king.xlsb”" in t and "giữ nguyên" in t for t in texts)
+    assert h.eng.stats["files_quarantined"] == 1
+
+
+def test_locked_xlstart_file_is_retried(tmp_path, monkeypatch):
+    start = tmp_path / "XLSTART"
+    start.mkdir()
+    f = start / "KING.XLS"
+    f.write_bytes(dropper_bytes(True))
+    real = xlstart.scan_file
+    calls = {"n": 0}
+
+    def flaky(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("used by another process")
+        return real(path)
+
+    monkeypatch.setattr(xlstart, "scan_file", flaky)
+    h = Harness(tmp_path)
+    h.eng.on_xlstart_file(str(f))
+    assert h.notes == [] and len(h.timers) == 1
+    h.run_timers()
+    assert not f.exists() and len(os.listdir(h.qdir)) == 1
+
+
+def test_scan_instance_fixes_all_books_and_hooks(tmp_path):
+    app = FakeApp()
+    app.OnSheetActivate = "KING.XLS!ck_files"
+    a = FakeWorkbook(app, "A.xlsb", sheets=(("Data", -1), ("KING", 2)), modules=(("KING", 1),))
+    b = FakeWorkbook(app, "B.xlsx")
+    h = Harness(tmp_path)
+    results = h.eng.scan_instance(1234, app)
+    assert [r.workbook for r in results] == ["A.xlsb", "B.xlsx"]
+    assert a.sheet_names() == ["Data"] and b.save_calls == 0
+    assert app.OnSheetActivate == ""
+    assert len(h.notes) == 2
+    # re-scanning the same state does not repeat notifications
+    h.eng.scan_instance(1234, app)
+    assert len(h.notes) == 2
+
+
+def test_dropper_closed_then_quarantined(tmp_path):
+    start = tmp_path / "XLSTART"
+    start.mkdir()
+    (start / "KING.XLS").write_bytes(dropper_bytes(True))
+    app = FakeApp()
+    drop = FakeWorkbook(app, "KING.XLS", path=str(start))
+    h = Harness(tmp_path)
+    h.eng.on_workbook(1, drop)
+    assert drop.closed is False
+    assert not (start / "KING.XLS").exists()
+
+
+def test_busy_excel_is_retried_with_backoff(tmp_path):
+    app = FakeApp()
+    FakeWorkbook(app, "A.xlsb", sheets=(("KING", 2), ("Data", -1)))
+    app.busy_reads = 2
+    h = Harness(tmp_path)
+    h.eng.scan_instance(1, app)
+    assert [d for d, _ in h.timers] == [engine_mod.RETRY_DELAYS[0]]
+    h.run_timers()   # 2nd attempt still busy -> schedules 3rd, which succeeds
+    assert app.Workbooks[0].sheet_names() == ["Data"]
+
+
+def test_gone_instance_is_dropped(tmp_path):
+    app = FakeApp()
+    from tests.fake_excel import GONE, FakeComError
+
+    class Dead:
+        def __getattr__(self, item):
+            raise FakeComError(GONE, "RPC server unavailable")
+
+    h = Harness(tmp_path)
+    h.eng.on_workbook(77, Dead())
+    assert h.gone == [77]
+
+
+def test_candidate_dirs_dedup(monkeypatch, tmp_path):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    dirs = xlstart.candidate_dirs([str(tmp_path / "Microsoft" / "Excel" / "XLSTART"), ""])
+    assert dirs.count(str(tmp_path / "Microsoft" / "Excel" / "XLSTART")) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows registry")
+def test_vbom_enable_restore_roundtrip(tmp_path):
+    import winreg
+    from reking import vbom
+    root = r"Software\ReKingTest\Office"
+    sec = rf"{root}\16.0\Excel\Security"
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, sec) as k:
+            winreg.SetValueEx(k, "AccessVBOM", 0, winreg.REG_DWORD, 0)
+        winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, rf"{root}\15.0\Excel\Security").Close()
+        state = str(tmp_path / "state.json")
+        originals = vbom.enable(root, state)
+        assert originals == {"16.0": 0, "15.0": "missing"}
+        assert vbom._read(sec) == 1
+        # simulated crash + restart: originals must not be overwritten by the 1s we wrote
+        assert vbom.enable(root, state) == {"16.0": 0, "15.0": "missing"}
+        vbom.restore(root, state)
+        assert vbom._read(sec) == 0
+        assert vbom._read(rf"{root}\15.0\Excel\Security") is None
+        assert not os.path.exists(state)
+    finally:
+        for sub in (r"16.0\Excel\Security", r"16.0\Excel", "16.0", r"15.0\Excel\Security", r"15.0\Excel", "15.0"):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf"{root}\{sub}")
+            except OSError:
+                pass
+        for k in (root, r"Software\ReKingTest"):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, k)
+            except OSError:
+                pass
