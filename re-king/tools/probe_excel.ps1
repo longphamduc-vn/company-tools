@@ -27,6 +27,69 @@ $ErrorActionPreference = 'Stop'
 $work = Join-Path $env:TEMP 'reking_probe'
 $report = [ordered]@{ started = (Get-Date).ToString('s'); machine = $env:COMPUTERNAME; steps = [ordered]@{} }
 
+# Watches for VBA dialogs owned by EXCEL.EXE. "An error occurred while loading
+# 'KING'" is answered Yes (as RE-KING does); every dialog seen is recorded.
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+public static class DialogWatcher {
+    delegate bool EnumProc(IntPtr h, IntPtr p);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+
+    static readonly object Gate = new object();
+    static readonly List<string> Events = new List<string>();
+    static readonly HashSet<IntPtr> Seen = new HashSet<IntPtr>();
+    static volatile bool running;
+
+    static string Cls(IntPtr h) { var b = new StringBuilder(64); GetClassName(h, b, 64); return b.ToString(); }
+    static string Txt(IntPtr h) { var b = new StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
+
+    static void Scan() {
+        EnumWindows(delegate (IntPtr h, IntPtr p) {
+            if (!IsWindowVisible(h) || Cls(h) != "#32770") return true;
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            string proc = "";
+            try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+            if (!proc.Equals("EXCEL", StringComparison.OrdinalIgnoreCase)) return true;
+            lock (Gate) { if (Seen.Contains(h)) return true; Seen.Add(h); }
+            var texts = new List<string>();
+            EnumChildWindows(h, delegate (IntPtr c, IntPtr q) {
+                if (Cls(c).Equals("Static", StringComparison.OrdinalIgnoreCase)) { var t = Txt(c); if (t.Length > 0) texts.Add(t); }
+                return true; }, IntPtr.Zero);
+            string msg = string.Join(" ", texts.ToArray());
+            string action = "left open";
+            if (Regex.IsMatch(Txt(h), "(?i)visual\\s+basic") && Regex.IsMatch(msg, "['\u2018\u201c\"]KING['\u2019\u201d\"]")
+                && GetDlgItem(h, 6) != IntPtr.Zero) {
+                PostMessage(h, 0x0111, (IntPtr)6, GetDlgItem(h, 6));
+                action = "answered Yes";
+            }
+            lock (Gate) { Events.Add(DateTime.Now.ToString("HH:mm:ss") + " | " + Txt(h) + " | " + msg + " | " + action); }
+            return true; }, IntPtr.Zero);
+    }
+
+    public static void Start() {
+        running = true;
+        var t = new Thread(delegate () { while (running) { try { Scan(); } catch { } Thread.Sleep(250); } });
+        t.IsBackground = true; t.Start();
+    }
+    public static void Stop() { running = false; }
+    public static string[] Take() { lock (Gate) { var a = Events.ToArray(); Events.Clear(); return a; } }
+}
+"@
+
 function Save-Report {
     $path = Join-Path $work 'probe_report.json'
     $report | ConvertTo-Json -Depth 8 | Out-File -FilePath $path -Encoding utf8
@@ -81,6 +144,13 @@ function New-Excel {
 }
 
 function Open-Workbook($xl, $path, [bool]$readOnly) {
+    [void][DialogWatcher]::Take()
+    $res = Open-WorkbookInner $xl $path $readOnly
+    $res.dialogs = @([DialogWatcher]::Take())
+    return $res
+}
+
+function Open-WorkbookInner($xl, $path, [bool]$readOnly) {
     $m = [Type]::Missing
     try {
         return @{ wb = $xl.Workbooks.Open($path, 0, $readOnly); mode = 'normal'; error = $null }
@@ -185,6 +255,7 @@ foreach ($k in @("HKLM:\SOFTWARE\Microsoft\Office\$ver\Excel\Security",
 }
 $report.accessVbomOtherLocations = $other
 
+[DialogWatcher]::Start()
 try {
     # ------------------------------------------------ 1. AccessVBOM timing
     $s1 = [ordered]@{}
@@ -209,7 +280,7 @@ try {
     $copyA = Join-Path $work ("sample_readonly" + $ext)
     Copy-Item $Sample $copyA -Force
     $o = Open-Workbook $xl $copyA $true
-    $s2 = [ordered]@{ openMode = $o.mode; openError = $o.error; dump = $null }
+    $s2 = [ordered]@{ openMode = $o.mode; openError = $o.error; dialogs = $o.dialogs; dump = $null }
     if ($o.wb) { $s2.dump = Get-WorkbookDump $o.wb; $o.wb.Close($false) }
     $report.steps.sampleAsSeenByExcel = $s2
 
@@ -217,13 +288,14 @@ try {
     $copyB = Join-Path $work ("sample_live_fix" + $ext)
     Copy-Item $Sample $copyB -Force
     $o = Open-Workbook $xl $copyB $false
-    $s3 = [ordered]@{ openMode = $o.mode; openError = $o.error }
+    $s3 = [ordered]@{ openMode = $o.mode; openError = $o.error; dialogs = $o.dialogs }
     if ($o.wb) {
         $before = Get-WorkbookDump $o.wb
         $s3.removal = Remove-KingLive $o.wb
         $o.wb.Close($false)
         $o2 = Open-Workbook $xl $copyB $true
         $s3.reopenMode = $o2.mode; $s3.reopenError = $o2.error
+        $s3.reopenDialogs = $o2.dialogs   # the key question: does the VBA error come back?
         if ($o2.wb) {
             $after = Get-WorkbookDump $o2.wb
             $s3.after = $after
@@ -244,15 +316,24 @@ try {
     $wb.Sheets.Item(1).Name = 'Data'
     $wb.Sheets.Item(1).Range('A1').Value2 = 'WORKING'
     $wb.Sheets.Item(1).Range('B1').Formula = '=LEN(A1)'
-    $king = $wb.Excel4MacroSheets.Add()
-    $king.Name = 'KING'
-    $king.Range('A1').Value2 = 'harmless'
-    $king.Visible = 2   # xlSheetVeryHidden
-    [void]$wb.Names.Add('Auto_Open', '=KING!$A$1')
-    $m = $wb.VBProject.VBComponents.Add(1); $m.Name = 'KING'
-    $m.CodeModule.AddFromString("Sub ck_files()`r`n    ' harmless test stub`r`nEnd Sub")
-    $u = $wb.VBProject.VBComponents.Add(1); $u.Name = 'Module1'
-    $u.CodeModule.AddFromString("Sub WORKING()`r`n    MsgBox ""KING is a word in this line""`r`nEnd Sub")
+    $s4.build = [ordered]@{}
+    try {
+        $vbp = $wb.VBProject
+        $s4.build.vbProjectNull = ($null -eq $vbp)
+        $m = $vbp.VBComponents.Add(1); $m.Name = 'KING'
+        $m.CodeModule.AddFromString("Sub ck_files()`r`n    ' harmless test stub`r`nEnd Sub")
+        $u = $vbp.VBComponents.Add(1); $u.Name = 'Module1'
+        $u.CodeModule.AddFromString("Sub WORKING()`r`n    MsgBox ""KING is a word in this line""`r`nEnd Sub")
+        $s4.build.modules = 'ok'
+    } catch { $s4.build.modules = 'ERR:' + $_.Exception.Message }
+    try {
+        $king = $wb.Excel4MacroSheets.Add()
+        $king.Name = 'KING'
+        $king.Range('A1').Value2 = 'harmless'
+        $king.Visible = 2   # xlSheetVeryHidden
+        [void]$wb.Names.Add('Auto_Open', '=KING!$A$1')
+        $s4.build.macroSheet = 'ok'
+    } catch { $s4.build.macroSheet = 'ERR:' + $_.Exception.Message }
     $wb.SaveAs($syn, 50)
     $wb.Close($false)
     $o = Open-Workbook $xl $syn $false
@@ -275,6 +356,7 @@ catch {
     Write-Host $report.fatal -ForegroundColor Red
 }
 finally {
+    [DialogWatcher]::Stop()
     if ($null -eq $orig) { Remove-ItemProperty -Path $secKey -Name AccessVBOM -ErrorAction SilentlyContinue }
     else { Set-ItemProperty -Path $secKey -Name AccessVBOM -Value $orig -Type DWord }
     Start-Sleep 2

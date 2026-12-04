@@ -107,7 +107,16 @@ class ReKingApp:
         self._tray.notify(text[:255], warn)
 
     # ------------------------------------------------------------ handlers
-    def _on_window(self, hwnd: int, _cls: str) -> None:
+    def _on_window(self, hwnd: int, cls: str) -> None:
+        if cls == "#32770":
+            # Answer the "error while loading 'KING'" VBA dialog right away (pure Win32,
+            # no COM): Excel is blocked on it, and "No" would leave KING unremovable.
+            from . import vbadialog
+            try:
+                vbadialog.try_answer(hwnd)
+            except Exception:
+                log.exception("could not inspect dialog %s", hwnd)
+            return
         self._post(("window", hwnd, 0))
 
     def _on_workbook_open(self, pid: int, wb) -> None:

@@ -23,7 +23,7 @@ _WINEVENTPROC = ctypes.WINFUNCTYPE(
     None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
     wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
 
-WATCHED_CLASSES = ("XLMAIN", "EXCEL7")
+WATCHED_CLASSES = ("XLMAIN", "EXCEL7", "#32770")   # #32770 = dialog boxes (VBA load error)
 
 
 class ExcelWindowHook:
@@ -64,7 +64,7 @@ class ExcelWindowHook:
         cls = buf.value
         if cls not in WATCHED_CLASSES:
             return
-        top = hwnd if cls == "XLMAIN" else self._user32.GetAncestor(hwnd, 2)  # GA_ROOT
+        top = hwnd if cls != "EXCEL7" else self._user32.GetAncestor(hwnd, 2)  # GA_ROOT
         try:
             self._on_window(int(top or hwnd), cls)
         except Exception:
