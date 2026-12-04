@@ -35,7 +35,7 @@
   - `reking/vbom.py` — bật AccessVBOM khi chạy, trả lại giá trị gốc khi thoát (kể cả sau crash)
   - `reking/tray.py`, `reking/app.py` — icon khay, thông báo, vòng lặp sự kiện
 - [ ] Bước 3 — sửa offline khi file được nhả khóa (sheet KING mồ côi, VBA hỏng)
-- [ ] Bước 4 — đóng gói `ReKing.exe`
+- [x] Bước 4 — đóng gói `ReKing.exe` (`build.ps1`)
 
 ## Dùng thử
 
@@ -51,6 +51,19 @@ python -m pytest
 
 Mã thoát `1` = có dấu hiệu KING, `0` = sạch.
 
+## Đóng gói ReKing.exe (máy không cần Python)
+
+```powershell
+cd re-king
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+Kết quả: `dist\ReKing\ReKing.exe` (cả thư mục `dist\ReKing` đi cùng nhau) và `dist\ReKing-<version>.zip` để gửi cho người dùng.
+Build dùng môi trường ảo riêng `.build_venv`; icon tạo bằng `tools\make_icon.py`.
+
+Người dùng: giải nén zip → chạy `ReKing.exe` → icon khiên xanh hiện ở khay. Exe chưa ký số nên Windows SmartScreen có thể cảnh báo
+("More info" → "Run anyway"), hoặc chuột phải file zip → Properties → **Unblock** trước khi giải nén.
+
 ## Bước 0 — chạy trên máy có Excel
 
 Đóng hết Excel, rồi:
@@ -63,12 +76,16 @@ Script chỉ làm việc trên bản sao trong `%TEMP%\reking_probe`, khóa macr
 
 ## Chính sách lưu khi đã gỡ
 
-| Tình trạng workbook | Hành động |
+RE-KING **không bao giờ tự lưu** file của người dùng (file có thể đang mở chỉ đọc, đang dùng chung, hoặc có thay đổi người dùng chưa muốn lưu). Phần KING được gỡ trong bộ nhớ, rồi nhắc người dùng:
+
+| Tình trạng workbook | Thông báo |
 |---|---|
-| Không có thay đổi chưa lưu | Tự `Save` (file vẫn mở) |
-| Người dùng đang sửa dở | Không lưu hộ; báo "sẽ được lưu khi bạn bấm Save" |
-| Chỉ đọc / file mới chưa lưu | Báo người dùng |
+| File bình thường | "Hãy bấm Save (Ctrl+S) để lưu bản đã gỡ." |
+| Mở chỉ đọc | "Hãy Save As sang file khác để giữ bản đã gỡ." |
+| File mới chưa lưu | "Hãy lưu file như bình thường." |
 | `KING.XLS` (file phát tán) | Đóng không lưu, cách ly file |
+
+Nếu người dùng đóng mà không lưu, lần mở sau RE-KING gỡ lại và nhắc lại.
 
 Nhật ký: `%LOCALAPPDATA%\ReKing\logs\reking.log`. File cách ly: `%LOCALAPPDATA%\ReKing\quarantine\`.
 

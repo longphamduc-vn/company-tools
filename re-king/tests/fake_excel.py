@@ -29,6 +29,11 @@ class FakeComponents(list):
         if self._project.remove_error:
             raise self._project.remove_error
         self.remove(comp)
+        # real Excel: once the module is gone its module sheet is no longer
+        # enumerated (and cannot be deleted any more), yet it is saved back
+        for sh in [s for s in self._project.wb.Sheets if s.phantom == "module_sheet" and s.Name == comp.Name]:
+            self._project.wb.hidden_sheets.append(sh)
+            self._project.wb.Sheets.remove(sh)
         self._project.wb.Saved = False
 
 
@@ -61,6 +66,15 @@ class FakeSheet:
         return -4167   # xlWorksheet
 
     def Delete(self):  # noqa: N802
+        if self.phantom == "module_sheet":
+            # real Excel (probe 2026-12-04, Sample.xlsb): the orphan KING record is an
+            # Excel 5 module sheet; deleting it also removes the KING VBA module
+            self.wb.Sheets.remove(self)
+            comps = self.wb.VBProject._comps
+            for c in [c for c in comps if c.Name == self.Name]:
+                list.remove(comps, c)
+            self.wb.Saved = False
+            return
         if self.phantom:
             raise FakeComError(-2146827284, "Delete method of Worksheet class failed")
         if self.wb.ProtectStructure:
@@ -125,6 +139,7 @@ class FakeWorkbook:
         self.ProtectStructure = protect_structure
         self.protect_password: Optional[str] = None
         self.Sheets = [FakeSheet(self, *spec) for spec in sheets]
+        self.hidden_sheets = []   # module sheets Excel stopped enumerating but will save
         self.Names = [FakeName(self, n, r) for n, r in names]
         self.VBProject = FakeVBProject(self, [FakeComponent(n, t) for n, t in modules])
         self.save_calls = 0

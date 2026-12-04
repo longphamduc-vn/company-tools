@@ -71,11 +71,11 @@ def _raise_if_transient(exc: BaseException) -> None:
 # result & user message
 # --------------------------------------------------------------------------
 
-SAVE_DONE = "saved"
-SAVE_PENDING = "pending_user_save"      # user had unsaved edits: we do not save for them
+# RE-KING never saves for the user (the file may be open read-only, shared, or
+# hold edits the user does not want yet): it cleans in memory and asks them to save.
+SAVE_PENDING = "pending_user_save"      # normal file: user presses Save
 SAVE_NEW_FILE = "new_unsaved_file"      # never saved workbook (no path)
-SAVE_READ_ONLY = "read_only"
-SAVE_FAILED = "save_failed"
+SAVE_READ_ONLY = "read_only"            # opened read-only: user must Save As
 SAVE_NOT_NEEDED = "not_needed"
 SAVE_CLOSED_DROPPER = "closed_dropper"
 
@@ -114,23 +114,22 @@ class LiveResult:
         done = [f for f in self.findings if f"{f.kind.value}:{f.target}" in self.removed]
         what = sig.summarize(done)
         tail = {
-            SAVE_DONE: "Đã lưu file.",
-            SAVE_PENDING: "File đang có thay đổi chưa lưu — phần đã gỡ sẽ được lưu khi bạn bấm Save.",
+            SAVE_PENDING: "Hãy bấm Save (Ctrl+S) để lưu bản đã gỡ.",
             SAVE_NEW_FILE: "Hãy lưu file như bình thường.",
-            SAVE_READ_ONLY: "File đang mở chỉ đọc nên chưa lưu được — hãy Save As sang file khác.",
-            SAVE_FAILED: "Chưa lưu được file — hãy bấm Save.",
+            SAVE_READ_ONLY: "File đang mở chỉ đọc — hãy Save As sang file khác để giữ bản đã gỡ.",
         }.get(self.save, "")
         if self.leftovers:
             tail += " Còn sót bản ghi sheet ẩn KING rỗng (không chứa mã, vô hại)."
         return f"Đã gỡ virus KING khỏi “{name}” ({what}). {tail}".strip()
 
 
-def decide_save(saved_before: bool, read_only: bool, path: str) -> str:
+def decide_save(read_only: bool, path: str) -> str:
+    """What to tell the user about saving (RE-KING itself never saves)."""
     if not path:
         return SAVE_NEW_FILE
     if read_only:
         return SAVE_READ_ONLY
-    return SAVE_DONE if saved_before else SAVE_PENDING
+    return SAVE_PENDING
 
 
 # --------------------------------------------------------------------------
@@ -314,7 +313,6 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
             result.failed.append(f"không đóng được file phát tán ({_short(exc)})")
         return result
 
-    saved_before = bool(_get(wb, "Saved", True))
     with quiet_app(app):
         # names first (they point at the sheet), then the sheet, then the module:
         # on real Excel the orphan KING sheet is no longer enumerated once the
@@ -337,15 +335,7 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
     _verify(wb, result)
     if not result.removed:
         return result
-    result.save = decide_save(saved_before, bool(_get(wb, "ReadOnly", False)), _get(wb, "Path", "") or "")
-    if result.save == SAVE_DONE:
-        try:
-            with quiet_app_alerts(app):
-                wb.Save()
-        except Exception as exc:
-            _raise_if_transient(exc)
-            log.warning("save failed for %s: %s", snap.name, exc)
-            result.save = SAVE_FAILED
+    result.save = decide_save(bool(_get(wb, "ReadOnly", False)), _get(wb, "Path", "") or "")
     return result
 
 
@@ -371,25 +361,6 @@ def _verify(wb, result: LiveResult) -> None:
             log.info("orphan sheet record %s left in %s (Excel cannot delete it)", f.target, result.workbook)
         elif not any(f.target in e for e in result.failed):
             result.failed.append(f"{f.target} vẫn còn sau khi gỡ")
-
-
-@contextmanager
-def quiet_app_alerts(app) -> Iterator[None]:
-    """Only DisplayAlerts off (events stay on so the user's own BeforeSave macros run)."""
-    prev = None
-    try:
-        prev = app.DisplayAlerts
-        app.DisplayAlerts = False
-    except Exception as exc:
-        _raise_if_transient(exc)
-    try:
-        yield
-    finally:
-        if prev is not None:
-            try:
-                app.DisplayAlerts = prev
-            except Exception:
-                pass
 
 
 def list_workbooks(app) -> List[object]:

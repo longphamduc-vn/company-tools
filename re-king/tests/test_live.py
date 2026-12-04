@@ -15,7 +15,7 @@ def infected(app, **kw):
     return FakeWorkbook(app, "Report.xlsb", **kw)
 
 
-def test_removes_only_king_parts_and_saves_clean_workbook():
+def test_removes_only_king_parts_and_never_saves():
     app = FakeApp()
     wb = infected(app)
     res = live.scan_and_fix(wb)
@@ -23,11 +23,11 @@ def test_removes_only_king_parts_and_saves_clean_workbook():
     assert wb.sheet_names() == ["Data", "WORKING"]
     assert [n.Name for n in wb.Names] == ["Total"]
     assert wb.module_names() == ["ThisWorkbook", "Module1", "WORKING"]
-    assert res.save == live.SAVE_DONE and wb.save_calls == 1
-    assert wb.save_saw_events is True             # user's BeforeSave macros still run
+    assert res.save == live.SAVE_PENDING and wb.save_calls == 0
+    assert wb.Saved is False                      # Excel will prompt on close if the user forgets
     assert app.EnableEvents is True and app.DisplayAlerts is True
     assert "Đã gỡ virus KING khỏi “Report.xlsb”" in res.message()
-    assert "Đã lưu file." in res.message()
+    assert "Hãy bấm Save (Ctrl+S)" in res.message()
 
 
 def test_clean_workbook_untouched():
@@ -44,17 +44,17 @@ def test_unsaved_user_edits_are_not_saved_for_them():
     wb = infected(app, saved=False)
     res = live.scan_and_fix(wb)
     assert res.handled and res.save == live.SAVE_PENDING and wb.save_calls == 0
-    assert "khi bạn bấm Save" in res.message()
 
 
-@pytest.mark.parametrize("kw,expected", [
-    (dict(read_only=True), live.SAVE_READ_ONLY),
-    (dict(path=""), live.SAVE_NEW_FILE),
+@pytest.mark.parametrize("kw,expected,text", [
+    (dict(read_only=True), live.SAVE_READ_ONLY, "Save As sang file khác"),
+    (dict(path=""), live.SAVE_NEW_FILE, "Hãy lưu file như bình thường"),
 ])
-def test_cannot_save_cases(kw, expected):
+def test_save_hint_cases(kw, expected, text):
     wb = infected(FakeApp(), **kw)
     res = live.scan_and_fix(wb)
     assert res.save == expected and wb.save_calls == 0 and res.handled
+    assert text in res.message()
 
 
 def test_ems_like_half_removed_case():
@@ -140,10 +140,9 @@ def test_busy_and_gone_are_classified():
 
 
 def test_decide_save():
-    assert live.decide_save(True, False, r"C:\x") == live.SAVE_DONE
-    assert live.decide_save(False, False, r"C:\x") == live.SAVE_PENDING
-    assert live.decide_save(True, True, r"C:\x") == live.SAVE_READ_ONLY
-    assert live.decide_save(True, False, "") == live.SAVE_NEW_FILE
+    assert live.decide_save(False, r"C:\x") == live.SAVE_PENDING
+    assert live.decide_save(True, r"C:\x") == live.SAVE_READ_ONLY
+    assert live.decide_save(False, "") == live.SAVE_NEW_FILE
 
 
 def test_orphan_king_sheet_is_a_harmless_leftover_not_a_failure():
@@ -158,7 +157,7 @@ def test_orphan_king_sheet_is_a_harmless_leftover_not_a_failure():
     assert wb.module_names() == ["ThisWorkbook"]
     assert wb.sheet_names() == ["Sum", "KING", "Report"]
     msg = res.message()
-    assert "(module VBA KING)" in msg and "sheet ẩn KING rỗng" in msg and "Đã lưu file." in msg
+    assert "(module VBA KING)" in msg and "sheet ẩn KING rỗng" in msg and "Ctrl+S" in msg
 
 
 def test_reopening_cleaned_file_with_only_orphan_is_silent():
@@ -183,3 +182,25 @@ def test_vba_denied_module_not_counted_as_removed(tmp_path):
     wb.VBProject.denied = True
     res = live.scan_and_fix(wb)
     assert all(not r.startswith("king_module") for r in res.removed)
+
+
+def test_ems_module_sheet_is_deleted_first_and_takes_the_module_with_it():
+    # behaviour observed on real Excel 16 with a copy of the EMS file (probe 2026-12-04)
+    wb = FakeWorkbook(FakeApp(), "Sample.xlsb",
+                      sheets=(("Sheet1", 0), ("KING", 2, "module_sheet"), ("Info", -1)),
+                      modules=(("KING", 1), ("ThisWorkbook", 100), ("Sheet1", 100)))
+    res = live.scan_and_fix(wb)
+    assert res.handled and not res.leftovers and not res.failed
+    assert sorted(res.removed) == ["king_module:KING", "king_sheet:KING"]
+    assert wb.sheet_names() == ["Sheet1", "Info"] and wb.hidden_sheets == []
+    assert wb.module_names() == ["ThisWorkbook", "Sheet1"]
+    assert res.save == live.SAVE_PENDING and wb.save_calls == 0
+
+
+def test_module_first_order_would_strand_the_module_sheet():
+    # documents WHY the order matters: removing the module first hides the sheet for good
+    wb = FakeWorkbook(FakeApp(), "Sample.xlsb",
+                      sheets=(("Sheet1", 0), ("KING", 2, "module_sheet")),
+                      modules=(("KING", 1),))
+    wb.VBProject.VBComponents.Remove(wb.VBProject.VBComponents[0])
+    assert wb.sheet_names() == ["Sheet1"] and [s.Name for s in wb.hidden_sheets] == ["KING"]

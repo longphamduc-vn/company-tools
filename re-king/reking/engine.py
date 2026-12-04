@@ -65,7 +65,13 @@ class Engine:
                      [f.kind.value for f in res.findings], res.removed, res.failed, res.save, res.vba_error)
             if res.handled:
                 self.stats["workbooks_fixed"] += 1
-            self._say(res.full_name or res.workbook, res.message(), warn=bool(res.failed))
+            if res.removed:
+                # something was really removed now: always tell the user, even if the same
+                # file was cleaned earlier this session but closed without saving
+                log.info("notify: %s", res.message())
+                self._notify(res.message(), bool(res.failed))
+            else:
+                self._say(res.full_name or res.workbook, res.message(), warn=bool(res.failed))
         return res
 
     def scan_instance(self, key: object, app, attempt: int = 0) -> List[live.LiveResult]:

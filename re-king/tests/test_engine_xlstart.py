@@ -162,3 +162,14 @@ def test_vbom_enable_restore_roundtrip(tmp_path):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, k)
             except OSError:
                 pass
+
+
+def test_reopened_unsaved_file_is_announced_again(tmp_path):
+    # user closed without saving -> next open removes KING again -> must be told again
+    h = Harness(tmp_path)
+    for _ in range(2):
+        app = FakeApp()
+        wb = FakeWorkbook(app, "A.xlsb", sheets=(("Data", -1), ("KING", 2)), modules=(("KING", 1),))
+        h.eng.on_workbook(1, wb)
+        assert wb.save_calls == 0
+    assert len(h.notes) == 2
