@@ -77,11 +77,11 @@ def application_from_window(xlmain_hwnd: int):
 class _AppEvents:
     """Sink for Excel.Application events. Must stay tiny: Excel waits for it."""
 
-    _reking_post: Callable[[int, object], None]
-    _reking_pid: int
+    _kc_post: Callable[[int, object], None]
+    _kc_pid: int
 
     def OnWorkbookOpen(self, wb):  # noqa: N802 (COM event name)
-        self._reking_post(self._reking_pid, wb)
+        self._kc_post(self._kc_pid, wb)
 
 
 @dataclass
@@ -109,8 +109,8 @@ class InstanceRegistry:
         sink = None
         try:
             sink = win32com.client.WithEvents(app, _AppEvents)
-            sink._reking_post = self._wrap
-            sink._reking_pid = pid
+            sink._kc_post = self._wrap
+            sink._kc_pid = pid
         except Exception:
             log.exception("could not subscribe to Excel events (pid %s); scans still run", pid)
         inst = Instance(pid, app, sink)

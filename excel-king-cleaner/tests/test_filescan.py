@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from reking import filescan
+from kingcleaner import filescan
 from tests.builders import DOC_HEADER, build_vba_bin, build_xlsb, build_xlsm
 
 
@@ -44,7 +44,7 @@ def test_xlsm_defined_names(tmp_path):
 
 def test_xls_ole_dropper(tmp_path):
     from tests.builders import build_cfb
-    from reking import vba_ole
+    from kingcleaner import vba_ole
     inner = vba_ole.CompoundFile(build_vba_bin([("KING", "standard", "Sub ck_files()\r\nEnd Sub\r\n")]))
     streams = {f"_VBA_PROJECT_CUR/{p}": inner.read(p) for p in inner.streams()}
     streams["Workbook"] = b"\0" * 100
@@ -65,9 +65,9 @@ def test_not_excel(tmp_path):
     assert rep.errors == ["not an Excel workbook"]
 
 
-@pytest.mark.skipif(not os.environ.get("REKING_SAMPLE"), reason="set REKING_SAMPLE to a real infected copy")
+@pytest.mark.skipif(not os.environ.get("KINGCLEANER_SAMPLE"), reason="set KINGCLEANER_SAMPLE to a real infected copy")
 def test_real_sample():
-    rep = filescan.scan_file(os.environ["REKING_SAMPLE"])
+    rep = filescan.scan_file(os.environ["KINGCLEANER_SAMPLE"])
     assert {f.kind.value for f in rep.findings} >= {"king_module"}
 
 

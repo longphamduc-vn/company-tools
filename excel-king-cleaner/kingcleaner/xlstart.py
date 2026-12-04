@@ -57,16 +57,16 @@ class XlstartOutcome:
             if self.moved_to:
                 return f"Đã cách ly file phát tán virus “{name}” khỏi thư mục khởi động Excel."
             return (f"Phát hiện file phát tán “{name}” trong thư mục khởi động Excel nhưng chưa "
-                    f"cách ly được ({self.error}). RE-KING sẽ thử lại khi Excel nhả file.")
+                    f"cách ly được ({self.error}). Excel KING Cleaner sẽ thử lại khi Excel nhả file.")
         if self.action is sig.XlstartAction.REPORT:
             return (f"Có file tên “{name}” trong thư mục khởi động Excel nhưng không thấy mã virus — "
-                    "RE-KING giữ nguyên file này.")
+                    "Excel KING Cleaner giữ nguyên file này.")
         return None
 
 
 def quarantine_dir() -> str:
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "ReKing", "quarantine")
+    return os.path.join(base, "KingCleaner", "quarantine")
 
 
 def quarantine(path: str, dest_dir: Optional[str] = None) -> str:

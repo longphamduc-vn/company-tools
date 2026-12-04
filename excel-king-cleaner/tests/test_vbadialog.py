@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from reking import vbadialog
+from kingcleaner import vbadialog
 
 MSG = "An error occurred while loading 'KING'.  Do you want to continue loading the project?"
 TITLE = "Microsoft Visual Basic for Applications"

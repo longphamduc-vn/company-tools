@@ -12,7 +12,7 @@ log = logging.getLogger(__name__)
 _WM_TRAY = 0x0400 + 20          # WM_USER + 20
 _ID_SCAN, _ID_LOGS, _ID_QUIT = 1001, 1002, 1003
 _IDI_SHIELD = 32518
-TITLE = "RE-KING"
+TITLE = "Excel KING Cleaner"
 
 
 class TrayIcon:
@@ -29,7 +29,7 @@ class TrayIcon:
 
         wc = win32gui.WNDCLASS()
         wc.hInstance = win32api.GetModuleHandle(None)
-        wc.lpszClassName = "ReKingTrayWindow"
+        wc.lpszClassName = "KingCleanerTrayWindow"
         wc.lpfnWndProc = {
             _WM_TRAY: self._on_tray,
             win32con.WM_COMMAND: self._on_command,
@@ -45,7 +45,7 @@ class TrayIcon:
 
     def _load_icon(self):
         gui, con = self._gui, self._con
-        ico = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(__file__)), "reking.ico")
+        ico = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(__file__)), "kingcleaner.ico")
         if os.path.exists(ico):
             try:
                 return gui.LoadImage(0, ico, con.IMAGE_ICON, 0, 0, con.LR_LOADFROMFILE | con.LR_DEFAULTSIZE)
@@ -96,7 +96,7 @@ class TrayIcon:
         gui.AppendMenu(menu, con.MF_STRING, _ID_SCAN, "Quét ngay")
         gui.AppendMenu(menu, con.MF_STRING, _ID_LOGS, "Mở nhật ký")
         gui.AppendMenu(menu, con.MF_SEPARATOR, 0, "")
-        gui.AppendMenu(menu, con.MF_STRING, _ID_QUIT, "Thoát RE-KING")
+        gui.AppendMenu(menu, con.MF_STRING, _ID_QUIT, "Thoát Excel KING Cleaner")
         x, y = gui.GetCursorPos()
         gui.SetForegroundWindow(self.hwnd)
         gui.TrackPopupMenu(menu, con.TPM_LEFTALIGN | con.TPM_BOTTOMALIGN, x, y, 0, self.hwnd, None)

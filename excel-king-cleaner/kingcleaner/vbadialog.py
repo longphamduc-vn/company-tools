@@ -2,7 +2,7 @@
 
 Opening an infected workbook makes the VBA runtime ask whether to continue
 loading the project. Answering "No" leaves the VBA project unloaded, so the
-KING module can no longer be removed through COM. RE-KING therefore presses
+KING module can no longer be removed through COM. Excel KING Cleaner therefore presses
 "Yes" — only on that exact dialog, owned by EXCEL.EXE — and then removes the
 module as usual.
 """

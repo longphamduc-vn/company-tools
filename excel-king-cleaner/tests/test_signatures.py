@@ -1,7 +1,7 @@
 import pytest
 
-from reking import signatures as sig
-from reking.signatures import FindingKind, ModuleInfo, NameInfo, SheetInfo, WorkbookSnapshot
+from kingcleaner import signatures as sig
+from kingcleaner.signatures import FindingKind, ModuleInfo, NameInfo, SheetInfo, WorkbookSnapshot
 
 
 def kinds(findings):

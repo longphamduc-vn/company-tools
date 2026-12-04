@@ -3,22 +3,22 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "reking"
+name = "kingcleaner"
 version = "2.0.0.dev0"
 description = "Detect and remove the KING Excel macro virus from open workbooks."
-authors = [{ name = "Company Tools Team" }]
+authors = [{ name = "phamduclong04" }, { name = "Company Tools Team" }]
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["pywin32>=306"]   # offline scan (reking.filescan) needs only the stdlib
+dependencies = ["pywin32>=306"]   # offline scan (kingcleaner.filescan) needs only the stdlib
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
 [project.scripts]
-reking = "reking.__main__:main"
+kingcleaner = "kingcleaner.__main__:main"
 
 [tool.setuptools]
-packages = ["reking"]
+packages = ["kingcleaner"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,6 +1,6 @@
 import pytest
 
-from reking import live
+from kingcleaner import live
 from tests.builders import DOC_HEADER, build_vba_bin, build_xlsb
 from tests.fake_excel import BUSY, GONE, FakeApp, FakeComError, FakeWorkbook
 

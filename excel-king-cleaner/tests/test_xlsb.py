@@ -1,6 +1,6 @@
 import pytest
 
-from reking import xlsb
+from kingcleaner import xlsb
 from tests.builders import build_workbook_bin
 
 

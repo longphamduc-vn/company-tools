@@ -1,7 +1,7 @@
 """Remove KING artefacts from workbooks that are OPEN in Excel (via COM).
 
 Works on duck-typed objects (Excel's COM Workbook / Application) so the
-logic is testable with fakes. Rules come from :mod:`reking.signatures`;
+logic is testable with fakes. Rules come from :mod:`kingcleaner.signatures`;
 nothing outside those findings is ever touched.
 """
 
@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 _VBEXT_KIND = {1: "standard", 2: "class", 3: "form", 11: "designer", 100: "document"}
 XL_SHEET_VISIBLE = -1
 VBA_ACCESS_MESSAGE = ("Excel chưa cho phép truy cập VBA — hãy đóng hẳn Excel rồi mở lại "
-                      "để RE-KING gỡ được module KING")
+                      "để Excel KING Cleaner gỡ được module KING")
 
 # HRESULTs meaning "Excel is busy, try later" (modal dialog, cell edit, ...).
 BUSY_HRESULTS = frozenset({
@@ -71,7 +71,7 @@ def _raise_if_transient(exc: BaseException) -> None:
 # result & user message
 # --------------------------------------------------------------------------
 
-# RE-KING never saves for the user (the file may be open read-only, shared, or
+# Excel KING Cleaner never saves for the user (the file may be open read-only, shared, or
 # hold edits the user does not want yet): it cleans in memory and asks them to save.
 SAVE_PENDING = "pending_user_save"      # normal file: user presses Save
 SAVE_NEW_FILE = "new_unsaved_file"      # never saved workbook (no path)
@@ -124,7 +124,7 @@ class LiveResult:
 
 
 def decide_save(read_only: bool, path: str) -> str:
-    """What to tell the user about saving (RE-KING itself never saves)."""
+    """What to tell the user about saving (Excel KING Cleaner itself never saves)."""
     if not path:
         return SAVE_NEW_FILE
     if read_only:

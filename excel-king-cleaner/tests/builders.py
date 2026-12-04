@@ -7,7 +7,7 @@ import struct
 import zipfile
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from reking import vba_ole, xlsb
+from kingcleaner import vba_ole, xlsb
 
 _FREE, _END, _FATSECT, _NOSTREAM = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFF
 SECTOR, MINI, CUTOFF = 512, 64, 4096

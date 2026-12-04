@@ -14,11 +14,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('040904B0', [
         StringStruct('CompanyName', 'Company Tools'),
-        StringStruct('FileDescription', 'RE-KING - remove the KING Excel macro virus'),
+        StringStruct('LegalCopyright', 'Copyright (c) 2026 phamduclong04'),
+        StringStruct('FileDescription', 'Excel KING Cleaner - remove the KING Excel macro virus'),
         StringStruct('FileVersion', '2.0.0'),
-        StringStruct('InternalName', 'ReKing'),
-        StringStruct('OriginalFilename', 'ReKing.exe'),
-        StringStruct('ProductName', 'RE-KING'),
+        StringStruct('InternalName', 'KingCleaner'),
+        StringStruct('OriginalFilename', 'KingCleaner.exe'),
+        StringStruct('ProductName', 'Excel KING Cleaner'),
         StringStruct('ProductVersion', '2.0.0')
       ])
     ]),

@@ -1,9 +1,9 @@
 """Entry point.
 
-    ReKing.exe                     tray app (same as ``run``)
-    ReKing.exe run [--smoke N]     tray app; --smoke quits after N seconds
-    ReKing.exe scan <file> [--json]  offline read-only scan
-    ReKing.exe restore-vbom        put AccessVBOM back after a crash
+    KingCleaner.exe                     tray app (same as ``run``)
+    KingCleaner.exe run [--smoke N]     tray app; --smoke quits after N seconds
+    KingCleaner.exe scan <file> [--json]  offline read-only scan
+    KingCleaner.exe restore-vbom        put AccessVBOM back after a crash
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def _scan(files, as_json: bool) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="reking")
+    parser = argparse.ArgumentParser(prog="kingcleaner")
     sub = parser.add_subparsers(dest="cmd")
     p_run = sub.add_parser("run", help="tray app (default)")
     p_run.add_argument("--smoke", type=float, default=None, help=argparse.SUPPRESS)
@@ -78,10 +78,10 @@ def main(argv=None) -> int:
         vbom.restore()
         return 0
 
-    from .app import ReKingApp, prepare_win32com, setup_logging
+    from .app import KingCleanerApp, prepare_win32com, setup_logging
     setup_logging()
     prepare_win32com()
-    return ReKingApp(smoke_seconds=getattr(args, "smoke", None)).run()
+    return KingCleanerApp(smoke_seconds=getattr(args, "smoke", None)).run()
 
 
 if __name__ == "__main__":

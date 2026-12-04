@@ -1,7 +1,7 @@
 <#
-RE-KING step 0 probe. Run on a Windows machine WITH Microsoft Excel installed.
+Excel KING Cleaner step 0 probe. Run on a Windows machine WITH Microsoft Excel installed.
 
-What it does (all on COPIES in %TEMP%\reking_probe, macros force-disabled):
+What it does (all on COPIES in %TEMP%\kingcleaner_probe, macros force-disabled):
   1. AccessVBOM: does turning "Trust access to the VBA project" on take
      effect in an already running Excel, or only after a restart?
   2. Opens a copy of the given sample and records how Excel exposes the
@@ -17,18 +17,18 @@ modified.
 
 Usage (close Excel first):
   powershell -ExecutionPolicy Bypass -File probe_excel.ps1 -Sample "C:\path\file.xlsb"
-Send back: %TEMP%\reking_probe\probe_report.json
+Send back: %TEMP%\kingcleaner_probe\probe_report.json
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Sample
 )
 
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $env:TEMP 'reking_probe'
+$work = Join-Path $env:TEMP 'kingcleaner_probe'
 $report = [ordered]@{ started = (Get-Date).ToString('s'); machine = $env:COMPUTERNAME; steps = [ordered]@{} }
 
 # Watches for VBA dialogs owned by EXCEL.EXE. "An error occurred while loading
-# 'KING'" is answered Yes (as RE-KING does); every dialog seen is recorded.
+# 'KING'" is answered Yes (as Excel KING Cleaner does); every dialog seen is recorded.
 Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
@@ -223,8 +223,8 @@ function Compare-Fingerprints($before, $after) {
 
 # ---------------------------------------------------------------- preflight
 $m = $null
-if ([System.Threading.Mutex]::TryOpenExisting('Local\ReKing.Tray', [ref]$m)) {
-    Write-Host 'RE-KING is running. Quit it first (tray icon > Thoat RE-KING): it would work on the probe Excel too.' -ForegroundColor Yellow
+if ([System.Threading.Mutex]::TryOpenExisting('Local\KingCleaner.Tray', [ref]$m)) {
+    Write-Host 'Excel KING Cleaner is running. Quit it first (tray icon > Thoat Excel KING Cleaner): it would work on the probe Excel too.' -ForegroundColor Yellow
     exit 3
 }
 if (Get-Process EXCEL -ErrorAction SilentlyContinue) {

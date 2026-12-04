@@ -1,11 +1,11 @@
-"""Draw reking/reking.ico (shield + check mark). Needs Pillow; run once, commit the .ico."""
+"""Draw kingcleaner/kingcleaner.ico (shield + check mark). Needs Pillow; run once, commit the .ico."""
 
 import os
 import sys
 
 from PIL import Image, ImageDraw
 
-OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reking", "reking.ico")
+OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kingcleaner", "kingcleaner.ico")
 
 
 def draw(size: int) -> Image.Image:

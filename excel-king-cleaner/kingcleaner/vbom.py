@@ -1,8 +1,8 @@
 """'Trust access to the VBA project object model' (AccessVBOM) for Excel.
 
-RE-KING turns it on while it runs and puts the original value back when it
+Excel KING Cleaner turns it on while it runs and puts the original value back when it
 exits. Originals are written to a state file first, so a crash is undone at
-the next start (or with ``ReKing.exe --restore-vbom``).
+the next start (or with ``KingCleaner.exe --restore-vbom``).
 """
 
 from __future__ import annotations
@@ -26,7 +26,25 @@ def _winreg():
 
 def state_file() -> str:
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "KingCleaner", "vbom_state.json")
+
+
+def _legacy_state_file() -> str:
+    """Where the tool kept its state before it was renamed from RE-KING."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     return os.path.join(base, "ReKing", "vbom_state.json")
+
+
+def _adopt_legacy_state(state_path: str) -> None:
+    legacy = _legacy_state_file()
+    if os.path.exists(state_path) or not os.path.exists(legacy):
+        return
+    try:
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        os.replace(legacy, state_path)
+        log.info("adopted AccessVBOM state left by RE-KING: %s", legacy)
+    except OSError:
+        pass
 
 
 def excel_versions(root: str = OFFICE_ROOT) -> List[str]:
@@ -89,7 +107,9 @@ def _write(path: str, value) -> None:
 
 def enable(root: str = OFFICE_ROOT, state_path: Optional[str] = None) -> Dict[str, object]:
     """Set AccessVBOM=1 for every Excel version; return {version: original}."""
-    state_path = state_path or state_file()
+    if state_path is None:
+        state_path = state_file()
+        _adopt_legacy_state(state_path)
     originals = load_state(state_path)       # left over from a crash: keep the true originals
     for ver in excel_versions(root):
         key = rf"{root}\{ver}\Excel\Security"
@@ -116,7 +136,9 @@ def load_state(state_path: Optional[str] = None) -> Dict[str, object]:
 
 
 def restore(root: str = OFFICE_ROOT, state_path: Optional[str] = None) -> None:
-    state_path = state_path or state_file()
+    if state_path is None:
+        state_path = state_file()
+        _adopt_legacy_state(state_path)
     originals = load_state(state_path)
     for ver, value in originals.items():
         _write(rf"{root}\{ver}\Excel\Security", value)

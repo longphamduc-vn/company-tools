@@ -1,6 +1,6 @@
 """Read and write BIFF12 records (the binary parts inside .xlsb files).
 
-Only what RE-KING needs: the sheet list (BrtBundleSh), defined names (BrtName)
+Only what Excel KING Cleaner needs: the sheet list (BrtBundleSh), defined names (BrtName)
 and the workbook code name (BrtWbProp) from ``xl/workbook.bin``.
 """
 

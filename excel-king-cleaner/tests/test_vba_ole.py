@@ -4,7 +4,7 @@ import struct
 
 import pytest
 
-from reking import vba_ole
+from kingcleaner import vba_ole
 from tests.builders import DOC_HEADER, build_cfb, build_vba_bin
 
 

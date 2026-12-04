@@ -2,9 +2,9 @@ import os
 
 import pytest
 
-from reking import engine as engine_mod
-from reking import signatures as sig
-from reking import vba_ole, xlstart
+from kingcleaner import engine as engine_mod
+from kingcleaner import signatures as sig
+from kingcleaner import vba_ole, xlstart
 from tests.builders import build_cfb, build_vba_bin
 from tests.fake_excel import FakeApp, FakeWorkbook
 
@@ -134,8 +134,8 @@ def test_candidate_dirs_dedup(monkeypatch, tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="Windows registry")
 def test_vbom_enable_restore_roundtrip(tmp_path):
     import winreg
-    from reking import vbom
-    root = r"Software\ReKingTest\Office"
+    from kingcleaner import vbom
+    root = r"Software\KingCleanerTest\Office"
     sec = rf"{root}\16.0\Excel\Security"
     try:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, sec) as k:
@@ -157,7 +157,7 @@ def test_vbom_enable_restore_roundtrip(tmp_path):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf"{root}\{sub}")
             except OSError:
                 pass
-        for k in (root, r"Software\ReKingTest"):
+        for k in (root, r"Software\KingCleanerTest"):
             try:
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, k)
             except OSError:
@@ -173,3 +173,14 @@ def test_reopened_unsaved_file_is_announced_again(tmp_path):
         h.eng.on_workbook(1, wb)
         assert wb.save_calls == 0
     assert len(h.notes) == 2
+
+
+def test_vbom_adopts_state_left_by_old_name(tmp_path, monkeypatch):
+    from kingcleaner import vbom
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    legacy = tmp_path / "ReKing" / "vbom_state.json"
+    legacy.parent.mkdir()
+    legacy.write_text('{"16.0": 0}', encoding="utf-8")
+    vbom._adopt_legacy_state(vbom.state_file())
+    assert not legacy.exists()
+    assert vbom.load_state() == {"16.0": 0}

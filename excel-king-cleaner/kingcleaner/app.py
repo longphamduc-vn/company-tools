@@ -1,4 +1,4 @@
-"""RE-KING tray application: one STA thread, event driven, no polling.
+"""Excel KING Cleaner tray application: one STA thread, event driven, no polling.
 
 Start-up: XLSTART sweep + one full scan of every running Excel instance.
 Then it only reacts to:
@@ -22,11 +22,11 @@ import threading
 import time
 from typing import Callable, Deque, List, Optional, Tuple
 
-log = logging.getLogger("reking")
+log = logging.getLogger("kingcleaner")
 
-APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "ReKing")
+APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "KingCleaner")
 LOG_DIR = os.path.join(APP_DIR, "logs")
-_MUTEX_NAME = "Local\\ReKing.Tray"
+_MUTEX_NAME = "Local\\KingCleaner.Tray"
 _ERROR_ALREADY_EXISTS = 183
 _INFINITE = 0xFFFFFFFF
 
@@ -34,7 +34,7 @@ _INFINITE = 0xFFFFFFFF
 def setup_logging() -> None:
     os.makedirs(LOG_DIR, exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(
-        os.path.join(LOG_DIR, "reking.log"), maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        os.path.join(LOG_DIR, "kingcleaner.log"), maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     root = logging.getLogger()
     root.setLevel(logging.INFO)
@@ -54,7 +54,7 @@ def prepare_win32com() -> None:
         gencache.is_readonly = False
 
 
-class ReKingApp:
+class KingCleanerApp:
     def __init__(self, smoke_seconds: Optional[float] = None):
         self._smoke = smoke_seconds
         self._queue: Deque[Tuple] = collections.deque()
@@ -189,7 +189,7 @@ class ReKingApp:
 
         mutex = win32event.CreateMutex(None, False, _MUTEX_NAME)
         if win32api.GetLastError() == _ERROR_ALREADY_EXISTS:
-            win32api.MessageBox(0, "RE-KING đang chạy ở khay hệ thống.", "RE-KING", 0x40)
+            win32api.MessageBox(0, "Excel KING Cleaner đang chạy ở khay hệ thống.", "Excel KING Cleaner", 0x40)
             return 0
 
         pythoncom.CoInitialize()
@@ -205,7 +205,7 @@ class ReKingApp:
             blocked = [v for v in vbom.excel_versions() if vbom.policy_blocks(v)]
             vbom.enable()
             if blocked:
-                self.notify("Chính sách công ty đang chặn quyền truy cập VBA: RE-KING chỉ phát hiện "
+                self.notify("Chính sách công ty đang chặn quyền truy cập VBA: Excel KING Cleaner chỉ phát hiện "
                             "được module KING, không tự gỡ được.", True)
 
             if not hook.start():
@@ -225,7 +225,7 @@ class ReKingApp:
             self._scan_all(startup=True)
             n = len(self._registry.instances)
             if not self._notes:
-                self.notify("RE-KING đang bảo vệ Excel. "
+                self.notify("Excel KING Cleaner đang bảo vệ Excel. "
                             + (f"Đã kiểm tra {n} Excel đang mở — không thấy virus KING." if n
                                else "Sẽ tự kiểm tra mỗi khi bạn mở file Excel."))
             if self._smoke:
@@ -238,7 +238,7 @@ class ReKingApp:
             vbom.restore()
             pythoncom.CoUninitialize()
             mutex.Close()
-            log.info("RE-KING stopped; stats=%s", self._engine.stats)
+            log.info("Excel KING Cleaner stopped; stats=%s", self._engine.stats)
         return 0
 
     def _loop(self) -> None:
