@@ -5,3 +5,6 @@
 *.xlsx
 *.xla
 *.xlam
+
+# probe output holds sheet/defined-name lists of real company files
+probe_report*.json

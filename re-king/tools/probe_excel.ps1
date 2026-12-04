@@ -54,9 +54,13 @@ function Get-WorkbookDump($wb) {
         $fp = $null; if ($sh.Name -ne 'KING') { $fp = Get-Fingerprint $sh }
         $d.sheets += [ordered]@{ name = $sh.Name; visible = $sh.Visible; type = $t; codeName = $sh.CodeName; fingerprint = $fp }
     }
+    $d.nameCount = 0
     foreach ($n in $wb.Names) {
+        $d.nameCount++
         $r = $null; try { $r = $n.RefersTo } catch {}
-        $d.names += [ordered]@{ name = $n.Name; refersTo = $r; visible = $n.Visible }
+        if (("$r" -match 'KING') -or ($n.Name -match '^(Auto_Open|Auto_Close)')) {
+            $d.names += [ordered]@{ name = $n.Name; refersTo = $r; visible = $n.Visible }
+        }
     }
     try {
         foreach ($c in $wb.VBProject.VBComponents) {
@@ -92,8 +96,28 @@ function Open-Workbook($xl, $path, [bool]$readOnly) {
     }
 }
 
+function Test-KingSheet($wb) {
+    foreach ($sh in $wb.Sheets) { if ($sh.Name -eq 'KING') { return $true } }
+    return $false
+}
+
 function Remove-KingLive($wb) {
-    $r = [ordered]@{ savedBefore = $wb.Saved; module = 'not found'; sheet = 'not found'; names = @(); savedAfter = $null; saveInPlace = $null; stillOpen = $null }
+    $r = [ordered]@{ savedBefore = $wb.Saved; module = 'not found'; sheet = [ordered]@{}; names = @(); savedAfter = $null; saveInPlace = $null; stillOpen = $null }
+    # sheet first: the previous run showed the orphan KING sheet vanishes from
+    # enumeration once the KING module is removed
+    $r.sheet.presentAtStart = Test-KingSheet $wb
+    $ks = $null
+    try { $ks = $wb.Sheets.Item('KING'); $r.sheet.itemByName = 'ok' } catch { $r.sheet.itemByName = 'ERR:' + $_.Exception.Message }
+    if ($ks) {
+        try { $r.sheet.type = $ks.Type } catch { $r.sheet.type = 'ERR:' + $_.Exception.Message }
+        try { $r.sheet.index = $ks.Index } catch { $r.sheet.index = 'ERR:' + $_.Exception.Message }
+        try { $ks.Visible = -1; $r.sheet.makeVisible = 'ok' } catch { $r.sheet.makeVisible = 'ERR:' + $_.Exception.Message }
+        try { $ks.Delete(); $r.sheet.delete = 'ok' } catch { $r.sheet.delete = 'ERR:' + $_.Exception.Message }
+        if (Test-KingSheet $wb) {
+            try { $wb.Application.DisplayAlerts = $false; $wb.Sheets.Item('KING').Delete(); $r.sheet.deleteRetry = 'ok' } catch { $r.sheet.deleteRetry = 'ERR:' + $_.Exception.Message }
+        }
+    }
+    $r.sheet.presentAfterSheetDelete = Test-KingSheet $wb
     try {
         foreach ($c in @($wb.VBProject.VBComponents)) {
             if ($c.Name -eq 'KING' -and $c.Type -eq 1) {
@@ -101,16 +125,12 @@ function Remove-KingLive($wb) {
             }
         }
     } catch { $r.module = 'VBProject ERR:' + $_.Exception.Message }
+    $r.sheet.presentAfterModuleRemove = Test-KingSheet $wb
     foreach ($n in @($wb.Names)) {
         $ref = ''; try { $ref = $n.RefersTo } catch {}
         if ($ref -match "(^|[=\s,(+\-*/&:;])'?KING'?!") {
             $nm = $n.Name
             try { $n.Delete(); $r.names += "$nm removed" } catch { $r.names += "$nm ERR:" + $_.Exception.Message }
-        }
-    }
-    foreach ($sh in @($wb.Sheets)) {
-        if ($sh.Name -eq 'KING') {
-            try { $sh.Visible = -1; $sh.Delete(); $r.sheet = 'removed' } catch { $r.sheet = 'ERR:' + $_.Exception.Message }
         }
     }
     $r.savedAfter = $wb.Saved
@@ -132,6 +152,11 @@ function Compare-Fingerprints($before, $after) {
 }
 
 # ---------------------------------------------------------------- preflight
+$m = $null
+if ([System.Threading.Mutex]::TryOpenExisting('Local\ReKing.Tray', [ref]$m)) {
+    Write-Host 'RE-KING is running. Quit it first (tray icon > Thoat RE-KING): it would work on the probe Excel too.' -ForegroundColor Yellow
+    exit 3
+}
 if (Get-Process EXCEL -ErrorAction SilentlyContinue) {
     Write-Host 'Please close all Excel windows first (the probe changes AccessVBOM temporarily).' -ForegroundColor Yellow
     exit 2
@@ -151,6 +176,14 @@ New-Item -Force -Path $secKey -ErrorAction SilentlyContinue | Out-Null
 $orig = (Get-ItemProperty -Path $secKey -Name AccessVBOM -ErrorAction SilentlyContinue).AccessVBOM
 $report.accessVbomOriginal = $orig
 $report.accessVbomPolicy = (Get-ItemProperty -Path $polKey -Name AccessVBOM -ErrorAction SilentlyContinue).AccessVBOM
+$other = [ordered]@{}
+foreach ($k in @("HKLM:\SOFTWARE\Microsoft\Office\$ver\Excel\Security",
+                 "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Office\$ver\Excel\Security",
+                 "HKLM:\SOFTWARE\Policies\Microsoft\Office\$ver\Excel\Security",
+                 "HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Microsoft\Office\$ver\Excel\Security")) {
+    $other[$k] = (Get-ItemProperty -Path $k -Name AccessVBOM -ErrorAction SilentlyContinue).AccessVBOM
+}
+$report.accessVbomOtherLocations = $other
 
 try {
     # ------------------------------------------------ 1. AccessVBOM timing
@@ -204,10 +237,13 @@ try {
     $s4 = [ordered]@{}
     $syn = Join-Path $work 'synthetic_infected.xlsb'
     if (Test-Path $syn) { Remove-Item $syn -Force }
-    $wb = $xl.Workbooks.Add()
-    $wb.Worksheets.Item(1).Name = 'Data'
-    $wb.Worksheets.Item(1).Range('A1').Value2 = 'WORKING'
-    $wb.Worksheets.Item(1).Range('B1').Formula = '=LEN(A1)'
+    $wb = $null
+    for ($i = 0; $i -lt 5 -and -not $wb; $i++) { try { $wb = $xl.Workbooks.Add() } catch {}; if (-not $wb) { Start-Sleep 1 } }
+    if (-not $wb) { throw 'Workbooks.Add() returned nothing (Excel busy?)' }
+    $s4.sheetsInNewWorkbook = $wb.Sheets.Count
+    $wb.Sheets.Item(1).Name = 'Data'
+    $wb.Sheets.Item(1).Range('A1').Value2 = 'WORKING'
+    $wb.Sheets.Item(1).Range('B1').Formula = '=LEN(A1)'
     $king = $wb.Excel4MacroSheets.Add()
     $king.Name = 'KING'
     $king.Range('A1').Value2 = 'harmless'

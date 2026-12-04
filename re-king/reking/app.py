@@ -126,6 +126,9 @@ class ReKingApp:
             inst = self._registry.attach(hwnd)
         except Exception as exc:
             c = live.classify(exc)
+            if getattr(exc, "winerror", None) == 1400 or (exc.args and exc.args[0] == 1400):
+                log.debug("Excel window %s closed before attaching", hwnd)   # ERROR_INVALID_WINDOW_HANDLE
+                return
             if isinstance(c, live.ExcelBusy) and attempt < 5:
                 self.schedule(0.5 * (2 ** attempt), lambda: self._post(("window", hwnd, attempt + 1)))
             else:

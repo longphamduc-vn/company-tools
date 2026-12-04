@@ -87,6 +87,7 @@ class LiveResult:
     findings: List[sig.Finding] = field(default_factory=list)
     removed: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)
+    leftovers: List[str] = field(default_factory=list)   # harmless remnants Excel will not delete
     vba_error: Optional[str] = None
     save: str = SAVE_NOT_NEEDED
 
@@ -105,10 +106,13 @@ class LiveResult:
         name = self.workbook
         if self.save == SAVE_CLOSED_DROPPER:
             return f"Đã chặn và đóng file phát tán virus “{name}”."
-        what = sig.summarize(self.findings)
         if self.failed:
-            return (f"Phát hiện virus KING trong “{name}” ({what}) nhưng chưa gỡ hết: "
-                    + "; ".join(self.failed))
+            return (f"Phát hiện virus KING trong “{name}” ({sig.summarize(self.findings)}) "
+                    "nhưng chưa gỡ hết: " + "; ".join(self.failed))
+        if not self.removed:
+            return None   # only a harmless remnant left from an earlier clean-up: nothing new to say
+        done = [f for f in self.findings if f"{f.kind.value}:{f.target}" in self.removed]
+        what = sig.summarize(done)
         tail = {
             SAVE_DONE: "Đã lưu file.",
             SAVE_PENDING: "File đang có thay đổi chưa lưu — phần đã gỡ sẽ được lưu khi bạn bấm Save.",
@@ -116,6 +120,8 @@ class LiveResult:
             SAVE_READ_ONLY: "File đang mở chỉ đọc nên chưa lưu được — hãy Save As sang file khác.",
             SAVE_FAILED: "Chưa lưu được file — hãy bấm Save.",
         }.get(self.save, "")
+        if self.leftovers:
+            tail += " Còn sót bản ghi sheet ẩn KING rỗng (không chứa mã, vô hại)."
         return f"Đã gỡ virus KING khỏi “{name}” ({what}). {tail}".strip()
 
 
@@ -144,7 +150,11 @@ def read_snapshot(wb) -> Tuple[sig.WorkbookSnapshot, Optional[str]]:
     snap = sig.WorkbookSnapshot(name=_get(wb, "Name", "") or "")
     try:
         for sh in wb.Sheets:
-            snap.sheets.append(sig.SheetInfo(sh.Name, sig.visibility_from_com(_get(sh, "Visible", -1))))
+            # A sheet record without a sheet part (EMS case) exposes a Name but its
+            # Type cannot be read: treat it as an orphan record.
+            has_part = _get(sh, "Type", None) is not None
+            snap.sheets.append(sig.SheetInfo(sh.Name, sig.visibility_from_com(_get(sh, "Visible", -1)),
+                                             has_part=has_part))
         for nm in wb.Names:
             snap.names.append(sig.NameInfo(_get(nm, "Name", ""), _get(nm, "RefersTo", None)))
     except Exception as exc:
@@ -306,8 +316,10 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
 
     saved_before = bool(_get(wb, "Saved", True))
     with quiet_app(app):
-        # names first (they point at the sheet), then the module, then the sheet
-        order = {sig.FindingKind.KING_NAME: 0, sig.FindingKind.KING_MODULE: 1, sig.FindingKind.KING_SHEET: 2}
+        # names first (they point at the sheet), then the sheet, then the module:
+        # on real Excel the orphan KING sheet is no longer enumerated once the
+        # KING module has been removed.
+        order = {sig.FindingKind.KING_NAME: 0, sig.FindingKind.KING_SHEET: 1, sig.FindingKind.KING_MODULE: 2}
         for f in sorted(result.findings, key=lambda f: order.get(f.kind, 9)):
             if f.kind == sig.FindingKind.KING_NAME:
                 err = _remove_name(wb, f.target)
@@ -317,11 +329,12 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
                 err = _remove_sheet(wb, f.target)
             else:
                 continue
-            if err:
+            if err and f.kind == sig.FindingKind.KING_SHEET and f.detail == "orphan record":
+                log.info("orphan %s could not be deleted (%s); left to verification", f.target, err)
+            elif err:
                 result.failed.append(err)
-            else:
-                result.removed.append(f"{f.kind.value}:{f.target}")
 
+    _verify(wb, result)
     if not result.removed:
         return result
     result.save = decide_save(saved_before, bool(_get(wb, "ReadOnly", False)), _get(wb, "Path", "") or "")
@@ -334,6 +347,30 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
             log.warning("save failed for %s: %s", snap.name, exc)
             result.save = SAVE_FAILED
     return result
+
+
+def _verify(wb, result: LiveResult) -> None:
+    """Re-read the workbook: only what is really gone counts as removed."""
+    after, vba_error_after = read_snapshot(wb)
+    still = {(f.kind, f.target) for f in sig.evaluate_workbook(after)}
+    # a name/sheet can disappear from evaluation once its sheet is gone: check presence directly
+    names = {n.name for n in after.names}
+    sheets = {s.name: s for s in after.sheets}
+    modules = {m.name for m in after.modules}
+    for f in result.findings:
+        present = {
+            sig.FindingKind.KING_NAME: f.target in names,
+            sig.FindingKind.KING_SHEET: f.target in sheets,
+            # without VBA access the module list is empty: unknown != removed
+            sig.FindingKind.KING_MODULE: bool(vba_error_after) or f.target in modules,
+        }.get(f.kind, (f.kind, f.target) in still)
+        if not present:
+            result.removed.append(f"{f.kind.value}:{f.target}")
+        elif f.kind == sig.FindingKind.KING_SHEET and not sheets[f.target].has_part:
+            result.leftovers.append(f"sheet:{f.target}")
+            log.info("orphan sheet record %s left in %s (Excel cannot delete it)", f.target, result.workbook)
+        elif not any(f.target in e for e in result.failed):
+            result.failed.append(f"{f.target} vẫn còn sau khi gỡ")
 
 
 @contextmanager

@@ -144,3 +144,42 @@ def test_decide_save():
     assert live.decide_save(False, False, r"C:\x") == live.SAVE_PENDING
     assert live.decide_save(True, True, r"C:\x") == live.SAVE_READ_ONLY
     assert live.decide_save(True, False, "") == live.SAVE_NEW_FILE
+
+
+def test_orphan_king_sheet_is_a_harmless_leftover_not_a_failure():
+    # real-Excel behaviour (probe 2026-12-04): Type unreadable, Delete fails
+    wb = FakeWorkbook(FakeApp(), "MDW.xlsb",
+                      sheets=(("Sum", 0), ("KING", 2, True), ("Report", -1)),
+                      modules=(("ThisWorkbook", 100), KING_MODULE))
+    res = live.scan_and_fix(wb)
+    assert res.handled and not res.failed
+    assert res.removed == ["king_module:KING"]
+    assert res.leftovers == ["sheet:KING"]
+    assert wb.module_names() == ["ThisWorkbook"]
+    assert wb.sheet_names() == ["Sum", "KING", "Report"]
+    msg = res.message()
+    assert "(module VBA KING)" in msg and "sheet ẩn KING rỗng" in msg and "Đã lưu file." in msg
+
+
+def test_reopening_cleaned_file_with_only_orphan_is_silent():
+    wb = FakeWorkbook(FakeApp(), "MDW.xlsb", sheets=(("Sum", 0), ("KING", 2, True)))
+    res = live.scan_and_fix(wb)
+    assert res.leftovers == ["sheet:KING"] and res.removed == []
+    assert res.message() is None and wb.save_calls == 0
+
+
+def test_removed_claims_are_verified():
+    # Delete "succeeds" but the sheet is still there -> must not be reported as removed
+    wb = infected(FakeApp())
+    king = [s for s in wb.Sheets if s.Name == "KING"][0]
+    king.Delete = lambda: None
+    res = live.scan_and_fix(wb)
+    assert "king_sheet:KING" not in res.removed
+    assert any("KING vẫn còn" in f for f in res.failed)
+
+
+def test_vba_denied_module_not_counted_as_removed(tmp_path):
+    wb = infected(FakeApp(), sheets=(("Data", -1),), names=())
+    wb.VBProject.denied = True
+    res = live.scan_and_fix(wb)
+    assert all(not r.startswith("king_module") for r in res.removed)

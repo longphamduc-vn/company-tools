@@ -48,10 +48,21 @@ class FakeVBProject:
 
 
 class FakeSheet:
-    def __init__(self, wb, name: str, visible: int = -1):
-        self.wb, self.Name, self.Visible = wb, name, visible
+    """phantom=True mimics the orphan KING record seen on real Excel: Name and
+    Visible work, Type raises, Delete fails."""
+
+    def __init__(self, wb, name: str, visible: int = -1, phantom: bool = False):
+        self.wb, self.Name, self.Visible, self.phantom = wb, name, visible, phantom
+
+    @property
+    def Type(self):  # noqa: N802
+        if self.phantom:
+            raise FakeComError(-2147352567, "Unable to get the Type property")
+        return -4167   # xlWorksheet
 
     def Delete(self):  # noqa: N802
+        if self.phantom:
+            raise FakeComError(-2146827284, "Delete method of Worksheet class failed")
         if self.wb.ProtectStructure:
             raise FakeComError(-2146827284, "workbook is protected")
         self.wb.Sheets.remove(self)
@@ -113,7 +124,7 @@ class FakeWorkbook:
         self.ReadOnly = read_only
         self.ProtectStructure = protect_structure
         self.protect_password: Optional[str] = None
-        self.Sheets = [FakeSheet(self, n, v) for n, v in sheets]
+        self.Sheets = [FakeSheet(self, *spec) for spec in sheets]
         self.Names = [FakeName(self, n, r) for n, r in names]
         self.VBProject = FakeVBProject(self, [FakeComponent(n, t) for n, t in modules])
         self.save_calls = 0
