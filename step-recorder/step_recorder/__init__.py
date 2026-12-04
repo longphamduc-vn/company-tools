@@ -14,4 +14,4 @@ if sys.platform == "win32":
         pass
 
 __version__ = "1.1.0"
-__author__ = "Company Tools Team"
+__author__ = "phamduclong04, Company Tools Team"

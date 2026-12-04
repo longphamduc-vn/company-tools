@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "python-step-recorder"
 version = "1.0.0"
 description = "A modern, cross-platform alternative to Windows Steps Recorder (PSR) written in Python."
-authors = [{ name = "Company Tools Team" }]
+authors = [{ name = "phamduclong04" }, { name = "Company Tools Team" }]
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [

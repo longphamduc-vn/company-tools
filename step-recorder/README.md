@@ -184,3 +184,8 @@ Kết quả: Toàn bộ **33** bài test tự động bao quát toàn bộ hệ 
 - **Chống spam sự kiện**: Tự động nhận diện double-click và loại trừ các cú click vào chính thanh công cụ của Step Recorder.
 - **Tiến trình ngầm (Background Threading)**: Chụp và xử lý ảnh trên luồng riêng biệt, không làm lag hoặc khựng con trỏ chuột khi người dùng thao tác nhanh.
 
+---
+
+## 👤 Tác giả
+
+**phamduclong04**
