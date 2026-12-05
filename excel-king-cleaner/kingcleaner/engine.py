@@ -15,7 +15,10 @@ from . import live, xlstart
 
 log = logging.getLogger(__name__)
 
-RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0)   # Excel busy: retry a few times, then give up
+# Excel / VBA busy: retry with growing gaps for ~4 minutes, then give up. A VBA error
+# box or break mode can last until the user reacts, so a few seconds is not enough.
+RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 60.0, 60.0)
+HOOKS_MESSAGE = "Đã vô hiệu hóa sự kiện mà virus KING cài vào Excel."
 
 
 class Engine:
@@ -38,20 +41,39 @@ class Engine:
         log.info("notify: %s", text)
         self._notify(text, warn)
 
-    def _retry(self, attempt: int, what: str, fn: Callable[[int], None]) -> None:
+    def _retry(self, attempt: int, what: str, fn: Callable[[int], None]) -> bool:
+        """Schedule another attempt; False when the retry budget is spent."""
         if attempt < len(RETRY_DELAYS):
             log.info("Excel busy while %s; retry #%d", what, attempt + 1)
             self._schedule(RETRY_DELAYS[attempt], lambda: fn(attempt + 1))
-        else:
-            log.warning("Excel stayed busy, gave up %s", what)
+            return True
+        log.warning("Excel stayed busy, gave up %s", what)
+        return False
+
+    def _fix_hooks(self, key: object, app) -> None:
+        if app is not None and live.fix_app_hooks(app):
+            self._say(f"hooks:{key}", HOOKS_MESSAGE)
 
     # ------------------------------------------------------------ workbooks
     def on_workbook(self, key: object, wb, attempt: int = 0) -> Optional[live.LiveResult]:
         """A workbook was opened (or found at a full scan) in Excel instance ``key``."""
+        retry = lambda a: self.on_workbook(key, wb, a)  # noqa: E731
         try:
+            # the virus re-arms Application.OnSheetActivate from inside the infected
+            # workbook: disarm it before and after touching that workbook
+            app = live._get(wb, "Application")
+            self._fix_hooks(key, app)
             res = live.scan_and_fix(wb, on_dropper_closed=self._dropper_closed)
+            self._fix_hooks(key, app)
+        except live.VbaBusy as busy:
+            log.info("%s: VBA not ready (%s)", busy.workbook, busy.detail)
+            if not self._retry(attempt, "waiting for VBA", retry):
+                self._say(f"vba-busy:{busy.workbook}",
+                          f"Phát hiện virus KING trong “{busy.workbook}” nhưng chưa gỡ được: "
+                          + live.VBA_BUSY_MESSAGE, warn=True)
+            return None
         except live.ExcelBusy:
-            self._retry(attempt, "scanning a workbook", lambda a: self.on_workbook(key, wb, a))
+            self._retry(attempt, "scanning a workbook", retry)
             return None
         except live.ExcelGone:
             self._on_gone(key)
@@ -61,8 +83,11 @@ class Engine:
             return None
         self.stats["workbooks_scanned"] += 1
         if res.infected:
-            log.info("%s: findings=%s removed=%s failed=%s save=%s vba_error=%s", res.full_name or res.workbook,
-                     [f.kind.value for f in res.findings], res.removed, res.failed, res.save, res.vba_error)
+            log.info("%s: findings=%s removed=%s failed=%s save=%s vba_error=%s vba_reset=%s",
+                     res.full_name or res.workbook, [f.kind.value for f in res.findings], res.removed,
+                     res.failed, res.save, res.vba_error, res.vba_reset)
+            if res.retry and self._retry(attempt, "removing the KING module", retry):
+                return res   # VBA deferred the removal: report once the retries settle
             if res.handled:
                 self.stats["workbooks_fixed"] += 1
             if res.removed:
@@ -78,9 +103,7 @@ class Engine:
         """Full pass over one Excel instance: app hooks, then every workbook."""
         results = []
         try:
-            hooks = live.fix_app_hooks(app)
-            if hooks:
-                self._say(f"hooks:{key}", "Đã vô hiệu hóa sự kiện mà virus KING cài vào Excel.")
+            self._fix_hooks(key, app)
             books = live.list_workbooks(app)
             for extra in (live._get(app, "StartupPath", ""), live._get(app, "AltStartupPath", "")):
                 if extra:

@@ -62,3 +62,51 @@ def test_try_answer_presses_yes_on_real_dialog(text, answered):
 def test_requires_excel_process():
     # our own (python) process windows are never answered when require_excel=True
     assert vbadialog.try_answer(0) is None
+
+
+COPY_TEXTS = ["Run-time error '1004':", "Copy method of Module class failed"]
+
+
+@pytest.mark.parametrize("title,texts,expected", [
+    ("Microsoft Visual Basic", COPY_TEXTS, True),
+    ("Microsoft Visual Basic", ["Run-time error '1004':", "Copy method of Worksheet class failed"], False),
+    ("Microsoft Visual Basic", ["Run-time error '9':", "Copy method of Module class failed"], False),
+    ("Microsoft Excel", COPY_TEXTS, False),
+])
+def test_is_king_copy_error(title, texts, expected):
+    assert vbadialog.is_king_copy_error(title, texts) is expected
+
+
+def test_pick_end_button():
+    assert vbadialog.pick_end_button([(1, "&Continue"), (2, "&End"), (3, "&Debug"), (4, "&Help")]) == 2
+    assert vbadialog.pick_end_button([(1, "Tiếp tục"), (2, "X"), (3, "Gỡ lỗi"), (4, "Trợ giúp")]) == 2
+    assert vbadialog.pick_end_button([(1, "OK"), (2, "Cancel")]) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 dialog")
+def test_handle_presses_second_button_on_real_copy_error_box():
+    # MB_CANCELTRYCONTINUE|MB_HELP = 4 buttons like the VBA box; the 2nd is "Try Again" (ID 10)
+    text = "Run-time error '1004':\n\nCopy method of Module class failed"
+    title = "Microsoft Visual Basic"
+    code = ("import ctypes,sys;"
+            f"r=ctypes.windll.user32.MessageBoxW(0,{text!r},{title!r},0x4006);"
+            "print(r);sys.stdout.flush()")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    try:
+        user32 = vbadialog._user32
+        user32.FindWindowW.argtypes = [vbadialog.wintypes.LPCWSTR, vbadialog.wintypes.LPCWSTR]
+        user32.FindWindowW.restype = vbadialog.wintypes.HWND
+        hwnd = 0
+        for _ in range(100):
+            hwnd = user32.FindWindowW("#32770", title)
+            if hwnd:
+                break
+            time.sleep(0.05)
+        assert hwnd, "dialog did not appear"
+        found = vbadialog.handle(hwnd, require_excel=False)
+        assert found and found[0] == vbadialog.KING_COPY_ERROR
+        out, _ = proc.communicate(timeout=5)
+        assert out.strip() == "10"
+    finally:
+        if proc.poll() is None:
+            proc.kill()

@@ -109,11 +109,16 @@ class KingCleanerApp:
     # ------------------------------------------------------------ handlers
     def _on_window(self, hwnd: int, cls: str) -> None:
         if cls == "#32770":
-            # Answer the "error while loading 'KING'" VBA dialog right away (pure Win32,
-            # no COM): Excel is blocked on it, and "No" would leave KING unremovable.
-            from . import vbadialog
+            # Answer the KING VBA dialogs right away (pure Win32, no COM): Excel is
+            # blocked on them. "No" on the load error would leave KING unremovable;
+            # "Debug" on the virus' run-time error would leave VBA in break mode.
+            from . import excel_instances, vbadialog
             try:
-                vbadialog.try_answer(hwnd)
+                found = vbadialog.handle(hwnd)
+                if found and found[0] == vbadialog.KING_COPY_ERROR:
+                    # the virus macro was stopped: clean that Excel once it has settled
+                    pid = excel_instances.window_pid(hwnd)
+                    self.schedule(1.0, lambda: self._post(("rescan", pid)))
             except Exception:
                 log.exception("could not inspect dialog %s", hwnd)
             return
@@ -158,6 +163,12 @@ class KingCleanerApp:
                 self._safe(lambda: self._engine.on_workbook(item[1], item[2]))
             elif kind == "xlstart":
                 self.schedule(1.0, lambda p=item[1]: self._engine.on_xlstart_file(p))
+            elif kind == "rescan":
+                inst = self._registry.instances.get(item[1])
+                if inst is not None:
+                    self._safe(lambda: self._engine.scan_instance(inst.pid, inst.app))
+                else:   # not attached yet: quiet full pass (no "nothing found" toast)
+                    self._safe(lambda: self._scan_all(startup=True))
             elif kind == "scan_all":
                 self._safe(self._scan_all)
             elif kind == "quit":

@@ -184,3 +184,60 @@ def test_vbom_adopts_state_left_by_old_name(tmp_path, monkeypatch):
     vbom._adopt_legacy_state(vbom.state_file())
     assert not legacy.exists()
     assert vbom.load_state() == {"16.0": 0}
+
+
+def test_vba_busy_is_retried_until_free(tmp_path):
+    from tests.fake_excel import VBA_35012, vba_dispatch_error
+    app = FakeApp()
+    wb = FakeWorkbook(app, "P.xlsb", sheets=(("S", -1), ("KING", 2, "module_sheet")),
+                      modules=(("KING", 1),))
+    wb.VBProject.read_error = vba_dispatch_error(VBA_35012)
+    h = Harness(tmp_path)
+    assert h.eng.on_workbook(1, wb) is None
+    assert len(h.timers) == 1 and h.notes == []
+    wb.VBProject.read_error = None            # the user closed the VBA box
+    h.run_timers()
+    assert wb.sheet_names() == ["S"] and wb.module_names() == []
+    assert len(h.notes) == 1 and "Đã gỡ virus KING" in h.notes[0][0]
+
+
+def test_vba_busy_gives_up_with_clear_message(tmp_path):
+    from tests.fake_excel import VBA_35012, vba_dispatch_error
+    app = FakeApp()
+    wb = FakeWorkbook(app, "P.xlsb", sheets=(("S", -1), ("KING", 2, "module_sheet")),
+                      modules=(("KING", 1),))
+    wb.VBProject.read_error = vba_dispatch_error(VBA_35012)
+    h = Harness(tmp_path)
+    h.eng.on_workbook(1, wb)
+    h.run_timers()
+    assert len(h.notes) == 1
+    text, warn = h.notes[0]
+    assert warn and "“P.xlsb”" in text and "Quét ngay" in text
+    assert "chưa cho phép truy cập VBA" not in text
+    assert "KING" in wb.sheet_names()
+
+
+def test_hooks_are_disarmed_when_a_workbook_opens(tmp_path):
+    app = FakeApp()
+    app.OnSheetActivate = r"'C:\x\Pre-purchase.xlsb'!ck_files"
+    app.OnSheetDeactivate = r"'C:\x\Pre-purchase.xlsb'!ck_files"
+    wb = FakeWorkbook(app, "Pre-purchase.xlsb", sheets=(("S", -1), ("KING", 2, "module_sheet")),
+                      modules=(("KING", 1),))
+    h = Harness(tmp_path)
+    h.eng.on_workbook(1, wb)
+    assert app.OnSheetActivate == "" and app.OnSheetDeactivate == ""
+    assert any(t == engine_mod.HOOKS_MESSAGE for t, _ in h.notes)
+
+
+def test_deferred_module_removal_is_retried(tmp_path):
+    app = FakeApp()
+    app.break_mode = True
+    app.VBE.CommandBars.FindControl = lambda *a: None   # cannot reset by ourselves
+    wb = FakeWorkbook(app, "R.xlsb", sheets=(("S", -1),), modules=(("KING", 1),))
+    h = Harness(tmp_path)
+    h.eng.on_workbook(1, wb)
+    assert len(h.timers) == 1 and h.notes == []
+    app.break_mode = False                            # the user pressed Reset
+    h.run_timers()
+    assert wb.module_names() == []
+    assert len(h.notes) == 1 and "Đã gỡ virus KING" in h.notes[0][0]

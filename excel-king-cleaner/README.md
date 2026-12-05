@@ -17,6 +17,16 @@
 | Defined name | trỏ tới `KING!` (khi sheet KING là của virus hoặc đã mất) |
 | Hook ứng dụng | `Application.OnSheetActivate`… chứa `KING.XLS!` / `!ck_files` |
 | File phát tán | `KING.XLS/.XLSM/.XLSB/.XLA` |
+| Workbook do virus tạo | chưa lưu lần nào (không có đường dẫn) **và** mọi sheet đều là `KING` → đóng không lưu |
+
+Khi VBA chưa sẵn sàng, tool **không đụng gì** cho tới khi gỡ được an toàn: xóa sheet KING mà module KING còn kẹt
+sẽ làm hỏng project ("Error accessing file", `80004005`).
+
+- Hộp lỗi của virus `Run-time error '1004': Copy method of Module class failed` → tự bấm **End**, rồi quét lại.
+- Hộp `An error occurred while loading 'KING'` → tự bấm **Yes**.
+- VBA đang ở chế độ dừng (người dùng đã bấm Debug) → tự bấm **Reset** trong trình soạn VBA trước khi gỡ.
+- VBA báo lỗi khi đọc (vd. `35012`) hoặc `Remove` không có tác dụng → thử lại thưa dần trong ~4 phút, sau đó báo người dùng bấm "Quét ngay".
+- Hook `OnSheetActivate`/`OnSheetDeactivate` của virus được gỡ ngay khi quét từng workbook (virus tự cài lại hook từ file nhiễm).
 
 ## Tiến độ
 

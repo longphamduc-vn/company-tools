@@ -13,6 +13,47 @@ class FakeComError(Exception):
 
 BUSY = -2147418111
 GONE = -2147023174
+VBA_35012 = -2146793276   # seen on real Excel while the virus' VBA error box / break mode was up
+
+
+def vba_dispatch_error(scode: int) -> FakeComError:
+    """What pywin32 raises for DISP_E_EXCEPTION: the real code sits in EXCEPINFO."""
+    err = FakeComError(-2147352567, "Exception occurred.")
+    err.args = (-2147352567, "Exception occurred.", (0, None, None, None, 0, scode), None)
+    return err
+
+
+class FakeControl:
+    """VBE Run > Reset button: enabled only in break mode."""
+
+    def __init__(self, app, id_=228):
+        self.app, self.Id, self.Caption = app, id_, "&Reset"
+        self.stuck = False       # Reset does not leave break mode
+
+    @property
+    def Enabled(self):  # noqa: N802
+        return self.app.break_mode
+
+    def Execute(self):  # noqa: N802
+        self.app.reset_presses += 1
+        if not self.stuck:
+            self.app.break_mode = False
+
+
+class FakeCommandBars:
+    def __init__(self, app):
+        self.reset = FakeControl(app)
+
+    def FindControl(self, type_=None, id_=None):  # noqa: N802
+        return self.reset if id_ == 228 else None
+
+    def __iter__(self):
+        return iter(())
+
+
+class FakeVBE:
+    def __init__(self, app):
+        self.CommandBars = FakeCommandBars(app)
 
 
 class FakeComponent:
@@ -28,6 +69,8 @@ class FakeComponents(list):
     def Remove(self, comp):  # noqa: N802
         if self._project.remove_error:
             raise self._project.remove_error
+        if self._project.wb.Application.break_mode:
+            return   # real Excel: accepted without error, but nothing is removed
         self.remove(comp)
         # real Excel: once the module is gone its module sheet is no longer
         # enumerated (and cannot be deleted any more), yet it is saved back
@@ -43,12 +86,15 @@ class FakeVBProject:
         self._comps = FakeComponents(comps, self)
         self.Protection = protection
         self.denied = False
+        self.read_error: Optional[Exception] = None
         self.remove_error: Optional[Exception] = None
 
     @property
     def VBComponents(self):  # noqa: N802
         if self.denied:
             raise FakeComError(-2146827284, "Programmatic access to Visual Basic Project is not trusted")
+        if self.read_error:
+            raise self.read_error
         return self._comps
 
 
@@ -70,9 +116,13 @@ class FakeSheet:
             # real Excel (probe 2026-12-04, Sample.xlsb): the orphan KING record is an
             # Excel 5 module sheet; deleting it also removes the KING VBA module
             self.wb.Sheets.remove(self)
-            comps = self.wb.VBProject._comps
-            for c in [c for c in comps if c.Name == self.Name]:
-                list.remove(comps, c)
+            if self.wb.Application.break_mode:
+                # the module stays, now without its sheet: "Error accessing file"
+                self.wb.stranded_modules.append(self.Name)
+            else:
+                comps = self.wb.VBProject._comps
+                for c in [c for c in comps if c.Name == self.Name]:
+                    list.remove(comps, c)
             self.wb.Saved = False
             return
         if self.phantom:
@@ -108,6 +158,9 @@ class FakeWorkbooks(list):
 class FakeApp:
     def __init__(self):
         self.busy_reads = 0
+        self.break_mode = False
+        self.reset_presses = 0
+        self.VBE = FakeVBE(self)
         self.EnableEvents = True
         self.DisplayAlerts = True
         self.StartupPath = ""
@@ -140,6 +193,7 @@ class FakeWorkbook:
         self.protect_password: Optional[str] = None
         self.Sheets = [FakeSheet(self, *spec) for spec in sheets]
         self.hidden_sheets = []   # module sheets Excel stopped enumerating but will save
+        self.stranded_modules = []   # module sheet deleted while VBA was in break mode
         self.Names = [FakeName(self, n, r) for n, r in names]
         self.VBProject = FakeVBProject(self, [FakeComponent(n, t) for n, t in modules])
         self.save_calls = 0

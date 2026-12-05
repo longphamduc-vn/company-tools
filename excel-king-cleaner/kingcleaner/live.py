@@ -22,6 +22,18 @@ _VBEXT_KIND = {1: "standard", 2: "class", 3: "form", 11: "designer", 100: "docum
 XL_SHEET_VISIBLE = -1
 VBA_ACCESS_MESSAGE = ("Excel chưa cho phép truy cập VBA — hãy đóng hẳn Excel rồi mở lại "
                       "để Excel KING Cleaner gỡ được module KING")
+VBA_LOCKED_MESSAGE = "VBA project đang khóa bằng mật khẩu"
+VBA_BUSY_MESSAGE = ("VBA đang bận hoặc đang báo lỗi — hãy đóng hộp thoại VBA (nếu có) "
+                    "rồi bấm “Quét ngay” ở icon Excel KING Cleaner")
+
+# Excel error 1004 (0x800A03EC): what VBProject.VBComponents raises when
+# "Trust access to the VBA project object model" is off. Any other VBA error
+# (e.g. 35012 seen while a VBA run-time error box or break mode is active) is
+# a passing state, not a missing permission.
+VBA_NOT_TRUSTED = -2146827284
+# VBE command bar control "Run > Reset": enabled only while VBA is in break mode.
+VBE_RESET_CONTROL_ID = 228
+_MSO_CONTROL_BUTTON = 1
 
 # HRESULTs meaning "Excel is busy, try later" (modal dialog, cell edit, ...).
 BUSY_HRESULTS = frozenset({
@@ -45,11 +57,30 @@ class ExcelGone(RuntimeError):
     """The Excel process behind the object has exited."""
 
 
+class VbaBusy(ExcelBusy):
+    """The workbook is infected but its VBA project cannot be changed safely right
+    now (break mode, a VBA error box, a half-loaded project): nothing was touched."""
+
+    def __init__(self, workbook: str, detail: str):
+        super().__init__(f"{workbook}: {detail}")
+        self.workbook = workbook
+        self.detail = detail
+
+
 def hresult_of(exc: BaseException) -> Optional[int]:
     hr = getattr(exc, "hresult", None)
     if hr is None and getattr(exc, "args", None):
         hr = exc.args[0] if isinstance(exc.args[0], int) else None
     return hr
+
+
+def com_scode(exc: BaseException) -> Optional[int]:
+    """The specific error of a COM exception: EXCEPINFO.scode when Excel filled it in
+    (DISP_E_EXCEPTION wraps the real code), else the HRESULT itself."""
+    args = getattr(exc, "args", None) or ()
+    if len(args) > 2 and isinstance(args[2], tuple) and len(args[2]) > 5 and args[2][5]:
+        return args[2][5]
+    return hresult_of(exc)
 
 
 def classify(exc: BaseException) -> BaseException:
@@ -78,6 +109,7 @@ SAVE_NEW_FILE = "new_unsaved_file"      # never saved workbook (no path)
 SAVE_READ_ONLY = "read_only"            # opened read-only: user must Save As
 SAVE_NOT_NEEDED = "not_needed"
 SAVE_CLOSED_DROPPER = "closed_dropper"
+SAVE_CLOSED_VIRUS_BOOK = "closed_virus_book"   # unsaved workbook the virus created (only KING sheets)
 
 
 @dataclass
@@ -90,6 +122,8 @@ class LiveResult:
     leftovers: List[str] = field(default_factory=list)   # harmless remnants Excel will not delete
     vba_error: Optional[str] = None
     save: str = SAVE_NOT_NEEDED
+    retry: bool = False          # KING module survived a silent Remove: try again later
+    vba_reset: bool = False      # VBA was in break mode and Reset was pressed
 
     @property
     def infected(self) -> bool:
@@ -106,6 +140,8 @@ class LiveResult:
         name = self.workbook
         if self.save == SAVE_CLOSED_DROPPER:
             return f"Đã chặn và đóng file phát tán virus “{name}”."
+        if self.save == SAVE_CLOSED_VIRUS_BOOK:
+            return f"Đã đóng “{name}” — workbook do virus KING tự tạo, không có dữ liệu của bạn."
         if self.failed:
             return (f"Phát hiện virus KING trong “{name}” ({sig.summarize(self.findings)}) "
                     "nhưng chưa gỡ hết: " + "; ".join(self.failed))
@@ -144,8 +180,8 @@ def _get(obj, attr, default=None):
         return default
 
 
-def read_snapshot(wb) -> Tuple[sig.WorkbookSnapshot, Optional[str]]:
-    """Snapshot of an open workbook. Returns (snapshot, vba_error)."""
+def read_snapshot(wb) -> Tuple[sig.WorkbookSnapshot, Optional[BaseException]]:
+    """Snapshot of an open workbook. Returns (snapshot, VBA read error or None)."""
     snap = sig.WorkbookSnapshot(name=_get(wb, "Name", "") or "")
     try:
         for sh in wb.Sheets:
@@ -166,8 +202,16 @@ def read_snapshot(wb) -> Tuple[sig.WorkbookSnapshot, Optional[str]]:
             snap.modules.append(sig.ModuleInfo(comp.Name, _VBEXT_KIND.get(int(comp.Type), "other")))
     except Exception as exc:
         _raise_if_transient(exc)
-        vba_error = str(exc) or exc.__class__.__name__
+        vba_error = exc
     return snap, vba_error
+
+
+def _vba_text(exc: Optional[BaseException]) -> Optional[str]:
+    return None if exc is None else (str(exc) or exc.__class__.__name__)
+
+
+def _vba_locked(wb) -> bool:
+    return _get(_get(wb, "VBProject"), "Protection", 0) == 1
 
 
 def modules_from_disk(path: str) -> Optional[List[sig.ModuleInfo]]:
@@ -230,8 +274,8 @@ def _remove_module(wb, name: str) -> Optional[str]:
         return None  # already gone
     except Exception as exc:
         _raise_if_transient(exc)
-        if _get(_get(wb, "VBProject"), "Protection", 0) == 1:
-            return "VBA project đang khóa bằng mật khẩu"
+        if _vba_locked(wb):
+            return VBA_LOCKED_MESSAGE
         return f"không xóa được module {name} ({_short(exc)})"
 
 
@@ -282,14 +326,92 @@ def _short(exc: BaseException) -> str:
     return text if len(text) <= 120 else text[:117] + "..."
 
 
+def _find_reset_control(app):
+    """The VBE "Reset" button, or None if it cannot be found."""
+    bars = app.VBE.CommandBars
+    try:
+        ctrl = bars.FindControl(_MSO_CONTROL_BUTTON, VBE_RESET_CONTROL_ID)
+        if ctrl is not None:
+            return ctrl
+    except Exception as exc:
+        _raise_if_transient(exc)
+
+    def walk(controls, depth):
+        for c in controls:
+            if _get(c, "Id", None) == VBE_RESET_CONTROL_ID:
+                return c
+            if depth < 2:
+                sub = _get(c, "Controls", None)
+                if sub is not None:
+                    found = walk(sub, depth + 1)
+                    if found is not None:
+                        return found
+        return None
+
+    for bar in bars:
+        found = walk(_get(bar, "Controls", None) or [], 0)
+        if found is not None:
+            return found
+    return None
+
+
+def reset_break_mode(app, workbook: str = "") -> Optional[bool]:
+    """Leave VBA break mode (the user pressed Debug on a VBA error) by pressing Reset.
+
+    In break mode VBComponents.Remove does nothing and deleting the KING module
+    sheet strands the module ("Error accessing file", 0x80004005).
+    Returns True if Reset was pressed, False if VBA was idle, None if unknown.
+    """
+    try:
+        ctrl = _find_reset_control(app)
+        if ctrl is None:
+            log.info("VBE Reset control not found; cannot tell whether VBA is in break mode")
+            return None
+        if not ctrl.Enabled:
+            return False
+        ctrl.Execute()
+        log.info("VBA was in break mode: pressed %r", _get(ctrl, "Caption", "Reset"))
+        if _get(ctrl, "Enabled", False):
+            raise VbaBusy(workbook, "VBA vẫn ở chế độ dừng sau khi bấm Reset")
+        return True
+    except ExcelBusy:
+        raise
+    except Exception as exc:
+        _raise_if_transient(exc)
+        log.warning("could not check VBA break mode: %s", exc)
+        return None
+
+
+def _is_virus_created_book(snap: sig.WorkbookSnapshot, path: str) -> bool:
+    """A never-saved workbook whose every sheet is KING: what the virus' failed
+    ``Modules("KING").Copy`` leaves behind (Book1). It cannot hold user data."""
+    return not path and bool(snap.sheets) and all(sig.is_target(s.name) for s in snap.sheets)
+
+
+def _close_without_saving(wb, app, result: LiveResult, save_state: str) -> bool:
+    try:
+        with quiet_app(app):
+            wb.Close(False)
+        result.save = save_state
+        result.removed.append(result.workbook)
+        return True
+    except Exception as exc:
+        _raise_if_transient(exc)
+        result.failed.append(f"không đóng được “{result.workbook}” ({_short(exc)})")
+        return False
+
+
 def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) -> LiveResult:
     """Detect KING artefacts in one open workbook and remove only those.
 
-    Raises ExcelBusy / ExcelGone for the caller to retry or drop.
+    Raises ExcelBusy / ExcelGone for the caller to retry or drop, and VbaBusy
+    (before touching anything) when the VBA project cannot be changed safely now.
     """
-    snap, vba_error = read_snapshot(wb)
+    snap, vba_exc = read_snapshot(wb)
+    vba_error = _vba_text(vba_exc)
     full_name = _get(wb, "FullName", "") or ""
-    if vba_error:
+    disk = None
+    if vba_exc is not None:
         disk = modules_from_disk(full_name)
         if disk is not None:
             snap.modules = disk
@@ -301,17 +423,28 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
     app = _get(wb, "Application")
 
     if any(f.kind == sig.FindingKind.DROPPER_WORKBOOK for f in result.findings):
-        try:
-            with quiet_app(app):
-                wb.Close(False)
-            result.save = SAVE_CLOSED_DROPPER
-            result.removed.append(snap.name)
-            if on_dropper_closed and full_name:
-                on_dropper_closed(full_name)
-        except Exception as exc:
-            _raise_if_transient(exc)
-            result.failed.append(f"không đóng được file phát tán ({_short(exc)})")
+        if _close_without_saving(wb, app, result, SAVE_CLOSED_DROPPER) and on_dropper_closed and full_name:
+            on_dropper_closed(full_name)
         return result
+
+    if _is_virus_created_book(snap, _get(wb, "Path", "") or ""):
+        if _close_without_saving(wb, app, result, SAVE_CLOSED_VIRUS_BOOK):
+            log.info("closed virus-created workbook %s (sheets: %s)", snap.name, [s.name for s in snap.sheets])
+        return result
+
+    has_module = any(f.kind == sig.FindingKind.KING_MODULE for f in result.findings)
+    vba_denied = vba_exc is not None and com_scode(vba_exc) == VBA_NOT_TRUSTED
+    vba_locked = vba_exc is not None and not vba_denied and _vba_locked(wb)
+    # Without VBA, a KING sheet may still be safe to touch only when the file on disk
+    # proves there is no KING module behind it (on real Excel the module sheet looks
+    # exactly like an empty orphan record).
+    needs_vba = has_module or disk is None
+    if needs_vba and vba_exc is not None and not vba_denied and not vba_locked:
+        # VBA error box / break mode / project still loading: touching the KING sheet
+        # now would strand the module. Leave everything as is and try again later.
+        raise VbaBusy(snap.name, vba_error or "VBA error")
+    if has_module and vba_exc is None:
+        result.vba_reset = bool(reset_break_mode(app, snap.name))
 
     with quiet_app(app):
         # names first (they point at the sheet), then the sheet, then the module:
@@ -322,7 +455,12 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
             if f.kind == sig.FindingKind.KING_NAME:
                 err = _remove_name(wb, f.target)
             elif f.kind == sig.FindingKind.KING_MODULE:
-                err = (VBA_ACCESS_MESSAGE if vba_error else _remove_module(wb, f.target))
+                if vba_denied:
+                    err = VBA_ACCESS_MESSAGE
+                elif vba_locked:
+                    err = VBA_LOCKED_MESSAGE
+                else:
+                    err = _remove_module(wb, f.target)
             elif f.kind == sig.FindingKind.KING_SHEET:
                 err = _remove_sheet(wb, f.target)
             else:
@@ -342,6 +480,7 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
 def _verify(wb, result: LiveResult) -> None:
     """Re-read the workbook: only what is really gone counts as removed."""
     after, vba_error_after = read_snapshot(wb)
+    vba_error_after = _vba_text(vba_error_after)
     still = {(f.kind, f.target) for f in sig.evaluate_workbook(after)}
     # a name/sheet can disappear from evaluation once its sheet is gone: check presence directly
     names = {n.name for n in after.names}
@@ -361,6 +500,8 @@ def _verify(wb, result: LiveResult) -> None:
             log.info("orphan sheet record %s left in %s (Excel cannot delete it)", f.target, result.workbook)
         elif not any(f.target in e for e in result.failed):
             result.failed.append(f"{f.target} vẫn còn sau khi gỡ")
+            if f.kind == sig.FindingKind.KING_MODULE:
+                result.retry = True   # Remove was accepted but deferred by VBA: try again
 
 
 def list_workbooks(app) -> List[object]:

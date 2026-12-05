@@ -204,3 +204,123 @@ def test_module_first_order_would_strand_the_module_sheet():
                       modules=(("KING", 1),))
     wb.VBProject.VBComponents.Remove(wb.VBProject.VBComponents[0])
     assert wb.sheet_names() == ["Sheet1"] and [s.Name for s in wb.hidden_sheets] == ["KING"]
+
+
+# ---------------------------------------------------------------------------
+# VBA not ready (real-Excel log 2026-12-05: the virus' run-time error box, then
+# break mode after the user pressed Debug)
+# ---------------------------------------------------------------------------
+
+def ems_like(app, **kw):
+    kw.setdefault("sheets", (("Sheet1", -1), ("KING", 2, "module_sheet")))
+    kw.setdefault("modules", (("ThisWorkbook", 100), ("Module1", 1), ("KING", 1)))
+    return FakeWorkbook(app, "Pre-purchase.xlsb", **kw)
+
+
+def test_vba_error_35012_touches_nothing_and_asks_for_retry():
+    from tests.fake_excel import VBA_35012, vba_dispatch_error
+    wb = ems_like(FakeApp())
+    wb.VBProject.read_error = vba_dispatch_error(VBA_35012)
+    with pytest.raises(live.VbaBusy) as exc:
+        live.scan_and_fix(wb)
+    assert exc.value.workbook == "Pre-purchase.xlsb"
+    # the KING sheet must NOT be deleted while the module cannot be: that strands it
+    assert "KING" in wb.sheet_names() and "KING" in wb.module_names()
+    assert wb.stranded_modules == []
+
+
+def test_real_trust_denied_error_still_reports_vba_access_message(tmp_path):
+    from tests.fake_excel import vba_dispatch_error
+    vba = build_vba_bin([("ThisWorkbook", "document", DOC_HEADER.format("ThisWorkbook")),
+                         ("KING", "standard", "Sub ck_files()\r\nEnd Sub\r\n")])
+    (tmp_path / "Report.xlsb").write_bytes(build_xlsb([("Data", "visible", "rId1")], vba))
+    wb = infected(FakeApp(), path=str(tmp_path), sheets=(("Data", -1),), names=())
+    wb.VBProject.read_error = vba_dispatch_error(live.VBA_NOT_TRUSTED)
+    res = live.scan_and_fix(wb)
+    assert [f.kind.value for f in res.findings] == ["king_module"]
+    assert live.VBA_ACCESS_MESSAGE in res.message()
+
+
+def test_break_mode_is_reset_before_removing():
+    app = FakeApp()
+    app.break_mode = True
+    wb = ems_like(app)
+    res = live.scan_and_fix(wb)
+    assert app.reset_presses == 1 and res.vba_reset
+    assert res.handled and not res.retry
+    assert wb.sheet_names() == ["Sheet1"]
+    assert wb.module_names() == ["ThisWorkbook", "Module1"]
+    assert wb.stranded_modules == []
+
+
+def test_break_mode_that_will_not_reset_touches_nothing():
+    app = FakeApp()
+    app.break_mode = True
+    app.VBE.CommandBars.reset.stuck = True
+    wb = ems_like(app)
+    with pytest.raises(live.VbaBusy):
+        live.scan_and_fix(wb)
+    assert "KING" in wb.sheet_names() and wb.stranded_modules == []
+
+
+def test_idle_vba_is_not_reset():
+    app = FakeApp()
+    wb = ems_like(app)
+    res = live.scan_and_fix(wb)
+    assert app.reset_presses == 0 and not res.vba_reset and res.handled
+
+
+def test_silently_deferred_remove_asks_for_retry():
+    # Reset control not found and VBA still in break mode: Remove is a no-op
+    app = FakeApp()
+    app.break_mode = True
+    app.VBE.CommandBars.FindControl = lambda *a: None
+    wb = infected(app)
+    res = live.scan_and_fix(wb)
+    assert res.retry and "KING" in wb.module_names()
+    assert any("KING vẫn còn" in f for f in res.failed)
+
+
+def test_workbook_created_by_the_virus_is_closed_without_saving():
+    app = FakeApp()
+    book1 = FakeWorkbook(app, "Book1", path="", sheets=(("KING", 2, True),), modules=())
+    res = live.scan_and_fix(book1)
+    assert book1.closed is False and res.save == live.SAVE_CLOSED_VIRUS_BOOK
+    assert "do virus KING tự tạo" in res.message()
+
+
+@pytest.mark.parametrize("kw", [
+    dict(path="", sheets=(("Sheet1", -1), ("KING", 2, True))),       # user may have typed in Sheet1
+    dict(path=r"C:\data", sheets=(("KING", 2, True),)),               # a saved file: never closed
+])
+def test_other_workbooks_with_king_sheet_are_not_closed(kw):
+    app = FakeApp()
+    wb = FakeWorkbook(app, "Book2", modules=(), **kw)
+    res = live.scan_and_fix(wb)
+    assert wb.closed is None and res.save != live.SAVE_CLOSED_VIRUS_BOOK
+
+
+def test_com_scode_reads_excepinfo():
+    from tests.fake_excel import VBA_35012, vba_dispatch_error
+    assert live.com_scode(vba_dispatch_error(VBA_35012)) == VBA_35012
+    assert live.com_scode(FakeComError(BUSY)) == BUSY
+
+
+def test_orphan_only_leftover_does_not_wait_for_vba(tmp_path):
+    # the file on disk proves there is no KING module left: no need to wait for VBA
+    from tests.fake_excel import VBA_35012, vba_dispatch_error
+    vba = build_vba_bin([("ThisWorkbook", "document", DOC_HEADER.format("ThisWorkbook"))])
+    (tmp_path / "MDW.xlsb").write_bytes(build_xlsb([("Sum", "visible", "rId1")], vba))
+    wb = FakeWorkbook(FakeApp(), "MDW.xlsb", path=str(tmp_path), sheets=(("Sum", 0), ("KING", 2, True)))
+    wb.VBProject.read_error = vba_dispatch_error(VBA_35012)
+    res = live.scan_and_fix(wb)
+    assert res.leftovers == ["sheet:KING"] and res.message() is None
+
+
+def test_unknown_module_state_waits_for_vba():
+    # VBA unreadable and no file on disk: the KING record may be a module sheet -> wait
+    from tests.fake_excel import VBA_35012, vba_dispatch_error
+    wb = FakeWorkbook(FakeApp(), "New.xlsb", path=r"C:\nowhere", sheets=(("Sum", -1), ("KING", 2, True)))
+    wb.VBProject.read_error = vba_dispatch_error(VBA_35012)
+    with pytest.raises(live.VbaBusy):
+        live.scan_and_fix(wb)
