@@ -58,11 +58,11 @@ cd excel-king-cleaner
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Kết quả: `dist\KingCleaner\KingCleaner.exe` (cả thư mục `dist\KingCleaner` đi cùng nhau) và `dist\KingCleaner-<version>.zip` để gửi cho người dùng.
+Kết quả: một file duy nhất `dist\KingCleaner.exe` để gửi cho người dùng.
 Build dùng môi trường ảo riêng `.build_venv`; icon tạo bằng `tools\make_icon.py`.
 
-Người dùng: giải nén zip → chạy `KingCleaner.exe` → icon khiên xanh hiện ở khay. Exe chưa ký số nên Windows SmartScreen có thể cảnh báo
-("More info" → "Run anyway"), hoặc chuột phải file zip → Properties → **Unblock** trước khi giải nén.
+Người dùng: chạy `KingCleaner.exe` → icon khiên xanh hiện ở khay. Exe chưa ký số nên Windows SmartScreen có thể cảnh báo
+("More info" → "Run anyway"), hoặc chuột phải file exe → Properties → **Unblock**.
 
 ## Bước 0 — chạy trên máy có Excel
 

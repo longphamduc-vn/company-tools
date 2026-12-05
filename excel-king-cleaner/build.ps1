@@ -1,10 +1,10 @@
 <#
-Build dist\KingCleaner\KingCleaner.exe (+ dist\KingCleaner-<version>.zip) for machines without Python.
+Build a single file dist\KingCleaner.exe for machines without Python.
 
   powershell -ExecutionPolicy Bypass -File build.ps1
 
 Uses an isolated venv (.build_venv) so only Excel KING Cleaner's own dependencies are bundled.
---onedir (not --onefile): starts faster and is flagged far less by antivirus.
+--onefile: one exe to hand out, nothing else to copy alongside it.
 #>
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -20,12 +20,15 @@ if (-not (Test-Path $py)) {
 
 if (-not (Test-Path 'kingcleaner\kingcleaner.ico')) { python tools\make_icon.py }
 
-$version = (Select-String -Path 'kingcleaner\__init__.py' -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
+# drop output of the old --onedir build so only the exe is left in dist
+foreach ($old in 'dist\KingCleaner', 'dist\KingCleaner-*.zip') {
+    if (Test-Path $old) { Remove-Item $old -Recurse -Force }
+}
 
 # absolute paths: with --specpath PyInstaller resolves relative ones from the spec folder
 $ico = Join-Path $PSScriptRoot 'kingcleaner\kingcleaner.ico'
 & $py -m PyInstaller --noconfirm --clean `
-    --onedir --windowed `
+    --onefile --windowed `
     --name KingCleaner `
     --icon $ico `
     --version-file (Join-Path $PSScriptRoot 'tools\version_info.txt') `
@@ -37,8 +40,4 @@ $ico = Join-Path $PSScriptRoot 'kingcleaner\kingcleaner.ico'
     (Join-Path $PSScriptRoot 'run_kingcleaner.py')
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed ($LASTEXITCODE)" }
 
-$zip = "dist\KingCleaner-$version.zip"
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path 'dist\KingCleaner' -DestinationPath $zip
-Write-Host "Built: dist\KingCleaner\KingCleaner.exe"
-Write-Host "Zip  : $zip"
+Write-Host "Built: dist\KingCleaner.exe"
