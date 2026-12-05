@@ -31,9 +31,8 @@ VBA_BUSY_MESSAGE = ("VBA đang bận hoặc đang báo lỗi — hãy đóng h�
 # (e.g. 35012 seen while a VBA run-time error box or break mode is active) is
 # a passing state, not a missing permission.
 VBA_NOT_TRUSTED = -2146827284
-# VBE command bar control "Run > Reset": enabled only while VBA is in break mode.
-VBE_RESET_CONTROL_ID = 228
-_MSO_CONTROL_BUTTON = 1
+VBA_STUCK_MESSAGE = ("VBA chưa cho gỡ module KING — nếu cửa sổ VBA đang dừng ở dòng vàng, hãy bấm "
+                     "Reset (■) trong cửa sổ VBA rồi bấm “Quét ngay” ở icon Excel KING Cleaner")
 
 # HRESULTs meaning "Excel is busy, try later" (modal dialog, cell edit, ...).
 BUSY_HRESULTS = frozenset({
@@ -123,7 +122,6 @@ class LiveResult:
     vba_error: Optional[str] = None
     save: str = SAVE_NOT_NEEDED
     retry: bool = False          # KING module survived a silent Remove: try again later
-    vba_reset: bool = False      # VBA was in break mode and Reset was pressed
 
     @property
     def infected(self) -> bool:
@@ -326,62 +324,6 @@ def _short(exc: BaseException) -> str:
     return text if len(text) <= 120 else text[:117] + "..."
 
 
-def _find_reset_control(app):
-    """The VBE "Reset" button, or None if it cannot be found."""
-    bars = app.VBE.CommandBars
-    try:
-        ctrl = bars.FindControl(_MSO_CONTROL_BUTTON, VBE_RESET_CONTROL_ID)
-        if ctrl is not None:
-            return ctrl
-    except Exception as exc:
-        _raise_if_transient(exc)
-
-    def walk(controls, depth):
-        for c in controls:
-            if _get(c, "Id", None) == VBE_RESET_CONTROL_ID:
-                return c
-            if depth < 2:
-                sub = _get(c, "Controls", None)
-                if sub is not None:
-                    found = walk(sub, depth + 1)
-                    if found is not None:
-                        return found
-        return None
-
-    for bar in bars:
-        found = walk(_get(bar, "Controls", None) or [], 0)
-        if found is not None:
-            return found
-    return None
-
-
-def reset_break_mode(app, workbook: str = "") -> Optional[bool]:
-    """Leave VBA break mode (the user pressed Debug on a VBA error) by pressing Reset.
-
-    In break mode VBComponents.Remove does nothing and deleting the KING module
-    sheet strands the module ("Error accessing file", 0x80004005).
-    Returns True if Reset was pressed, False if VBA was idle, None if unknown.
-    """
-    try:
-        ctrl = _find_reset_control(app)
-        if ctrl is None:
-            log.info("VBE Reset control not found; cannot tell whether VBA is in break mode")
-            return None
-        if not ctrl.Enabled:
-            return False
-        ctrl.Execute()
-        log.info("VBA was in break mode: pressed %r", _get(ctrl, "Caption", "Reset"))
-        if _get(ctrl, "Enabled", False):
-            raise VbaBusy(workbook, "VBA vẫn ở chế độ dừng sau khi bấm Reset")
-        return True
-    except ExcelBusy:
-        raise
-    except Exception as exc:
-        _raise_if_transient(exc)
-        log.warning("could not check VBA break mode: %s", exc)
-        return None
-
-
 def _is_virus_created_book(snap: sig.WorkbookSnapshot, path: str) -> bool:
     """A never-saved workbook whose every sheet is KING: what the virus' failed
     ``Modules("KING").Copy`` leaves behind (Book1). It cannot hold user data."""
@@ -443,8 +385,6 @@ def scan_and_fix(wb, on_dropper_closed: Optional[Callable[[str], None]] = None) 
         # VBA error box / break mode / project still loading: touching the KING sheet
         # now would strand the module. Leave everything as is and try again later.
         raise VbaBusy(snap.name, vba_error or "VBA error")
-    if has_module and vba_exc is None:
-        result.vba_reset = bool(reset_break_mode(app, snap.name))
 
     with quiet_app(app):
         # names first (they point at the sheet), then the sheet, then the module:
@@ -499,9 +439,14 @@ def _verify(wb, result: LiveResult) -> None:
             result.leftovers.append(f"sheet:{f.target}")
             log.info("orphan sheet record %s left in %s (Excel cannot delete it)", f.target, result.workbook)
         elif not any(f.target in e for e in result.failed):
-            result.failed.append(f"{f.target} vẫn còn sau khi gỡ")
             if f.kind == sig.FindingKind.KING_MODULE:
-                result.retry = True   # Remove was accepted but deferred by VBA: try again
+                # Remove was accepted but did nothing (VBA paused or still running the
+                # virus): try again later. VBE command bar state cannot tell break mode
+                # from outside (real Excel 2026-12-05), so Reset is left to the user.
+                result.failed.append(VBA_STUCK_MESSAGE)
+                result.retry = True
+            else:
+                result.failed.append(f"{f.target} vẫn còn sau khi gỡ")
 
 
 def list_workbooks(app) -> List[object]:

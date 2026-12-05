@@ -241,44 +241,24 @@ def test_real_trust_denied_error_still_reports_vba_access_message(tmp_path):
     assert live.VBA_ACCESS_MESSAGE in res.message()
 
 
-def test_break_mode_is_reset_before_removing():
+def test_stuck_vba_asks_user_to_press_reset_and_retries():
+    # break mode: Remove is accepted but does nothing (real Excel 2026-12-05). The VBE
+    # Reset button state cannot be trusted from outside, so the user is asked instead.
     app = FakeApp()
     app.break_mode = True
-    wb = ems_like(app)
-    res = live.scan_and_fix(wb)
-    assert app.reset_presses == 1 and res.vba_reset
-    assert res.handled and not res.retry
-    assert wb.sheet_names() == ["Sheet1"]
-    assert wb.module_names() == ["ThisWorkbook", "Module1"]
-    assert wb.stranded_modules == []
-
-
-def test_break_mode_that_will_not_reset_touches_nothing():
-    app = FakeApp()
-    app.break_mode = True
-    app.VBE.CommandBars.reset.stuck = True
-    wb = ems_like(app)
-    with pytest.raises(live.VbaBusy):
-        live.scan_and_fix(wb)
-    assert "KING" in wb.sheet_names() and wb.stranded_modules == []
-
-
-def test_idle_vba_is_not_reset():
-    app = FakeApp()
-    wb = ems_like(app)
-    res = live.scan_and_fix(wb)
-    assert app.reset_presses == 0 and not res.vba_reset and res.handled
-
-
-def test_silently_deferred_remove_asks_for_retry():
-    # Reset control not found and VBA still in break mode: Remove is a no-op
-    app = FakeApp()
-    app.break_mode = True
-    app.VBE.CommandBars.FindControl = lambda *a: None
     wb = infected(app)
     res = live.scan_and_fix(wb)
     assert res.retry and "KING" in wb.module_names()
-    assert any("KING vẫn còn" in f for f in res.failed)
+    assert live.VBA_STUCK_MESSAGE in res.message() and "Reset" in res.message()
+
+
+def test_silently_deferred_remove_asks_for_retry():
+    app = FakeApp()
+    app.break_mode = True
+    wb = infected(app)
+    res = live.scan_and_fix(wb)
+    assert res.retry and "KING" in wb.module_names()
+    assert res.failed == [live.VBA_STUCK_MESSAGE]
 
 
 def test_workbook_created_by_the_virus_is_closed_without_saving():

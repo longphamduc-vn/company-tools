@@ -83,10 +83,11 @@ def test_scan_instance_fixes_all_books_and_hooks(tmp_path):
     assert [r.workbook for r in results] == ["A.xlsb", "B.xlsx"]
     assert a.sheet_names() == ["Data"] and b.save_calls == 0
     assert app.OnSheetActivate == ""
-    assert len(h.notes) == 2
+    # only the real outcome is announced; clearing the hooks is not a fix by itself
+    assert len(h.notes) == 1 and "Đã gỡ virus KING" in h.notes[0][0]
     # re-scanning the same state does not repeat notifications
     h.eng.scan_instance(1234, app)
-    assert len(h.notes) == 2
+    assert len(h.notes) == 1
 
 
 def test_dropper_closed_then_quarantined(tmp_path):
@@ -226,13 +227,12 @@ def test_hooks_are_disarmed_when_a_workbook_opens(tmp_path):
     h = Harness(tmp_path)
     h.eng.on_workbook(1, wb)
     assert app.OnSheetActivate == "" and app.OnSheetDeactivate == ""
-    assert any(t == engine_mod.HOOKS_MESSAGE for t, _ in h.notes)
+    assert not any("vô hiệu" in t for t, _ in h.notes)
 
 
 def test_deferred_module_removal_is_retried(tmp_path):
     app = FakeApp()
     app.break_mode = True
-    app.VBE.CommandBars.FindControl = lambda *a: None   # cannot reset by ourselves
     wb = FakeWorkbook(app, "R.xlsb", sheets=(("S", -1),), modules=(("KING", 1),))
     h = Harness(tmp_path)
     h.eng.on_workbook(1, wb)
@@ -241,3 +241,53 @@ def test_deferred_module_removal_is_retried(tmp_path):
     h.run_timers()
     assert wb.module_names() == []
     assert len(h.notes) == 1 and "Đã gỡ virus KING" in h.notes[0][0]
+
+
+def test_one_retry_chain_per_workbook(tmp_path):
+    from tests.fake_excel import VBA_35012, vba_dispatch_error
+    app = FakeApp()
+    wb = FakeWorkbook(app, "P.xlsb", sheets=(("S", -1), ("KING", 2, "module_sheet")),
+                      modules=(("KING", 1),))
+    wb.VBProject.read_error = vba_dispatch_error(VBA_35012)
+    h = Harness(tmp_path)
+    h.eng.on_workbook(1, wb)          # WorkbookOpen
+    h.eng.on_workbook(1, wb)          # rescan after End, same workbook
+    h.eng.scan_instance(1, app)       # manual scan
+    assert len(h.timers) == 1
+
+
+def test_block_auto_macros_only_changes_enable_all(tmp_path):
+    import winreg
+    from kingcleaner import vbom
+    root = r"Software\KingCleanerTest2\Office"
+    vers = {"16.0": 1, "15.0": 3, "14.0": None}     # enable all / signed only / not set
+    try:
+        for ver, val in vers.items():
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, rf"{root}\{ver}\Excel\Security") as k:
+                if val is not None:
+                    winreg.SetValueEx(k, "VBAWarnings", 0, winreg.REG_DWORD, val)
+        state = str(tmp_path / "macro.json")
+        nopolicy = r"Software\KingCleanerTest2\NoPolicy"
+        assert vbom.block_auto_macros(root, state, nopolicy) == {"16.0": 1}
+        sec = lambda v: rf"{root}\{v}\Excel\Security"  # noqa: E731
+        assert vbom._read(sec("16.0"), "VBAWarnings") == 2
+        assert vbom._read(sec("15.0"), "VBAWarnings") == 3
+        assert vbom._read(sec("14.0"), "VBAWarnings") is None
+        # crash + restart: the original 1 is kept, not the 2 we wrote
+        assert vbom.block_auto_macros(root, state, nopolicy) == {"16.0": 1}
+        vbom.restore_macros(root, state)
+        assert vbom._read(sec("16.0"), "VBAWarnings") == 1
+        assert vbom._read(sec("15.0"), "VBAWarnings") == 3
+        assert not os.path.exists(state)
+    finally:
+        for ver in vers:
+            for sub in (r"Excel\Security", "Excel", ""):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf"{root}\{ver}\{sub}".rstrip("\\"))
+                except OSError:
+                    pass
+        for k in (root, r"Software\KingCleanerTest2"):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, k)
+            except OSError:
+                pass

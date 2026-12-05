@@ -18,7 +18,6 @@ log = logging.getLogger(__name__)
 # Excel / VBA busy: retry with growing gaps for ~4 minutes, then give up. A VBA error
 # box or break mode can last until the user reacts, so a few seconds is not enough.
 RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 60.0, 60.0)
-HOOKS_MESSAGE = "Đã vô hiệu hóa sự kiện mà virus KING cài vào Excel."
 
 
 class Engine:
@@ -31,6 +30,7 @@ class Engine:
         self._on_gone = on_instance_gone
         self._quarantine_dir = quarantine_dir
         self._said: Set[Tuple[str, str]] = set()
+        self._pending: Set[str] = set()   # workbooks with a retry already scheduled
         self.stats: Dict[str, int] = {"workbooks_scanned": 0, "workbooks_fixed": 0, "files_quarantined": 0}
 
     # ------------------------------------------------------------ helpers
@@ -50,30 +50,52 @@ class Engine:
         log.warning("Excel stayed busy, gave up %s", what)
         return False
 
-    def _fix_hooks(self, key: object, app) -> None:
-        if app is not None and live.fix_app_hooks(app):
-            self._say(f"hooks:{key}", HOOKS_MESSAGE)
+    @staticmethod
+    def _fix_hooks(app) -> None:
+        # Only a temporary block: the KING module re-arms the hooks whenever it runs
+        # again, so this is logged (live.fix_app_hooks) but never announced as a fix.
+        if app is not None:
+            live.fix_app_hooks(app)
+
+    @staticmethod
+    def _book_id(wb) -> Optional[str]:
+        try:
+            return live._get(wb, "FullName", None) or None
+        except Exception:
+            return None
 
     # ------------------------------------------------------------ workbooks
     def on_workbook(self, key: object, wb, attempt: int = 0) -> Optional[live.LiveResult]:
         """A workbook was opened (or found at a full scan) in Excel instance ``key``."""
-        retry = lambda a: self.on_workbook(key, wb, a)  # noqa: E731
+        book = self._book_id(wb)
+        if book is not None:
+            if attempt == 0 and book in self._pending:
+                return None   # a retry for this workbook is already on its way
+            self._pending.discard(book)
+
+        def retry_later(what: str) -> bool:
+            if not self._retry(attempt, what, lambda a: self.on_workbook(key, wb, a)):
+                return False
+            if book is not None:
+                self._pending.add(book)
+            return True
+
         try:
             # the virus re-arms Application.OnSheetActivate from inside the infected
             # workbook: disarm it before and after touching that workbook
             app = live._get(wb, "Application")
-            self._fix_hooks(key, app)
+            self._fix_hooks(app)
             res = live.scan_and_fix(wb, on_dropper_closed=self._dropper_closed)
-            self._fix_hooks(key, app)
+            self._fix_hooks(app)
         except live.VbaBusy as busy:
             log.info("%s: VBA not ready (%s)", busy.workbook, busy.detail)
-            if not self._retry(attempt, "waiting for VBA", retry):
+            if not retry_later("waiting for VBA"):
                 self._say(f"vba-busy:{busy.workbook}",
                           f"Phát hiện virus KING trong “{busy.workbook}” nhưng chưa gỡ được: "
                           + live.VBA_BUSY_MESSAGE, warn=True)
             return None
         except live.ExcelBusy:
-            self._retry(attempt, "scanning a workbook", retry)
+            retry_later("scanning a workbook")
             return None
         except live.ExcelGone:
             self._on_gone(key)
@@ -83,10 +105,10 @@ class Engine:
             return None
         self.stats["workbooks_scanned"] += 1
         if res.infected:
-            log.info("%s: findings=%s removed=%s failed=%s save=%s vba_error=%s vba_reset=%s",
+            log.info("%s: findings=%s removed=%s failed=%s save=%s vba_error=%s",
                      res.full_name or res.workbook, [f.kind.value for f in res.findings], res.removed,
-                     res.failed, res.save, res.vba_error, res.vba_reset)
-            if res.retry and self._retry(attempt, "removing the KING module", retry):
+                     res.failed, res.save, res.vba_error)
+            if res.retry and retry_later("removing the KING module"):
                 return res   # VBA deferred the removal: report once the retries settle
             if res.handled:
                 self.stats["workbooks_fixed"] += 1
@@ -103,7 +125,7 @@ class Engine:
         """Full pass over one Excel instance: app hooks, then every workbook."""
         results = []
         try:
-            self._fix_hooks(key, app)
+            self._fix_hooks(app)
             books = live.list_workbooks(app)
             for extra in (live._get(app, "StartupPath", ""), live._get(app, "AltStartupPath", "")):
                 if extra:

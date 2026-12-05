@@ -23,39 +23,6 @@ def vba_dispatch_error(scode: int) -> FakeComError:
     return err
 
 
-class FakeControl:
-    """VBE Run > Reset button: enabled only in break mode."""
-
-    def __init__(self, app, id_=228):
-        self.app, self.Id, self.Caption = app, id_, "&Reset"
-        self.stuck = False       # Reset does not leave break mode
-
-    @property
-    def Enabled(self):  # noqa: N802
-        return self.app.break_mode
-
-    def Execute(self):  # noqa: N802
-        self.app.reset_presses += 1
-        if not self.stuck:
-            self.app.break_mode = False
-
-
-class FakeCommandBars:
-    def __init__(self, app):
-        self.reset = FakeControl(app)
-
-    def FindControl(self, type_=None, id_=None):  # noqa: N802
-        return self.reset if id_ == 228 else None
-
-    def __iter__(self):
-        return iter(())
-
-
-class FakeVBE:
-    def __init__(self, app):
-        self.CommandBars = FakeCommandBars(app)
-
-
 class FakeComponent:
     def __init__(self, name: str, type_: int = 1, code: str = ""):
         self.Name, self.Type, self.code = name, type_, code
@@ -159,8 +126,6 @@ class FakeApp:
     def __init__(self):
         self.busy_reads = 0
         self.break_mode = False
-        self.reset_presses = 0
-        self.VBE = FakeVBE(self)
         self.EnableEvents = True
         self.DisplayAlerts = True
         self.StartupPath = ""

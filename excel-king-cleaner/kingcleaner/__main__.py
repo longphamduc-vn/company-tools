@@ -3,7 +3,7 @@
     KingCleaner.exe                     tray app (same as ``run``)
     KingCleaner.exe run [--smoke N]     tray app; --smoke quits after N seconds
     KingCleaner.exe scan <file> [--json]  offline read-only scan
-    KingCleaner.exe restore-vbom        put AccessVBOM back after a crash
+    KingCleaner.exe restore-vbom        put AccessVBOM / VBAWarnings back after a crash
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ def main(argv=None) -> int:
     p_scan = sub.add_parser("scan", help="scan workbook files offline (read only)")
     p_scan.add_argument("files", nargs="+")
     p_scan.add_argument("--json", action="store_true")
-    sub.add_parser("restore-vbom", help="restore the original AccessVBOM values")
+    sub.add_parser("restore-vbom", help="restore the original AccessVBOM and VBAWarnings values")
     args = parser.parse_args(argv)
 
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -76,6 +76,7 @@ def main(argv=None) -> int:
     if args.cmd == "restore-vbom":
         from . import vbom
         vbom.restore()
+        vbom.restore_macros()
         return 0
 
     from .app import KingCleanerApp, prepare_win32com, setup_logging

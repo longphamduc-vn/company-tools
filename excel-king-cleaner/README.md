@@ -19,14 +19,24 @@
 | File phát tán | `KING.XLS/.XLSM/.XLSB/.XLA` |
 | Workbook do virus tạo | chưa lưu lần nào (không có đường dẫn) **và** mọi sheet đều là `KING` → đóng không lưu |
 
+Trong lúc chạy, tool đổi hai thiết lập Trust Center của Excel (HKCU) và trả lại giá trị gốc khi thoát; nếu tool bị crash
+thì lần chạy sau hoặc `KingCleaner.exe restore-vbom` sẽ trả lại:
+
+- `AccessVBOM` = 1 — cho phép gỡ module KING qua COM.
+- `VBAWarnings` 1 → 2 (Enable all macros → Disable with notification) — để virus không tự chạy khi mở file: mã virus đã chạy
+  thì VBA không gỡ được nữa (Excel thật, 05/12). Mức chặt hơn (2/3/4) giữ nguyên. Excel đang mở cần mở lại để áp dụng;
+  file nằm trong Trusted Locations / Trusted Documents vẫn chạy macro như cũ.
+
 Khi VBA chưa sẵn sàng, tool **không đụng gì** cho tới khi gỡ được an toàn: xóa sheet KING mà module KING còn kẹt
 sẽ làm hỏng project ("Error accessing file", `80004005`).
 
 - Hộp lỗi của virus `Run-time error '1004': Copy method of Module class failed` → tự bấm **End**, rồi quét lại.
 - Hộp `An error occurred while loading 'KING'` → tự bấm **Yes**.
-- VBA đang ở chế độ dừng (người dùng đã bấm Debug) → tự bấm **Reset** trong trình soạn VBA trước khi gỡ.
-- VBA báo lỗi khi đọc (vd. `35012`) hoặc `Remove` không có tác dụng → thử lại thưa dần trong ~4 phút, sau đó báo người dùng bấm "Quét ngay".
-- Hook `OnSheetActivate`/`OnSheetDeactivate` của virus được gỡ ngay khi quét từng workbook (virus tự cài lại hook từ file nhiễm).
+- VBA báo lỗi khi đọc (vd. `35012`) hoặc `Remove` không có tác dụng (VBA đang dừng sau khi bấm Debug) → thử lại thưa dần
+  trong ~4 phút (mỗi workbook một chuỗi), sau đó báo người dùng bấm Reset (■) trong VBA rồi "Quét ngay".
+  Tool **không** tự bấm Reset: trạng thái nút Reset đọc từ bên ngoài không đáng tin (Excel thật, 05/12).
+- Hook `OnSheetActivate`/`OnSheetDeactivate` của virus được xóa mỗi lần quét, nhưng đó chỉ là **tạm chặn**: module KING còn
+  thì virus tự cài lại. Vì vậy tool không báo "đã vô hiệu hóa"; chỉ báo khi module KING đã thật sự được gỡ.
 
 ## Tiến độ
 

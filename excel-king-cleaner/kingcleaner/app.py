@@ -218,6 +218,11 @@ class KingCleanerApp:
             if blocked:
                 self.notify("Chính sách công ty đang chặn quyền truy cập VBA: Excel KING Cleaner chỉ phát hiện "
                             "được module KING, không tự gỡ được.", True)
+            if vbom.block_auto_macros():
+                # virus code that has already run cannot be removed by VBA any more
+                self.notify("Excel đang để “Enable all macros”: Excel KING Cleaner tạm chuyển sang “Disable with "
+                            "notification” để virus KING không tự chạy khi mở file, và trả lại khi thoát. "
+                            "Nếu Excel đang mở, hãy đóng hẳn rồi mở lại để áp dụng.")
 
             if not hook.start():
                 self.notify("Không theo dõi được cửa sổ Excel mới — hãy dùng “Quét ngay”.", True)
@@ -247,6 +252,7 @@ class KingCleanerApp:
             self._registry.close()
             self._tray.remove()
             vbom.restore()
+            vbom.restore_macros()
             pythoncom.CoUninitialize()
             mutex.Close()
             log.info("Excel KING Cleaner stopped; stats=%s", self._engine.stats)
