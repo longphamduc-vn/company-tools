@@ -30,7 +30,13 @@ class MailConnector(ABC):
         """List candidate source inbox/folders for scanning."""
 
     @abstractmethod
-    def fetch_mails(self, source_store: str = "", source_path: str = "Inbox", limit: int = 150) -> list[MailMessage]:
+    def fetch_mails(
+        self,
+        source_store: str = "",
+        source_path: str = "Inbox",
+        limit: int = 150,
+        fallback_to_default_inbox: bool = True,
+    ) -> list[MailMessage]:
         """Fetch recent emails from the specified source store/folder."""
 
     @abstractmethod

@@ -218,8 +218,8 @@ def create_app(
     # -------------------------------------------------------------------
 
     @app.get("/api/state")
-    def get_state() -> dict[str, Any]:
-        return ws.get_full_state()
+    def get_state(refresh: bool = False) -> dict[str, Any]:
+        return ws.get_full_state(force_refresh_mails=refresh)
 
     @app.post("/api/connector/switch")
     def switch_connector(req: SwitchConnectorReq) -> dict[str, Any]:
@@ -262,7 +262,8 @@ def create_app(
         source_path: str = "",
         filter_mode: str = "all",
         search: str = "",
-        limit: int = 150,
+        limit: int = 100,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         try:
             conn = ws.get_connector()
@@ -274,8 +275,21 @@ def create_app(
                     "unmatched_count": 0,
                     "mails": [],
                 }
-            mails = ws.fetch_inbox_mails(source_store=source_store, source_path=source_path, limit=limit)
-            dry_run = ws.execute_dry_run(source_store=source_store, source_path=source_path)["dry_run"]
+            eff_doc, _ = ws.effective_doc()
+            mails = ws.fetch_inbox_mails(
+                source_store=source_store,
+                source_path=source_path,
+                limit=limit,
+                force_refresh=refresh,
+            )
+            from ..core.rule_engine import run_dry_run as _run_dry_run
+
+            dry_run = _run_dry_run(
+                eff_doc,
+                mails,
+                active_store_name=ws.active_store_name(),
+                me_email=ws.storage_config.me,
+            ).model_dump()
             hit_map = {item["entry_id"]: item for item in dry_run["items"]}
 
             q = search.strip().lower()
@@ -607,7 +621,8 @@ def create_app(
                 SourceFolderConfig(store=req.source_store.strip(), path=(req.source_path or "Inbox").strip())
             ]
         ws.save_storage(cfg)
-        return {"ok": True, "state": ws.get_full_state()}
+        ws.invalidate_inbox_cache()
+        return {"ok": True, "state": ws.get_full_state(force_refresh_mails=True)}
 
     @app.post("/api/stores/provision")
     def api_provision_folders() -> dict[str, Any]:

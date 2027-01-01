@@ -114,17 +114,29 @@
     }).join(" & ");
   }
 
+  function filterLocalMails(allMails) {
+    const q = (state.mailSearch || "").trim().toLowerCase();
+    return (allMails || []).filter((m) => {
+      const matched = Boolean(m.match_preview && m.match_preview.matched);
+      if (state.mailFilter === "unmatched" && matched) return false;
+      if (state.mailFilter === "matched" && !matched) return false;
+      if (q) {
+        const blob = `${m.subject} ${m.sender_email} ${m.sender_name} ${m.body_preview}`.toLowerCase();
+        if (!blob.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
   // -------------------------------------------------------------------------
-  // Data Loading & Full Render
+  // Data Loading & Full Render (1 single API call — zero COM contention!)
   // -------------------------------------------------------------------------
-  async function loadAll(preserveSelection = true) {
+  async function loadAll(preserveSelection = true, forceRefresh = false) {
     try {
-      const [fullState, mailRes] = await Promise.all([
-        api("/api/state"),
-        api(`/api/mails?filter_mode=${encodeURIComponent(state.mailFilter)}&search=${encodeURIComponent(state.mailSearch)}`),
-      ]);
+      const fullState = await api(`/api/state${forceRefresh ? "?refresh=true" : ""}`);
       state.full = fullState;
-      state.mails = mailRes.mails || [];
+      const allMails = fullState.mails || [];
+      state.mails = filterLocalMails(allMails);
 
       if (!preserveSelection || !state.selectedFolderPath || !findTreeNode(fullState.effective_doc.tree, state.selectedFolderPath)) {
         const flat = flattenTree(fullState.effective_doc.tree);
@@ -132,9 +144,16 @@
         state.selectedFolderPath = preferred ? preferred.path : null;
       }
 
+      const mailMeta = {
+        total: allMails.length,
+        filtered: state.mails.length,
+        matched_count: fullState.dry_run.matched_count,
+        unmatched_count: fullState.dry_run.unmatched_count,
+      };
+
       renderTopbar();
       renderWarnings();
-      renderMails(mailRes);
+      renderMails(mailMeta);
       renderTree();
       renderInspector();
       renderDryRunTab();
@@ -145,15 +164,18 @@
   }
 
   async function reloadMailsOnly() {
-    try {
-      const mailRes = await api(
-        `/api/mails?filter_mode=${encodeURIComponent(state.mailFilter)}&search=${encodeURIComponent(state.mailSearch)}`
-      );
-      state.mails = mailRes.mails || [];
-      renderMails(mailRes);
-    } catch (err) {
-      toast(`Failed to reload emails: ${err.message}`, "error");
+    if (state.full && Array.isArray(state.full.mails)) {
+      const allMails = state.full.mails;
+      state.mails = filterLocalMails(allMails);
+      renderMails({
+        total: allMails.length,
+        filtered: state.mails.length,
+        matched_count: state.full.dry_run.matched_count,
+        unmatched_count: state.full.dry_run.unmatched_count,
+      });
+      return;
     }
+    await loadAll(true, false);
   }
 
   // -------------------------------------------------------------------------
@@ -2213,7 +2235,7 @@
         reloadMailsOnly();
       }, 180);
     });
-    document.getElementById("btnRefreshMails").onclick = () => loadAll(true);
+    document.getElementById("btnRefreshMails").onclick = () => loadAll(true, true);
     document.getElementById("btnResetSandbox").onclick = async () => {
       await api("/api/sandbox/reset", { method: "POST" });
       await loadAll(true);

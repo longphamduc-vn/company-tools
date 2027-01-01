@@ -396,15 +396,32 @@ class SandboxConnector(MailConnector):
             {"store": "nguyenvana@company.com (IMAP)", "path": "Inbox", "label": "nguyenvana@company.com (IMAP) / Inbox"},
         ]
 
-    def fetch_mails(self, source_store: str = "", source_path: str = "Inbox", limit: int = 150) -> list[MailMessage]:
+    def fetch_mails(
+        self,
+        source_store: str = "",
+        source_path: str = "Inbox",
+        limit: int = 150,
+        fallback_to_default_inbox: bool = True,
+    ) -> list[MailMessage]:
         norm_path = normalize_folder_path(source_path or "Inbox").lower()
+        store_exists = (not source_store) or any(
+            k.lower() == source_store.lower() for k in self._stores
+        )
+        effective_store = source_store if store_exists else ""
+        if not store_exists and not fallback_to_default_inbox:
+            return []
+        if not store_exists and fallback_to_default_inbox:
+            default_store = next((s.name for s in self._stores.values() if s.is_default), "")
+            effective_store = default_store
+            norm_path = "inbox"
+
         results = [
             m.model_copy(deep=True)
             for m in self._mails.values()
             if normalize_folder_path(m.folder_path).lower() == norm_path
             and (
-                not source_store
-                or m.store_name.lower() == source_store.lower()
+                not effective_store
+                or m.store_name.lower() == effective_store.lower()
                 or (norm_path == "inbox" and m.store_id == "dropped_file")
             )
         ]

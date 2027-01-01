@@ -334,4 +334,181 @@ def test_real_mode_starts_clean_and_isolated_from_demo(tmp_path: Path) -> None:
         assert clr.json()["state"]["effective_doc"]["tree"] == []
 
 
+def test_outlook_default_store_priority_getrules_only_default_and_fallback(tmp_path: Path) -> None:
+    """Verify Default Store is prioritized first, GetRules() only probed on Default Store,
+    missing source store falls back to Default Inbox, and stale storage.local.yaml self-heals."""
+    from mail_rule_studio.connectors.outlook_com import OutlookCOMConnector
+    from mail_rule_studio.core.yaml_store import load_storage_config, save_storage_config
+    from mail_rule_studio.core.models import SourceFolderConfig
+
+    class _FakeCol:
+        def __init__(self, name: str) -> None:
+            self.Name = name
+
+    class _FakeCols:
+        def __init__(self, names: list[str]) -> None:
+            self._names = list(names)
+
+        @property
+        def Count(self) -> int:
+            return len(self._names)
+
+        def Item(self, idx: int) -> _FakeCol:
+            return _FakeCol(self._names[idx - 1])
+
+        def Add(self, name: str) -> None:
+            self._names.append(name)
+
+    class _FakeTable:
+        def __init__(self, rows: list[tuple]) -> None:
+            self.Columns = _FakeCols(["EntryID", "Subject", "MessageClass"])
+            self._rows = rows
+
+        def Sort(self, *_args: object) -> None:
+            return None
+
+        def GetArray(self, limit: int) -> list[tuple]:
+            return self._rows[:limit]
+
+    class _FakeFolder:
+        def __init__(self, name: str, store: object, rows: list[tuple] | None = None) -> None:
+            self.Name = name
+            self.Store = store
+            self.Folders = _FakeCollection([])
+            self._rows = rows or []
+
+        def GetTable(self) -> _FakeTable:
+            return _FakeTable(self._rows)
+
+    class _FakeCollection:
+        def __init__(self, items: list) -> None:
+            self._items = items
+
+        @property
+        def Count(self) -> int:
+            return len(self._items)
+
+        def Item(self, idx: int):
+            return self._items[idx - 1]
+
+        def __iter__(self):
+            return iter(self._items)
+
+    class _FakeStore:
+        def __init__(self, name: str, sid: str, fp: str, has_inbox: bool = True) -> None:
+            self.DisplayName = name
+            self.StoreID = sid
+            self.FilePath = fp
+            self.ExchangeStoreType = 0
+            self.get_rules_calls = 0
+            self._root = _FakeFolder(name, self)
+            self._inbox = (
+                _FakeFolder(
+                    "Inbox",
+                    self,
+                    rows=[
+                        (
+                            "eid_real_1",
+                            "Real Corporate Mail",
+                            "IPM.Note",
+                            "Colleague",
+                            "2027-01-01 10:00",
+                            True,
+                            "",
+                            "phamduclong04@lgdisplay.com",
+                            "",
+                            "colleague@lgdisplay.com",
+                            "colleague@lgdisplay.com",
+                            False,
+                        )
+                    ],
+                )
+                if has_inbox
+                else None
+            )
+
+        def GetRootFolder(self) -> _FakeFolder:
+            return self._root
+
+        def GetDefaultFolder(self, _code: int) -> _FakeFolder:
+            if self._inbox is None:
+                raise RuntimeError("No inbox in archive PST")
+            return self._inbox
+
+        def GetRules(self):
+            self.get_rules_calls += 1
+            return _FakeCollection([])
+
+    pst_archive = _FakeStore("Archive 2026", "sid_arch", r"D:\outlook\Archive_2026.pst", has_inbox=False)
+    pst_draft = _FakeStore("Draft", "sid_draft", r"D:\outlook\draft.pst", has_inbox=True)
+    default_ost = _FakeStore("phamduclong04@lgdisplay.com", "sid_default", r"C:\Users\Admin\phamduclong04.ost", has_inbox=True)
+    pst_store = _FakeStore("Store_2026", "sid_store", r"D:\OutlookArchives\Store_2026.pst", has_inbox=False)
+
+    class _FakeNS:
+        def __init__(self) -> None:
+            # Default store is intentionally NOT first (mirrors real Outlook Data Files order!)
+            self.Stores = _FakeCollection([pst_archive, pst_draft, default_ost, pst_store])
+            self.DefaultStore = default_ost
+            self.Accounts = _FakeCollection([type("Acc", (), {"SmtpAddress": "phamduclong04@lgdisplay.com"})()])
+
+        def GetDefaultFolder(self, _code: int) -> _FakeFolder:
+            return default_ost._inbox  # type: ignore[return-value]
+
+    fake_ns = _FakeNS()
+    fake_app = type("FakeApp", (), {"Version": "16.0"})()
+
+    conn = OutlookCOMConnector()
+    # Bypass Windows COM thread by executing submitted callbacks directly against fake_app/fake_ns
+    conn._worker.submit = lambda fn, timeout=30.0: fn(fake_app, fake_ns)  # type: ignore[method-assign]
+
+    # 1. list_stores() puts Default Store first & ONLY probes GetRules() on Default Store!
+    stores = conn.list_stores()
+    assert stores[0].name == "phamduclong04@lgdisplay.com"
+    assert stores[0].is_default is True
+    assert default_ost.get_rules_calls == 1
+    assert pst_archive.get_rules_calls == 0
+    assert pst_draft.get_rules_calls == 0
+    assert pst_store.get_rules_calls == 0
+
+    # 2. list_source_folders() puts Default Store Inbox FIRST!
+    sources = conn.list_source_folders()
+    assert sources[0]["store"] == "phamduclong04@lgdisplay.com"
+    assert "(Default)" in sources[0]["label"]
+
+    # 3. fetch_mails() with non-existent stale store falls back cleanly to Default Inbox!
+    mails = conn.fetch_mails(source_store="nguyenvana@company.com (IMAP)", source_path="Inbox")
+    assert len(mails) == 1
+    assert mails[0].subject == "Real Corporate Mail"
+    assert mails[0].sender_email == "colleague@lgdisplay.com"
+    assert mails[0].store_name == "phamduclong04@lgdisplay.com"
+
+    # 4. Self-healing stale storage.local.yaml in WorkspaceManager via /api/state
+    project_root = Path(__file__).resolve().parents[1]
+    real_dir = tmp_path / "real_data"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    stale_cfg = StorageLocalConfig(
+        connector="outlook_com",
+        me="nguyenvana@company.com",
+        source_folders=[SourceFolderConfig(store="nguyenvana@company.com (IMAP)", path="Inbox")],
+        store_policy=StorePolicy(active_store=StoreRef(name="Mail_2027_01", path=r"D:\fake\Mail_2027_01.pst")),
+    )
+    save_storage_config(real_dir / "storage.local.yaml", stale_cfg)
+
+    app = create_app(data_dir=real_dir, web_dir=project_root / "web", mode="real")
+    app.state.workspace._outlook = conn
+    client = TestClient(app)
+
+    r = client.get("/api/state")
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["mails"]) == 1
+    assert body["storage_config"]["source_folders"][0]["store"] == "phamduclong04@lgdisplay.com"
+    assert body["storage_config"]["me"] == "phamduclong04@lgdisplay.com"
+    assert body["storage_config"]["store_policy"]["active_store"]["name"] in ("Archive 2026", "Draft", "Store_2026")
+
+    healed = load_storage_config(real_dir / "storage.local.yaml")
+    assert healed.source_folders[0].store == "phamduclong04@lgdisplay.com"
+
+
+
 

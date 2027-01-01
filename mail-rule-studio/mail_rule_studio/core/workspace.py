@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 import email.utils
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -159,9 +160,14 @@ class WorkspaceManager:
         self._sandbox = SandboxConnector()
         self._outlook: Optional[OutlookCOMConnector] = None
         self._dropped_mail_cache: dict[str, MailMessage] = {}
+        self._inbox_cache: Optional[tuple[float, str, str, list[MailMessage]]] = None
+        self._inbox_cache_ttl_s: float = 15.0
 
         self._active_mode: str = "demo" if mode == "demo" else "real"
         self._bind_profile_dir()
+
+    def invalidate_inbox_cache(self) -> None:
+        self._inbox_cache = None
 
     def _bind_profile_dir(self) -> None:
         self.data_dir = self.sandbox_data_dir if self._active_mode == "demo" else self.real_data_dir
@@ -224,35 +230,58 @@ class WorkspaceManager:
                 )
             save_storage_config(self.storage_config_path, cfg)
 
-        if not is_demo:
-            self._auto_discover_real_outlook_defaults()
-
-    def _auto_discover_real_outlook_defaults(self) -> None:
-        """Populate empty source_folders, `me`, and active_store from real Outlook Classic when connected."""
+    def _auto_discover_real_outlook_defaults(
+        self,
+        status: Optional[dict[str, Any]] = None,
+        live_stores: Optional[list[Any]] = None,
+        live_sources: Optional[list[dict[str, str]]] = None,
+    ) -> None:
+        """Populate empty OR stale/missing source_folders, `me`, and active_store from real Outlook Classic."""
         cfg = self.storage_config
         if cfg.connector != "outlook_com":
             return
-        if cfg.me and cfg.source_folders and cfg.store_policy.active_store:
-            return
         conn = self.get_connector("outlook_com")
-        status = conn.get_status()
-        if not status.get("connected"):
+        st = status if status is not None else conn.get_status()
+        if not st.get("connected"):
             return
+
         changed = False
-        if not cfg.me and status.get("primary_smtp"):
-            cfg.me = str(status["primary_smtp"])
+        if (not cfg.me or cfg.me.strip().lower() == "nguyenvana@company.com") and st.get("primary_smtp"):
+            cfg.me = str(st["primary_smtp"])
             changed = True
+
         try:
-            if not cfg.source_folders:
-                sources = conn.list_source_folders()
+            stores = live_stores if live_stores is not None else conn.list_stores()
+            valid_store_names = {s.name.strip().lower() for s in stores}
+            valid_store_paths = {s.file_path.strip().lower() for s in stores if s.file_path}
+
+            # Heal empty OR stale source_folders (e.g. old sandbox 'nguyenvana@company.com (IMAP)')
+            src_missing = (
+                not cfg.source_folders
+                or (
+                    cfg.source_folders[0].store
+                    and cfg.source_folders[0].store.strip().lower() not in valid_store_names
+                )
+            )
+            if src_missing:
+                sources = live_sources if live_sources is not None else conn.list_source_folders()
                 if sources:
+                    # sources[0] is guaranteed to be Default Store (✓)
                     cfg.source_folders = [SourceFolderConfig(store=sources[0]["store"], path=sources[0]["path"])]
                     changed = True
-            if cfg.store_policy.active_store is None:
-                stores = conn.list_stores()
+
+            # Heal empty OR stale active_store (e.g. removed PST or old sandbox Mail_2027_01)
+            active_ref = cfg.store_policy.active_store
+            active_valid = bool(
+                active_ref
+                and (
+                    active_ref.name.strip().lower() in valid_store_names
+                    or (active_ref.path and active_ref.path.strip().lower() in valid_store_paths)
+                )
+            )
+            if not active_valid:
                 pst_stores = [s for s in stores if s.store_type == "pst" and s.status != "error"]
                 if pst_stores:
-                    # Pick most recent/last PST store mounted in Outlook
                     pick = sorted(pst_stores, key=lambda s: s.name.lower())[-1]
                     cfg.store_policy.active_store = StoreRef(name=pick.name, path=pick.file_path, status="active")
                     changed = True
@@ -266,6 +295,7 @@ class WorkspaceManager:
             pass
         if changed:
             self.save_storage(cfg)
+            self.invalidate_inbox_cache()
 
     def clear_workspace_tree(self) -> RulesDocument:
         """Reset current profile's personal-rules.yaml to a clean empty tree."""
@@ -304,6 +334,7 @@ class WorkspaceManager:
         if name not in ("sandbox", "outlook_com"):
             raise ValueError("Connector must be 'sandbox' or 'outlook_com'.")
         self._active_mode = "demo" if name == "sandbox" else "real"
+        self.invalidate_inbox_cache()
         self._bind_profile_dir()
         conn = self.get_connector(name)
         status = conn.get_status()
@@ -311,7 +342,7 @@ class WorkspaceManager:
         cfg.connector = name  # type: ignore[assignment]
         self.save_storage(cfg)
         if name == "outlook_com" and status.get("connected"):
-            self._auto_discover_real_outlook_defaults()
+            self._auto_discover_real_outlook_defaults(status=status)
         return status
 
     def active_source_folder(self) -> tuple[str, str]:
@@ -334,10 +365,10 @@ class WorkspaceManager:
     # Snapshot & Mail Fetching
     # -----------------------------------------------------------------------
 
-    def get_enriched_stores(self) -> dict[str, Any]:
+    def get_enriched_stores(self, raw_stores: Optional[list[Any]] = None) -> dict[str, Any]:
         cfg = self.storage_config
         conn = self.get_connector()
-        raw = conn.list_stores()
+        raw = raw_stores if raw_stores is not None else conn.list_stores()
         stores = evaluate_store_health(raw, cfg)
         next_name, next_path = suggest_next_store(
             cfg.store_policy,
@@ -353,14 +384,35 @@ class WorkspaceManager:
             "year_rollover_needed": year_rollover,
         }
 
-    def fetch_inbox_mails(self, source_store: str = "", source_path: str = "", limit: int = 150) -> list[MailMessage]:
+    def fetch_inbox_mails(
+        self,
+        source_store: str = "",
+        source_path: str = "",
+        limit: int = 100,
+        force_refresh: bool = False,
+    ) -> list[MailMessage]:
         s_store, s_path = self.active_source_folder()
-        conn = self.get_connector()
-        mails = conn.fetch_mails(
-            source_store=source_store or s_store,
-            source_path=source_path or s_path,
-            limit=limit,
-        )
+        use_store = source_store or s_store
+        use_path = source_path or s_path
+
+        # Use short TTL cache in Real Outlook mode so searches/filters/edits never stall COM
+        if (
+            not force_refresh
+            and self._active_mode == "real"
+            and self._inbox_cache is not None
+        ):
+            ts_cached, c_store, c_path, c_mails = self._inbox_cache
+            if (
+                (time.monotonic() - ts_cached) < self._inbox_cache_ttl_s
+                and c_store.lower() == use_store.lower()
+                and c_path.lower() == use_path.lower()
+            ):
+                mails = [m.model_copy(deep=True) for m in c_mails[:limit]]
+            else:
+                mails = self._fetch_inbox_live(use_store, use_path, limit)
+        else:
+            mails = self._fetch_inbox_live(use_store, use_path, limit)
+
         # Include any uploaded dropped files when running in Outlook mode too
         if self.storage_config.connector == "outlook_com" and self._dropped_mail_cache:
             existing_ids = {m.entry_id for m in mails}
@@ -369,10 +421,19 @@ class WorkspaceManager:
                     mails.insert(0, dm)
         return mails
 
-    def get_full_state(self) -> dict[str, Any]:
+    def _fetch_inbox_live(self, use_store: str, use_path: str, limit: int) -> list[MailMessage]:
+        conn = self.get_connector()
+        mails = conn.fetch_mails(
+            source_store=use_store,
+            source_path=use_path,
+            limit=limit,
+            fallback_to_default_inbox=True,
+        )
         if self._active_mode == "real":
-            self._auto_discover_real_outlook_defaults()
-        cfg = self.storage_config
+            self._inbox_cache = (time.monotonic(), use_store, use_path, [m.model_copy(deep=True) for m in mails])
+        return mails
+
+    def get_full_state(self, force_refresh_mails: bool = False) -> dict[str, Any]:
         conn = self.get_connector()
         status = conn.get_status()
         eff_doc, warnings = self.effective_doc()
@@ -380,22 +441,42 @@ class WorkspaceManager:
 
         mails: list[MailMessage] = []
         source_folders: list[dict[str, str]] = []
-        stores_info: dict[str, Any] = {
-            "stores": [],
-            "policy": cfg.store_policy.model_dump(),
-            "archive_stores": [a.model_dump() for a in cfg.archive_stores],
-            "next_suggested": {"name": "", "path": ""},
-            "year_rollover_needed": False,
-        }
+        raw_stores: list[Any] = []
         if status.get("connected"):
             try:
+                raw_stores = conn.list_stores()
                 source_folders = conn.list_source_folders()
-                stores_info = self.get_enriched_stores()
-                mails = self.fetch_inbox_mails(limit=150)
+                if self._active_mode == "real":
+                    self._auto_discover_real_outlook_defaults(
+                        status=status,
+                        live_stores=raw_stores,
+                        live_sources=source_folders,
+                    )
+                mails = self.fetch_inbox_mails(limit=100, force_refresh=force_refresh_mails)
             except Exception as exc:
                 warnings.append(f"Connector read warning: {exc}")
 
+        cfg = self.storage_config
+        stores_info = (
+            self.get_enriched_stores(raw_stores=raw_stores)
+            if status.get("connected")
+            else {
+                "stores": [],
+                "policy": cfg.store_policy.model_dump(),
+                "archive_stores": [a.model_dump() for a in cfg.archive_stores],
+                "next_suggested": {"name": "", "path": ""},
+                "year_rollover_needed": False,
+            }
+        )
+
         dry_run = run_dry_run(eff_doc, mails, active_store_name=self.active_store_name(), me_email=cfg.me)
+        hit_map = {item.entry_id: item.model_dump() for item in dry_run.items}
+        enriched_mails = []
+        for m in mails:
+            row = m.model_dump()
+            row["match_preview"] = hit_map.get(m.entry_id, {})
+            enriched_mails.append(row)
+
         conflicts = detect_conflicts(eff_doc, dry_run=dry_run)
         compat = analyze_native_compatibility(eff_doc)
         native_plan = compile_native_rules_plan(eff_doc, me_email=cfg.me)
@@ -408,6 +489,7 @@ class WorkspaceManager:
             "storage_config": cfg.model_dump(),
             "stores_info": stores_info,
             "source_folders": source_folders,
+            "mails": enriched_mails,
             "effective_doc": eff_doc.model_dump(),
             "personal_doc": personal.model_dump(),
             "yaml_text": dump_rules_yaml(eff_doc, include_team_sources=True),
@@ -683,7 +765,12 @@ class WorkspaceManager:
 
         # Missing folder on active store simply means 0 historical emails there
         try:
-            old_folder_raw = conn.fetch_mails(source_store=active_store, source_path=old_store_folder, limit=limit)
+            old_folder_raw = conn.fetch_mails(
+                source_store=active_store,
+                source_path=old_store_folder,
+                limit=limit,
+                fallback_to_default_inbox=False,
+            )
         except Exception:
             old_folder_raw = []
         old_matches = _filter_matches(old_folder_raw)
@@ -851,6 +938,7 @@ class WorkspaceManager:
         )
         if records or errors:
             self.audit.save_run(summary)
+        self.invalidate_inbox_cache()
         return updated_doc, summary
 
     def save_raw_personal_yaml(self, yaml_text: str) -> RulesDocument:
@@ -1010,6 +1098,7 @@ class WorkspaceManager:
         )
         if records or errors:
             self.audit.save_run(summary)
+        self.invalidate_inbox_cache()
         return summary
 
     def undo_run(self, run_id: str) -> dict[str, Any]:
@@ -1036,6 +1125,7 @@ class WorkspaceManager:
                 failed.append(f"Không tìm thấy mail '{rec.subject}' tại '{rec.new_folder_path}'.")
         if restored > 0 and not failed:
             self.audit.mark_run_undone(run_id)
+        self.invalidate_inbox_cache()
         return {
             "run_id": run_id,
             "restored": restored,
