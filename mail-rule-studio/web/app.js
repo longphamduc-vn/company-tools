@@ -192,11 +192,53 @@
 
     document.getElementById("btnResetSandbox").classList.toggle("hidden", status.connector !== "sandbox");
 
+    const fp = state.full.file_paths || {};
     const activeStore = (stores_info.stores || []).find((s) => s.is_active)
       || stores_info.policy.active_store
-      || { name: "No Store Selected", size_gb: 0, max_size_gb: 15, usage_pct: 0, status: "ok" };
+      || { name: "No Store Selected", file_path: "", size_gb: 0, max_size_gb: 15, usage_pct: 0, status: "ok" };
 
+    const activePath = activeStore.file_path || fp.active_store_file_path || "";
     document.getElementById("activeStoreName").textContent = activeStore.name || "No Store Selected";
+    const pathEl = document.getElementById("activeStorePath");
+    pathEl.textContent = activePath || (status.connector === "outlook_com" ? "Click to choose target .pst" : "");
+    pathEl.title = activePath || "";
+    document.getElementById("btnStorePill").title = activePath
+      ? `Target Store: ${activeStore.name}\nFile: ${activePath}\nClick to manage PST stores & rotation`
+      : "Manage PST Stores, monitor size, and rotate yearly or on error";
+
+    // Column 1: Source Inbox dropdown + exact .ost/.pst source file path
+    const srcSel = document.getElementById("selQuickSourceInbox");
+    const sources = state.full.source_folders || [];
+    const curSrcStore = fp.source_store_name || (state.full.storage_config.source_folders?.[0]?.store || "");
+    if (sources.length) {
+      srcSel.innerHTML = sources.map((sf) =>
+        `<option value="${esc(sf.store)}||${esc(sf.path)}" ${sf.store.toLowerCase() === curSrcStore.toLowerCase() ? "selected" : ""}>📬 ${esc(sf.label)}</option>`
+      ).join("");
+      srcSel.disabled = false;
+    } else {
+      srcSel.innerHTML = `<option value="">📬 Default Inbox</option>`;
+      srcSel.disabled = true;
+    }
+    const srcPathEl = document.getElementById("sourceFilePathBar");
+    if (fp.source_file_path) {
+      srcPathEl.classList.remove("hidden");
+      srcPathEl.textContent = `Source file: ${fp.source_file_path}`;
+      srcPathEl.title = `${fp.source_file_path} (Click to copy)`;
+      srcPathEl.dataset.copyPath = fp.source_file_path;
+    } else {
+      srcPathEl.classList.add("hidden");
+    }
+
+    // Column 2: Active YAML config file path bar
+    const cfgBarText = document.getElementById("configFilePathText");
+    if (fp.personal_rules_yaml) {
+      const teamSuffix = (fp.team_yaml_paths && fp.team_yaml_paths.length)
+        ? ` (+${fp.team_yaml_paths.length} team YAML)`
+        : "";
+      cfgBarText.textContent = `📄 ${fp.personal_rules_yaml}${teamSuffix}`;
+      cfgBarText.title = `Rules YAML: ${fp.personal_rules_yaml}\nStorage Config: ${fp.storage_config_yaml || ""}\nClick to copy YAML path`;
+      cfgBarText.dataset.copyPath = fp.personal_rules_yaml;
+    }
     const maxGb = activeStore.max_size_gb || stores_info.policy.max_size_gb || 15;
     const sizeGb = activeStore.size_gb ?? 0;
     const pct = Math.min(100, activeStore.usage_pct ?? 0);
@@ -758,6 +800,7 @@
     bodyEl.classList.remove("hidden");
 
     const activeStore = state.full.stores_info.policy.active_store?.name || "ActiveStore";
+    const activeStoreFile = state.full.file_paths?.active_store_file_path || "";
     const resolvedDest = `${activeStore} \\ ${(node.remapped_folder || path).replace(/\//g, " \\ ")}`;
     const compatMap = new Map((state.full.native_compat || []).map((c) => [`${c.folder_path}::${c.rule_id}`, c]));
     const folderPlan = (state.full.native_plan && state.full.native_plan.per_folder)
@@ -826,9 +869,10 @@
             <button id="btnExportThisBranch" class="btn btn-xs btn-secondary">📤 Share</button>
           </div>
         </div>
-        <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">
-          Target PST Path: <code>${esc(resolvedDest)}</code>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">
+          Target PST Folder: <code>${esc(resolvedDest)}</code>
         </div>
+        ${activeStoreFile ? `<div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;word-break:break-all;">PST File: <code>${esc(activeStoreFile)}</code></div>` : `<div style="margin-bottom:8px;"></div>`}
         <div class="form-row-2">
           <label class="checkbox-row">
             <input id="chkNodeEnabled" type="checkbox" ${node.enabled ? "checked" : ""} />
@@ -1197,7 +1241,7 @@
             <div style="display:flex;gap:6px;align-items:center;">
               <span style="font-weight:700;font-size:12px;">${s.size_gb} / ${s.max_size_gb} GB</span>
               ${!s.is_active && s.store_type === "pst" && s.status !== "error"
-                ? `<button class="btn btn-xs btn-secondary" data-set-active-store="${esc(s.name)}">Set Active</button>` : ""}
+                ? `<button class="btn btn-xs btn-secondary" data-set-active-store="${esc(s.name)}" data-set-active-path="${esc(s.file_path || "")}">Set Active</button>` : ""}
               ${isSandbox && s.store_type === "pst"
                 ? `<button class="btn btn-xs btn-secondary" data-sim-err="${esc(s.name)}" data-sim-val="${s.status === "error" ? "0" : "1"}">${s.status === "error" ? "Clear Error" : "Simulate Error"}</button>` : ""}
             </div>
@@ -1290,7 +1334,10 @@
       btn.onclick = async () => {
         await mutateAndReload(() => api("/api/stores/policy", {
           method: "PUT",
-          body: JSON.stringify({ active_store_name: btn.dataset.setActiveStore }),
+          body: JSON.stringify({
+            active_store_name: btn.dataset.setActiveStore,
+            active_store_path: btn.dataset.setActivePath || null,
+          }),
         }), `Active store switched to '${btn.dataset.setActiveStore}'`);
         renderStoreOverviewTab();
       };
@@ -2217,6 +2264,31 @@
         }), "Moved folder to root level");
       }
     });
+
+    // Source Inbox quick switcher in Column 1 + click-to-copy path chips
+    document.getElementById("selQuickSourceInbox").onchange = async (e) => {
+      const val = e.target.value;
+      if (!val || !val.includes("||")) return;
+      const [sStore, sPath] = val.split("||");
+      await mutateAndReload(() => api("/api/stores/policy", {
+        method: "PUT",
+        body: JSON.stringify({ source_store: sStore, source_path: sPath }),
+      }), `Switched source Inbox to '${sStore} / ${sPath}'`);
+    };
+
+    const copyPathChip = async (el) => {
+      const p = el.dataset.copyPath;
+      if (!p) return;
+      try {
+        await navigator.clipboard.writeText(p);
+        toast(`Copied path: ${p}`, "info");
+      } catch {
+        toast(p, "info");
+      }
+    };
+    document.getElementById("sourceFilePathBar").onclick = (e) => copyPathChip(e.currentTarget);
+    document.getElementById("configFilePathText").onclick = (e) => copyPathChip(e.currentTarget);
+    document.getElementById("btnOpenRawFromBar").onclick = () => openYamlModal("yaml-editor");
 
     // Mail filters & search
     document.querySelectorAll(".chip-filter[data-filter]").forEach((btn) => {

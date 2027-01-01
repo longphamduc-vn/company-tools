@@ -381,9 +381,16 @@ class OutlookCOMConnector(MailConnector):
                 if not inbox_name:
                     continue
 
+                file_path = ""
+                try:
+                    file_path = str(getattr(store, "FilePath", "") or "")
+                except Exception:
+                    file_path = ""
+
                 entry = {
                     "store": sname,
                     "path": inbox_name,
+                    "file_path": file_path,
                     "label": f"{sname} / {inbox_name}" + (" (Default)" if is_default else ""),
                 }
                 if is_default:
@@ -397,8 +404,18 @@ class OutlookCOMConnector(MailConnector):
                     def_inbox = ns.GetDefaultFolder(OL_FOLDER_INBOX)
                     def_store = str(def_inbox.Store.DisplayName)
                     def_path = str(def_inbox.Name)
+                    def_fp = ""
+                    try:
+                        def_fp = str(getattr(def_inbox.Store, "FilePath", "") or "")
+                    except Exception:
+                        pass
                     default_entries.append(
-                        {"store": def_store, "path": def_path, "label": f"{def_store} / {def_path} (Default)"}
+                        {
+                            "store": def_store,
+                            "path": def_path,
+                            "file_path": def_fp,
+                            "label": f"{def_store} / {def_path} (Default)",
+                        }
                     )
                     other_entries = [e for e in other_entries if e["store"].lower() != def_store.lower()]
                 except Exception:

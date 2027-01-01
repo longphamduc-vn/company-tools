@@ -482,9 +482,31 @@ class WorkspaceManager:
         native_plan = compile_native_rules_plan(eff_doc, me_email=cfg.me)
         runs = self.audit.list_runs(limit=10)
 
+        src_store_name, src_folder_path = self.active_source_folder()
+        matched_src = next(
+            (sf for sf in source_folders if sf.get("store", "").lower() == src_store_name.lower()),
+            source_folders[0] if source_folders else {},
+        )
+        active_st_obj = next((s for s in stores_info.get("stores", []) if s.get("is_active")), None)
+        active_st_path = (
+            (active_st_obj.get("file_path") if active_st_obj else "")
+            or (cfg.store_policy.active_store.path if cfg.store_policy.active_store else "")
+        )
+
         return {
             "mode": self._active_mode,
             "data_dir": str(self.data_dir),
+            "file_paths": {
+                "personal_rules_yaml": str(self.personal_rules_path.resolve()),
+                "storage_config_yaml": str(self.storage_config_path.resolve()),
+                "audit_db": str(self.audit.db_path.resolve()),
+                "team_yaml_paths": [ts.path for ts in personal.team_sources if ts.enabled],
+                "source_store_name": matched_src.get("store") or src_store_name,
+                "source_folder_path": matched_src.get("path") or src_folder_path,
+                "source_file_path": matched_src.get("file_path", ""),
+                "active_store_name": self.active_store_name(),
+                "active_store_file_path": active_st_path,
+            },
             "status": status,
             "storage_config": cfg.model_dump(),
             "stores_info": stores_info,

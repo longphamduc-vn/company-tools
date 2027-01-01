@@ -392,8 +392,14 @@ class SandboxConnector(MailConnector):
         return [s.model_copy(deep=True) for s in self._stores.values()]
 
     def list_source_folders(self) -> list[dict[str, str]]:
+        imap = self._stores.get("nguyenvana@company.com (IMAP)")
         return [
-            {"store": "nguyenvana@company.com (IMAP)", "path": "Inbox", "label": "nguyenvana@company.com (IMAP) / Inbox"},
+            {
+                "store": "nguyenvana@company.com (IMAP)",
+                "path": "Inbox",
+                "file_path": imap.file_path if imap else "",
+                "label": "nguyenvana@company.com (IMAP) / Inbox (Default)",
+            },
         ]
 
     def fetch_mails(

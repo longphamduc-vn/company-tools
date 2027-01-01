@@ -27,6 +27,7 @@
           <strong id="activeStoreName">Loading...</strong>
           <span id="activeStoreSize">—</span>
         </span>
+        <span id="activeStorePath" class="store-pill-path"></span>
         <span class="mini-bar"><span id="activeStoreBar" class="mini-bar-fill"></span></span>
       </button>
     </div>
@@ -49,6 +50,10 @@
         <div class="panel-title-row">
           <h2>1. Source Emails</h2>
           <span id="mailStatsBadge" class="badge badge-muted">0 emails</span>
+        </div>
+        <div class="source-provenance">
+          <select id="selQuickSourceInbox" title="Select Outlook source Inbox"></select>
+          <div id="sourceFilePathBar" class="path-chip hidden" title="Click to copy source store file path"></div>
         </div>
         <div class="mail-controls">
           <input id="mailSearch" type="search" placeholder="Search sender, subject..." />
@@ -83,6 +88,10 @@
             <button id="btnConflictPill" class="badge badge-ok" title="Inspect rule conflicts">0 conflicts</button>
             <button id="btnToggleExpandAll" class="btn btn-xs btn-secondary" title="Expand or collapse all folders">⇅</button>
           </div>
+        </div>
+        <div id="configFileBar" class="config-file-bar">
+          <span id="configFilePathText" class="path-chip" title="Click to copy YAML config path">📄 Loading config...</span>
+          <button id="btnOpenRawFromBar" class="btn btn-xs btn-secondary" title="Open active YAML file in editor">YAML</button>
         </div>
         <div class="quick-folder-bar">
           <input id="inpQuickNewFolder" type="text" placeholder="Quick add folder or path (e.g. team 2/part 1) + Enter..." />

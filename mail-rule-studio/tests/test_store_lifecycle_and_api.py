@@ -505,6 +505,9 @@ def test_outlook_default_store_priority_getrules_only_default_and_fallback(tmp_p
     assert body["storage_config"]["source_folders"][0]["store"] == "phamduclong04@lgdisplay.com"
     assert body["storage_config"]["me"] == "phamduclong04@lgdisplay.com"
     assert body["storage_config"]["store_policy"]["active_store"]["name"] in ("Archive 2026", "Draft", "Store_2026")
+    assert body["file_paths"]["personal_rules_yaml"].endswith("personal-rules.yaml")
+    assert body["file_paths"]["source_file_path"] == r"C:\Users\Admin\phamduclong04.ost"
+    assert body["file_paths"]["active_store_file_path"].endswith(".pst")
 
     healed = load_storage_config(real_dir / "storage.local.yaml")
     assert healed.source_folders[0].store == "phamduclong04@lgdisplay.com"
