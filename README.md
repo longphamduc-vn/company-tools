@@ -9,7 +9,6 @@ Kho lưu trữ tập trung (Monorepo) các công cụ, tiện ích phần mềm 
 | Dự án | Thư mục | Mô tả | Công nghệ |
 | :--- | :--- | :--- | :--- |
 | **SCADA-TraceLog** | [`scada-tracelog/`](./scada-tracelog) | Giám sát & tạo nhật ký thay đổi thông số máy SCADA (Change Log), bẫy lỗi mất dữ liệu do giới hạn 256 cột của Excel .xls cũ. | Python, Tkinter/TTK, Pandas |
-| **EMS Nexacro Extension** | [`ems-nexacro-extension/`](./ems-nexacro-extension) | Tiện ích mở rộng trình duyệt (Browser Extension) hỗ trợ tự động hóa và tối ưu giao diện EMS Nexacro. | JavaScript, Chrome Extensions API |
 | **Google Keep Transfer Extension** | [`google-keep-transfer-extension/`](./google-keep-transfer-extension) | Tự động chia nhỏ (chunk) và truyền tải/tải xuống file văn bản qua Google Keep. | JavaScript, Chrome Extensions API |
 | **Google Forms Collector Extension** | [`google-forms-collector-extension/`](./google-forms-collector-extension) | Tự động thu thập câu hỏi, đáp án, điểm số từ Google Forms, hỗ trợ gom nhiều trang và xuất ra Word, Markdown, Excel/CSV, JSON, Aiken. | JavaScript, Chrome Extensions API |
 | **Image Batch Translator** | [`image-batch-translator/`](./image-batch-translator) | Nhận diện chữ (Google Lens OCR), dịch thuật hàng loạt (Google Translate), xóa chữ cũ với màu nền median, vẽ chữ dịch và tự động đổi tên file. | Python, Tkinter, Pillow, Chrome-Lens-Py, Deep-Translator |
@@ -35,18 +34,13 @@ Mỗi dự án con được tổ chức độc lập trong thư mục riêng kè
   ```
 - Khởi chạy trên Windows: Kích đúp vào file `run_app.bat`.
 
-### 2. EMS Nexacro Extension (Tiện ích trình duyệt)
-- Mở trình duyệt Chrome / Edge và truy cập `chrome://extensions/`.
-- Bật **Developer mode** (Chế độ dành cho nhà phát triển).
-- Chọn **Load unpacked** (Tải tiện ích đã giải nén) và trỏ tới thư mục `ems-nexacro-extension/`.
-
-### 3. Google Forms Collector Extension (Thu thập câu hỏi Google Form)
+### 2. Google Forms Collector Extension (Thu thập câu hỏi Google Form)
 - Mở trình duyệt Chrome / Edge và truy cập `chrome://extensions/`.
 - Bật **Developer mode** (Chế độ dành cho nhà phát triển).
 - Chọn **Load unpacked** (Tải tiện ích đã giải nén) và trỏ tới thư mục `google-forms-collector-extension/`.
 - Mở bất kỳ Google Form nào, bấm **"Thu thập trang này"** hoặc **"Duyệt mọi trang"** để trích xuất đề thi.
 
-### 4. Image Batch Translator (Dịch thuật ảnh & Đổi tên hàng loạt)
+### 3. Image Batch Translator (Dịch thuật ảnh & Đổi tên hàng loạt)
 - Di chuyển vào thư mục:
   ```bash
   cd image-batch-translator
@@ -60,7 +54,7 @@ Mỗi dự án con được tổ chức độc lập trong thư mục riêng kè
   python image_batch_translator.py
   ```
 
-### 5. Drawing Vault (Tải & Xem Bản Vẽ Tự Động)
+### 4. Drawing Vault (Tải & Xem Bản Vẽ Tự Động)
 - Di chuyển vào thư mục:
   ```bash
   cd drawing-vault
@@ -83,7 +77,7 @@ Mỗi dự án con được tổ chức độc lập trong thư mục riêng kè
   python main.py batch --file sample_data/sample_qcodes.txt
   ```
 
-### 6. Python Step Recorder (Thay thế Windows Steps Recorder)
+### 5. Python Step Recorder (Thay thế Windows Steps Recorder)
 - Di chuyển vào thư mục:
   ```bash
   cd step-recorder
@@ -101,7 +95,7 @@ Mỗi dự án con được tổ chức độc lập trong thư mục riêng kè
   python run.py --cli --title "Kiem thu quy trinh" --output ./recordings
   ```
 
-### 7. Outlook Rule Companion (Quản lý Rule Outlook & Tách File Theo Năm)
+### 6. Outlook Rule Companion (Quản lý Rule Outlook & Tách File Theo Năm)
 - Di chuyển vào thư mục:
   ```bash
   cd outlook-rule-manager
