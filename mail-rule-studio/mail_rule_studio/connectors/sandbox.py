@@ -1,0 +1,573 @@
+"""Offline Sandbox connector simulating Outlook Classic (IMAP Inbox + multiple PST Stores)."""
+
+from __future__ import annotations
+
+import copy
+import uuid
+from datetime import datetime, timedelta
+from typing import Any
+
+from ..core.conflict_detector import compile_native_rules_plan
+from ..core.models import (
+    ActionConfig,
+    MailMessage,
+    RescuedOutlookRule,
+    RulesDocument,
+    StoreHealthInfo,
+)
+from ..core.yaml_store import normalize_folder_path
+from .base import MailConnector
+
+
+def _default_demo_mails() -> list[MailMessage]:
+    now = datetime.now()
+
+    def ts(hours_ago: int) -> str:
+        return (now - timedelta(hours=hours_ago)).strftime("%Y-%m-%d %H:%M")
+
+    return [
+        MailMessage(
+            entry_id="sb_001",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[Part 1] Cập nhật bản vẽ cơ khí Rev 3",
+            sender_name="Nguyễn Văn Một (nguoi_1)",
+            sender_email="nguoi_1@company.com",
+            to=["nguyenvana@company.com", "team1@company.com"],
+            received_at=ts(1),
+            body_preview="Gửi anh bản vẽ mới nhất của cụm Part 1 để kiểm tra trước khi chốt khuôn.",
+            has_attachment=True,
+            attachments=["Part1_Rev3.pdf", "BOM_Part1.xlsx"],
+        ),
+        MailMessage(
+            entry_id="sb_002",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="RE: [Part 1] Lịch test dây chuyền sáng thứ 5",
+            sender_name="Trần Thị Hai (nguoi_2)",
+            sender_email="nguoi_2@company.com",
+            to=["nguyenvana@company.com"],
+            cc=["team1@company.com"],
+            received_at=ts(2),
+            body_preview="Xác nhận 8h30 sáng thứ 5 anh em Part 1 tập trung tại xưởng 2.",
+        ),
+        MailMessage(
+            entry_id="sb_003",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="Báo cáo tiến độ lắp đặt Part 2 tuần 1",
+            sender_name="Lê Văn Ba (nguoi_3)",
+            sender_email="nguoi_3@company.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(3),
+            body_preview="Tiến độ Part 2 đạt 85%, còn thiếu cảm biến áp suất từ nhà cung cấp.",
+            has_attachment=True,
+            attachments=["Progress_Part2.xlsx"],
+        ),
+        MailMessage(
+            entry_id="sb_004",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="Nhật ký kiểm tra riêng hạng mục Part 2",
+            sender_name="Phạm Minh Bốn (nguoi_4)",
+            sender_email="nguoi_4@company.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(4),
+            body_preview="Em gửi riêng checklist nghiệm thu các điểm hàn của Part 2.",
+        ),
+        MailMessage(
+            entry_id="sb_005",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[Part 1] Báo giá PLC S7-1500 & HMI",
+            sender_name="Siemens Sales VN",
+            sender_email="sales.vn@siemens.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(5),
+            body_preview="Đính kèm bảng báo giá thiết bị tự động hóa cho gói Part 1.",
+            has_attachment=True,
+            attachments=["Quote_S7_1500.pdf"],
+        ),
+        MailMessage(
+            entry_id="sb_006",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[Part 1] [Draft] Nháp báo giá chưa duyệt",
+            sender_name="Siemens Sales VN",
+            sender_email="sales.vn@siemens.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(6),
+            body_preview="Bản nháp nội bộ, chưa chính thức.",
+            has_attachment=True,
+            attachments=["Draft_Quote.pdf"],
+        ),
+        MailMessage(
+            entry_id="sb_007",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[ALARM] Line 2 Temp High > 85C",
+            sender_name="SCADA Monitor",
+            sender_email="alert@scada.local",
+            to=["ops-alerts@company.com"],
+            received_at=ts(7),
+            body_preview="Cảnh báo nhiệt độ lò số 2 vượt ngưỡng an toàn trong 120 giây.",
+        ),
+        MailMessage(
+            entry_id="sb_008",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[WARN] MES Sync Latency 4200ms",
+            sender_name="MES Watchdog",
+            sender_email="report@mes.local",
+            to=["ops-alerts@company.com"],
+            received_at=ts(8),
+            body_preview="Độ trễ đồng bộ dữ liệu SCADA -> MES cao hơn bình thường.",
+        ),
+        MailMessage(
+            entry_id="sb_009",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="Yêu cầu chốt kế hoạch ngân sách quý 1",
+            sender_name="Trưởng phòng Kỹ thuật",
+            sender_email="manager@company.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(9),
+            body_preview="Chiều nay 15h họp nhanh chốt ngân sách bảo trì máy móc.",
+        ),
+        # Unmatched emails ready for Drag-and-Drop demos!
+        MailMessage(
+            entry_id="sb_010",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[Part 2] Xác nhận giao hàng cảm biến Omron",
+            sender_name="Nguyễn Lan (Kinh doanh)",
+            sender_email="lan.nguyen@omron-partner.vn",
+            to=["nguyenvana@company.com"],
+            received_at=ts(10),
+            body_preview="Lô cảm biến cho Part 2 sẽ giao vào sáng thứ 6 tại kho B.",
+            has_attachment=True,
+            attachments=["DeliveryNote_042.pdf"],
+        ),
+        MailMessage(
+            entry_id="sb_011",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[Part 2] Hóa đơn VAT lô cảm biến Omron",
+            sender_name="Kế toán Omron Partner",
+            sender_email="billing@omron-partner.vn",
+            to=["nguyenvana@company.com"],
+            received_at=ts(11),
+            body_preview="Gửi hóa đơn điện tử kèm chứng từ CO/CQ.",
+            has_attachment=True,
+            attachments=["VAT_Invoice_042.pdf"],
+        ),
+        MailMessage(
+            entry_id="sb_012",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[HR] Thông báo lịch khám sức khỏe định kỳ",
+            sender_name="Phòng Nhân sự",
+            sender_email="hr@company.com",
+            to=["all-staff@company.com"],
+            received_at=ts(14),
+            body_preview="Lịch khám sức khỏe năm nay tổ chức vào tuần thứ 3 của tháng.",
+        ),
+        MailMessage(
+            entry_id="sb_013",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[IT] Bảo trì máy chủ File Server cuối tuần",
+            sender_name="IT Helpdesk",
+            sender_email="it-support@company.com",
+            to=["all-staff@company.com"],
+            received_at=ts(18),
+            body_preview="Hệ thống ổ mạng chung tạm ngưng từ 22h thứ 7 đến 2h sáng Chủ nhật.",
+        ),
+        MailMessage(
+            entry_id="sb_014",
+            store_id="store_imap_main",
+            store_name="nguyenvana@company.com (IMAP)",
+            folder_path="Inbox",
+            subject="[QA] Kết quả kiểm tra độ rung trục chính",
+            sender_name="Hoàng Anh (QA)",
+            sender_email="anh.hoang@company.com",
+            to=["nguyenvana@company.com", "team1@company.com"],
+            received_at=ts(22),
+            body_preview="Kết quả đo đạt chuẩn ISO 10816, đính kèm bảng số liệu chi tiết.",
+            has_attachment=True,
+            attachments=["Vibration_Report.xlsx"],
+        ),
+        # Historical emails already archived inside Active PST (Mail_2027_01) for testing retroactive rule migration!
+        MailMessage(
+            entry_id="pst_hist_001",
+            store_id="store_pst_2027_01",
+            store_name="Mail_2027_01",
+            folder_path="team 1/part 1",
+            subject="[Part 1] Chốt kích thước vỏ tủ tuần trước",
+            sender_name="Nguyễn Văn Một (nguoi_1)",
+            sender_email="nguoi_1@company.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(72),
+            body_preview="Mail cũ của nguoi_1 đã được phân loại sẵn vào team 1/part 1 trên Mail_2027_01.",
+            is_read=True,
+        ),
+        MailMessage(
+            entry_id="pst_hist_002",
+            store_id="store_pst_2027_01",
+            store_name="Mail_2027_01",
+            folder_path="team 1/part 1",
+            subject="[Part 1] Bảng tính tải nhiệt cụm motor",
+            sender_name="Nguyễn Văn Một (nguoi_1)",
+            sender_email="nguoi_1@company.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(240),
+            body_preview="Mail cũ hơn (10 ngày trước) của nguoi_1 trong team 1/part 1 — dùng test lọc theo ngày.",
+            has_attachment=True,
+            attachments=["Thermal_Calc.xlsx"],
+            is_read=True,
+        ),
+        MailMessage(
+            entry_id="pst_hist_003",
+            store_id="store_pst_2027_01",
+            store_name="Mail_2027_01",
+            folder_path="team 1/part 1",
+            subject="[Part 1] Biên bản họp đầu tháng",
+            sender_name="Trần Thị Hai (nguoi_2)",
+            sender_email="nguoi_2@company.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(96),
+            body_preview="Mail cũ của nguoi_2 — phải ở lại team 1/part 1 khi chỉ di chuyển nguoi_1.",
+            is_read=True,
+        ),
+        MailMessage(
+            entry_id="pst_hist_004",
+            store_id="store_pst_2027_01",
+            store_name="Mail_2027_01",
+            folder_path="team 1/part 2",
+            subject="Checklist nghiệm thu Part 2 đợt 1",
+            sender_name="Lê Văn Ba (nguoi_3)",
+            sender_email="nguoi_3@company.com",
+            to=["nguyenvana@company.com"],
+            received_at=ts(120),
+            body_preview="Mail cũ của nguoi_3 trong team 1/part 2.",
+            is_read=True,
+        ),
+    ]
+
+
+class SandboxConnector(MailConnector):
+    """In-memory Outlook Classic simulator with virtual IMAP inbox & multiple PST stores."""
+
+    name = "sandbox"
+
+    def __init__(self) -> None:
+        self._mails: dict[str, MailMessage] = {m.entry_id: m for m in _default_demo_mails()}
+        self._stores: dict[str, StoreHealthInfo] = {
+            "nguyenvana@company.com (IMAP)": StoreHealthInfo(
+                name="nguyenvana@company.com (IMAP)",
+                store_id="store_imap_main",
+                file_path=r"C:\Users\nguyenvana\AppData\Local\Microsoft\Outlook\nguyenvana@company.com.ost",
+                store_type="imap",
+                size_bytes=int(3.2 * (1024**3)),
+                size_gb=3.2,
+                status="ok",
+                is_default=True,
+                native_rules_supported=True,
+            ),
+            "Mail_2025_01": StoreHealthInfo(
+                name="Mail_2025_01",
+                store_id="store_pst_2025_01",
+                file_path=r"D:\MailArchive\Mail_2025_01.pst",
+                store_type="pst",
+                size_bytes=int(11.4 * (1024**3)),
+                size_gb=11.4,
+                status="ok",
+            ),
+            "Mail_2026_01": StoreHealthInfo(
+                name="Mail_2026_01",
+                store_id="store_pst_2026_01",
+                file_path=r"D:\MailArchive\Mail_2026_01.pst",
+                store_type="pst",
+                size_bytes=int(14.8 * (1024**3)),
+                size_gb=14.8,
+                status="ok",
+            ),
+            "Mail_2027_01": StoreHealthInfo(
+                name="Mail_2027_01",
+                store_id="store_pst_2027_01",
+                file_path=r"D:\MailArchive\Mail_2027_01.pst",
+                store_type="pst",
+                size_bytes=int(13.2 * (1024**3)),
+                size_gb=13.2,
+                status="warning_size",
+                is_active=True,
+            ),
+        }
+        self._store_folders: dict[str, set[str]] = {
+            "nguyenvana@company.com (IMAP)": {"Inbox", "Sent Items", "Drafts"},
+            "Mail_2025_01": {
+                "team 1",
+                "team 1/part 1",
+                "team 1/part 2",
+                "02_Vendors",
+                "02_Vendors/Automation",
+                "03_HR_Admin",
+            },
+            "Mail_2026_01": {
+                "team 1",
+                "team 1/part 1",
+                "team 1/part 2",
+                "team 1/part 2/nguoi_4",
+                "99_Alerts",
+                "99_Alerts/SCADA",
+                "00_VIP",
+            },
+            "Mail_2027_01": {
+                "team 1",
+                "team 1/part 1",
+                "team 1/part 2",
+                "team 1/part 2/nguoi_4",
+                "99_Alerts",
+                "99_Alerts/SCADA",
+                "00_VIP",
+            },
+        }
+        self._native_rules_store: list[dict[str, Any]] = []
+        self._legacy_rules: list[RescuedOutlookRule] = [
+            RescuedOutlookRule(
+                name="Old Rule - Part 1 Team",
+                enabled=False,
+                broken=True,
+                broken_reason="Target folder points to old PST 'Mail_2025_01.pst' which is no longer active.",
+                senders=["nguoi_1@company.com", "nguoi_2@company.com"],
+                subject_terms=["[Part 1]"],
+                target_folder_hint="Mail_2025_01/team 1/part 1",
+                suggested_folder_path="team 1/part 1",
+            ),
+            RescuedOutlookRule(
+                name="Old Rule - Omron Vendor",
+                enabled=False,
+                broken=True,
+                broken_reason="Rule marked client-only / broken target after switching 2026 PST.",
+                senders=["@omron-partner.vn"],
+                subject_terms=[],
+                target_folder_hint="Mail_2026_01/02_Vendors/Omron",
+                suggested_folder_path="02_Vendors/Omron",
+            ),
+            RescuedOutlookRule(
+                name="Old Rule - HR Announcements",
+                enabled=True,
+                broken=False,
+                senders=["hr@company.com"],
+                subject_terms=["[HR]"],
+                target_folder_hint="Mail_2026_01/03_HR_Admin",
+                suggested_folder_path="03_HR_Admin",
+            ),
+        ]
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "connector": "sandbox",
+            "connected": True,
+            "mode_label": "Sandbox Offline (Simulated Outlook IMAP + Multiple PST Stores)",
+            "outlook_installed": False,
+            "stores_count": len(self._stores),
+            "inbox_count": len(self.fetch_mails()),
+        }
+
+    def list_stores(self) -> list[StoreHealthInfo]:
+        return [s.model_copy(deep=True) for s in self._stores.values()]
+
+    def list_source_folders(self) -> list[dict[str, str]]:
+        return [
+            {"store": "nguyenvana@company.com (IMAP)", "path": "Inbox", "label": "nguyenvana@company.com (IMAP) / Inbox"},
+        ]
+
+    def fetch_mails(self, source_store: str = "", source_path: str = "Inbox", limit: int = 150) -> list[MailMessage]:
+        norm_path = normalize_folder_path(source_path or "Inbox").lower()
+        results = [
+            m.model_copy(deep=True)
+            for m in self._mails.values()
+            if normalize_folder_path(m.folder_path).lower() == norm_path
+            and (
+                not source_store
+                or m.store_name.lower() == source_store.lower()
+                or (norm_path == "inbox" and m.store_id == "dropped_file")
+            )
+        ]
+        results.sort(key=lambda x: x.received_at, reverse=True)
+        return results[:limit]
+
+    def grab_selected_mails(self) -> list[MailMessage]:
+        inbox = self.fetch_mails(limit=20)
+        # In sandbox mode, return first 2 unmatched-style demo mails to demonstrate Grab Selected
+        picks = [m for m in inbox if m.entry_id in ("sb_010", "sb_011")]
+        return picks or inbox[:1]
+
+    def list_store_folder_tree(self, store_name: str, max_depth: int = 6) -> list[str]:
+        key = next((k for k in self._store_folders if k.lower() == store_name.lower()), None)
+        if key is None:
+            raise ValueError(f"Không tìm thấy Store '{store_name}'.")
+        return sorted(p for p in self._store_folders[key] if len(p.split("/")) <= max_depth)
+
+    def simulate_store_error(self, store_name: str, corrupted: bool = True) -> StoreHealthInfo:
+        key = next((k for k in self._stores if k.lower() == store_name.lower()), None)
+        if key is None:
+            raise ValueError(f"Store '{store_name}' not found.")
+        store = self._stores[key]
+        if corrupted:
+            store.status = "error"
+            store.error_message = f"Simulated read/write failure on '{store.file_path}' (PST may be corrupted)."
+        else:
+            store.status = "ok"
+            store.error_message = None
+        return store.model_copy(deep=True)
+
+    def create_and_mount_store(self, display_name: str, file_path: str) -> StoreHealthInfo:
+        if display_name in self._stores:
+            return self._stores[display_name].model_copy(deep=True)
+        new_store = StoreHealthInfo(
+            name=display_name,
+            store_id=f"store_pst_{uuid.uuid4().hex[:8]}",
+            file_path=file_path,
+            store_type="pst",
+            size_bytes=262_144,  # 256 KB empty Unicode PST
+            size_gb=0.0,
+            status="ok",
+        )
+        self._stores[display_name] = new_store
+        self._store_folders[display_name] = set()
+        return new_store.model_copy(deep=True)
+
+    def ensure_folder_path(self, store_name: str, folder_path: str, root_subfolder: str = "") -> str:
+        key = next((k for k in self._stores if k.lower() == store_name.lower()), None)
+        if key is None:
+            raise ValueError(f"Store '{store_name}' chưa được mount.")
+        if self._stores[key].status == "error":
+            raise RuntimeError(
+                f"Không thể ghi vào Store '{key}' vì đang báo lỗi: {self._stores[key].error_message}"
+            )
+        full = normalize_folder_path(f"{root_subfolder}/{folder_path}" if root_subfolder else folder_path)
+        parts = full.split("/")
+        folders = self._store_folders.setdefault(key, set())
+        acc = []
+        for part in parts:
+            acc.append(part)
+            folders.add("/".join(acc))
+        return full
+
+    def move_mail(
+        self,
+        mail: MailMessage,
+        target_store_name: str,
+        target_folder_path: str,
+        actions: ActionConfig,
+        root_subfolder: str = "",
+    ) -> tuple[str, str, str]:
+        resolved = self.ensure_folder_path(target_store_name, target_folder_path, root_subfolder=root_subfolder)
+        target_store = next(s for k, s in self._stores.items() if k.lower() == target_store_name.lower())
+
+        stored = self._mails.get(mail.entry_id)
+        if stored is None:
+            raise ValueError(f"Không tìm thấy email '{mail.entry_id}'.")
+
+        working = copy.deepcopy(stored) if actions.copy_instead else stored
+        if actions.mark_read:
+            working.is_read = True
+        if actions.category and actions.category not in working.categories:
+            working.categories.append(actions.category)
+
+        # Simulate Outlook generating a new EntryID when moving across stores (OST -> PST)
+        new_eid = f"pst_{uuid.uuid4().hex[:10]}"
+        if not actions.copy_instead:
+            del self._mails[mail.entry_id]
+        working.entry_id = new_eid
+        working.store_id = target_store.store_id
+        working.store_name = target_store.name
+        working.folder_path = resolved
+        self._mails[new_eid] = working
+        return new_eid, target_store.store_id, resolved
+
+    def undo_move(
+        self,
+        new_entry_id: str,
+        new_store_id: str,
+        old_store_id: str,
+        old_folder_path: str,
+    ) -> bool:
+        mail = self._mails.get(new_entry_id)
+        if mail is None:
+            return False
+        orig_store = next((s for s in self._stores.values() if s.store_id == old_store_id), None)
+        mail.store_id = old_store_id
+        mail.store_name = orig_store.name if orig_store else "nguyenvana@company.com (IMAP)"
+        mail.folder_path = normalize_folder_path(old_folder_path) or "Inbox"
+        return True
+
+    def add_dropped_mail(self, mail: MailMessage) -> MailMessage:
+        mail.folder_path = "Inbox"
+        self._mails[mail.entry_id] = mail
+        return mail
+
+    def reset_demo_inbox(self) -> None:
+        self._mails = {m.entry_id: m for m in _default_demo_mails()}
+
+    def inspect_existing_native_rules(self) -> tuple[bool, str, list[RescuedOutlookRule]]:
+        return (
+            True,
+            "Sandbox detected 3 legacy Outlook rules (2 broken due to rotated/missing old PST files).",
+            [r.model_copy(deep=True) for r in self._legacy_rules],
+        )
+
+    def sync_native_rules(
+        self,
+        doc: RulesDocument,
+        target_store_name: str,
+        root_subfolder: str = "",
+        dry_run: bool = False,
+        me_email: str = "",
+    ) -> dict[str, Any]:
+        plan = compile_native_rules_plan(doc, me_email=me_email)
+        compiled_rules = plan["compiled_rules"]
+        runner_only = plan["runner_only_rules"]
+        if not dry_run:
+            self._native_rules_store = [
+                {
+                    "name": c["rule_name"],
+                    "target_store": target_store_name,
+                    "target_folder": normalize_folder_path(
+                        f"{root_subfolder}/{c['target_folder_path']}" if root_subfolder else c["target_folder_path"]
+                    ),
+                    "senders": c["senders"],
+                    "subject_terms": c["subject_terms"],
+                }
+                for c in compiled_rules
+            ]
+        return {
+            "supported": True,
+            "dry_run": dry_run,
+            "target_store": target_store_name,
+            "synced_count": len(compiled_rules),
+            "consolidated_conditions": plan["consolidated_conditions"],
+            "skipped_runner_only": len(runner_only),
+            "compiled_rules": compiled_rules,
+            "runner_only_rules": runner_only,
+            "message": (
+                f"{'[Preview] ' if dry_run else ''}Consolidated {plan['consolidated_conditions']} condition(s) into "
+                f"{len(compiled_rules)} Native Outlook Rule(s) targeting '{target_store_name}' "
+                f"({len(runner_only)} condition(s) run via Local Runner)."
+            ),
+        }

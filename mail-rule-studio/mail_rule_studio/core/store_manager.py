@@ -1,0 +1,135 @@
+"""PST Store lifecycle management: yearly naming, size monitoring, rotation, and emergency failover."""
+
+from __future__ import annotations
+
+import os
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from .models import StorageLocalConfig, StoreHealthInfo, StorePolicy, StoreRef
+
+SCANPST_COMMON_PATHS = [
+    r"C:\Program Files\Microsoft Office\root\Office16\SCANPST.EXE",
+    r"C:\Program Files (x86)\Microsoft Office\root\Office16\SCANPST.EXE",
+    r"C:\Program Files\Microsoft Office\Office16\SCANPST.EXE",
+]
+
+
+def find_scanpst_hint() -> str:
+    for p in SCANPST_COMMON_PATHS:
+        if os.path.exists(p):
+            return p
+    return SCANPST_COMMON_PATHS[0]
+
+
+def suggest_next_store(
+    policy: StorePolicy,
+    existing_names: list[str],
+    existing_paths: list[str],
+    year: Optional[int] = None,
+) -> tuple[str, str]:
+    """Compute the next sequential PST display name & file path for the given year.
+
+    Example: if Mail_2027_01.pst exists, returns ('Mail_2027_02', '<base_dir>\\Mail_2027_02.pst').
+    """
+    target_year = year or datetime.now().year
+    base_dir = Path(policy.base_dir) if policy.base_dir else (Path.home() / "Documents" / "MailRuleStudio" / "Stores")
+
+    used_names = {n.strip().lower() for n in existing_names if n}
+    used_files = {Path(p).name.lower() for p in existing_paths if p}
+    if base_dir.exists():
+        for f in base_dir.glob("*.pst"):
+            used_files.add(f.name.lower())
+
+    # Scan existing sequence numbers for target_year
+    seq = 1
+    while seq <= 99:
+        try:
+            file_name = policy.naming_pattern.format(year=target_year, seq=seq)
+            display_name = policy.display_pattern.format(year=target_year, seq=seq)
+        except Exception:
+            file_name = f"Mail_{target_year}_{seq:02d}.pst"
+            display_name = f"Mail_{target_year}_{seq:02d}"
+
+        if display_name.lower() not in used_names and file_name.lower() not in used_files:
+            return display_name, str(base_dir / file_name)
+        seq += 1
+
+    # Fallback timestamp suffix
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"Mail_{target_year}_{stamp}", str(base_dir / f"Mail_{target_year}_{stamp}.pst")
+
+
+def evaluate_store_health(
+    raw_stores: list[StoreHealthInfo],
+    config: StorageLocalConfig,
+) -> list[StoreHealthInfo]:
+    """Enrich connector-reported stores with active flag, usage %, thresholds, and scanpst hints."""
+    policy = config.store_policy
+    active_name = (policy.active_store.name if policy.active_store else "").strip().lower()
+    active_path = (policy.active_store.path if policy.active_store else "").strip().lower()
+    max_gb = max(policy.max_size_gb, 0.5)
+    warn_pct = policy.warn_ratio * 100.0
+
+    enriched: list[StoreHealthInfo] = []
+    for s in raw_stores:
+        item = s.model_copy(deep=True)
+        item.max_size_gb = max_gb
+        item.size_gb = round(item.size_bytes / (1024**3), 2) if item.size_bytes > 0 else round(item.size_gb, 2)
+        item.usage_pct = round((item.size_gb / max_gb) * 100.0, 1) if max_gb > 0 else 0.0
+        item.is_active = bool(
+            (active_name and item.name.strip().lower() == active_name)
+            or (active_path and item.file_path.strip().lower() == active_path)
+        )
+        if item.status == "error":
+            item.scanpst_hint = item.scanpst_hint or find_scanpst_hint()
+        elif item.store_type in ("pst", "sandbox"):
+            if item.usage_pct >= 100.0:
+                item.status = "over_limit"
+            elif item.usage_pct >= warn_pct:
+                item.status = "warning_size"
+            else:
+                item.status = "ok"
+        enriched.append(item)
+    return enriched
+
+
+def detect_year_rollover_needed(config: StorageLocalConfig, current_year: Optional[int] = None) -> bool:
+    """Return True if rotate_yearly is enabled and active_store belongs to a previous year."""
+    if not config.store_policy.rotate_yearly or not config.store_policy.active_store:
+        return False
+    yr = current_year or datetime.now().year
+    m = re.search(r"(20\d{2})", config.store_policy.active_store.name)
+    if not m:
+        return False
+    return int(m.group(1)) < yr
+
+
+def record_rotation_in_config(
+    config: StorageLocalConfig,
+    new_store_name: str,
+    new_store_path: str,
+    reason: str = "yearly_or_size_rotation",
+    mark_old_corrupted: bool = False,
+) -> StorageLocalConfig:
+    """Update StorageLocalConfig after rotating to a brand-new PST store."""
+    updated = config.model_copy(deep=True)
+    old = updated.store_policy.active_store
+    if old is not None and old.name.lower() != new_store_name.lower():
+        archived = old.model_copy(deep=True)
+        archived.status = "corrupted_replaced" if mark_old_corrupted else "archived"
+        archived.notes = reason
+        # Avoid duplicates in archive_stores
+        if not any(a.name.lower() == archived.name.lower() for a in updated.archive_stores):
+            updated.archive_stores.insert(0, archived)
+
+    updated.store_policy.active_store = StoreRef(
+        name=new_store_name,
+        path=new_store_path,
+        root_subfolder=old.root_subfolder if old else "",
+        status="active",
+        notes=reason,
+    )
+    return updated

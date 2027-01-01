@@ -1,0 +1,29 @@
+schema_version: 1
+metadata:
+  name: "Team 2 — Shared Engineering Rules"
+  description: "File YAML dùng chung của Team 2 để minh họa đồng bộ 2 lớp (Team + Personal)"
+  author: "team2-lead"
+  version: "1.0.0"
+
+variables:
+  omron_domains:
+    - "@omron-partner.vn"
+
+tree:
+  team 2:
+    automation:
+      _rule:
+        - "$omron_domains"
+        - subject: "[Part 2]"
+    qa_reports:
+      _rule:
+        - anh.hoang@company.com
+        - label: "Báo cáo QA định kỳ"
+          subject: "[QA]"
+  03_Internal_Notices:
+    _rule:
+      - hr@company.com
+      - it-support@company.com
+    _actions:
+      mark_read: false
+      stop_processing: true

@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mail Rule Studio — Tree-as-Rule &amp; PST Store Manager</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">✉</div>
+      <div>
+        <div class="brand-title">Mail Rule Studio</div>
+        <div class="brand-sub">Tree-as-Rule YAML · Local Outlook &amp; PST Lifecycle</div>
+      </div>
+    </div>
+
+    <div class="status-pills">
+      <button id="btnConnectorToggle" class="pill pill-connector" title="Switch between Sandbox Demo and Outlook Classic COM">
+        <span class="dot" id="connectorDot"></span>
+        <span id="connectorLabel">Connecting...</span>
+      </button>
+
+      <button id="btnStorePill" class="pill pill-store" title="Manage PST Stores, monitor size, and rotate yearly or on error">
+        <span class="store-pill-top">
+          <strong id="activeStoreName">Mail_2027_01</strong>
+          <span id="activeStoreSize">0 / 15 GB</span>
+        </span>
+        <span class="mini-bar"><span id="activeStoreBar" class="mini-bar-fill"></span></span>
+      </button>
+    </div>
+
+    <div class="toolbar-actions">
+      <button id="btnGrabSelected" class="btn btn-secondary" title="Grab currently selected emails in Outlook Classic">📥 Grab Selected</button>
+      <button id="btnDryRun" class="btn btn-secondary">🧪 Dry-Run</button>
+      <button id="btnRunRules" class="btn btn-primary">▶ Run Rules</button>
+      <button id="btnOpenStoreModal" class="btn btn-secondary">🔄 Stores &amp; Rescue</button>
+      <button id="btnOpenYamlModal" class="btn btn-secondary">⇄ YAML &amp; Share</button>
+    </div>
+  </header>
+
+  <div id="warningBanner" class="warning-banner hidden"></div>
+
+  <main class="workspace">
+    <!-- COLUMN 1: SOURCE MAILS -->
+    <section class="panel panel-mails">
+      <div class="panel-header">
+        <div class="panel-title-row">
+          <h2>1. Source Emails</h2>
+          <span id="mailStatsBadge" class="badge badge-muted">0 emails</span>
+        </div>
+        <div class="mail-controls">
+          <input id="mailSearch" type="search" placeholder="Search sender, subject..." />
+          <div class="filter-group">
+            <button class="chip-filter active" data-filter="all">All</button>
+            <button class="chip-filter" data-filter="unmatched">Unmatched</button>
+            <button class="chip-filter" data-filter="matched">Matched</button>
+            <button id="btnRefreshMails" class="chip-filter" title="Reload inbox">↻</button>
+            <button id="btnResetSandbox" class="chip-filter hidden" title="Reset Sandbox sample inbox">↺ Reset</button>
+          </div>
+        </div>
+        <div id="mailSelectionBar" class="selection-bar hidden">
+          <span id="selectedMailCount">0 selected</span>
+          <button id="btnClearMailSelection" class="btn-link">Clear</button>
+        </div>
+      </div>
+
+      <div id="mailList" class="mail-list"></div>
+
+      <div id="fileDropZone" class="file-drop-zone">
+        <span>📎 Drop <strong>.eml / .msg</strong> files here (or drop directly onto a folder in the tree)</span>
+        <input id="fileInputMail" type="file" accept=".eml,.msg" multiple hidden />
+      </div>
+    </section>
+
+    <!-- COLUMN 2: TREE-AS-RULE -->
+    <section class="panel panel-tree">
+      <div class="panel-header">
+        <div class="panel-title-row">
+          <h2>2. Folder &amp; Rule Tree</h2>
+          <div class="inline-actions">
+            <button id="btnConflictPill" class="badge badge-ok" title="Inspect rule conflicts">0 conflicts</button>
+            <button id="btnToggleExpandAll" class="btn btn-xs btn-secondary" title="Expand or collapse all folders">⇅</button>
+          </div>
+        </div>
+        <div class="quick-folder-bar">
+          <input id="inpQuickNewFolder" type="text" placeholder="Quick add folder or path (e.g. team 2/part 1) + Enter..." />
+          <button id="btnQuickNewFolder" class="btn btn-sm btn-primary">+ Add</button>
+        </div>
+        <div class="tree-hint">
+          Drag mail → folder to create <code>_rule</code> · Double-click or <code>F2</code> to rename · Click <code>+</code> on a row to add subfolders fast.
+        </div>
+      </div>
+
+      <div id="folderTree" class="folder-tree"></div>
+
+      <div id="treeRootDropZone" class="root-drop-zone">
+        Drop a folder here to move it to the root level
+      </div>
+    </section>
+
+    <!-- COLUMN 3: INSPECTOR / DRY-RUN / HISTORY -->
+    <section class="panel panel-inspector">
+      <div class="tabs-bar">
+        <button class="tab-btn active" data-tab="inspector">Inspector &amp; Rules</button>
+        <button class="tab-btn" data-tab="dryrun">Dry-Run <span id="tabDryRunCount" class="tab-pill">0</span></button>
+        <button class="tab-btn" data-tab="history">History &amp; Undo</button>
+      </div>
+
+      <!-- TAB 1: INSPECTOR -->
+      <div id="tab-inspector" class="tab-content active">
+        <div id="inspectorEmpty" class="empty-state">
+          <div class="empty-icon">📁</div>
+          <p>Select a folder in the tree to edit its <code>_rule</code> items, actions, and matched email preview.</p>
+          <p class="muted">Or drag an email from the left column onto any folder!</p>
+        </div>
+        <div id="inspectorBody" class="inspector-body hidden"></div>
+      </div>
+
+      <!-- TAB 2: DRY-RUN & CONFLICTS -->
+      <div id="tab-dryrun" class="tab-content">
+        <div id="dryRunContainer" class="inspector-body"></div>
+      </div>
+
+      <!-- TAB 3: HISTORY & UNDO -->
+      <div id="tab-history" class="tab-content">
+        <div id="historyContainer" class="inspector-body"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL 1: QUICK RULE BUILDER ON DROP -->
+  <div id="dropRuleModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <div>
+          <h3>Create Rule from Dropped Email</h3>
+          <div id="dropModalSubtitle" class="modal-sub"></div>
+        </div>
+        <button class="modal-close" data-close="dropRuleModal">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="dropMailPreview" class="drop-mail-preview"></div>
+        <div id="dropOptionsList" class="option-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="dropRuleModal">Cancel</button>
+        <button id="btnConfirmDropRule" class="btn btn-primary">Apply Rule</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: STORE LIFECYCLE, ROTATION & RESCUE -->
+  <div id="storeModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>PST Store Lifecycle, Rotation &amp; Rescue</h3>
+          <div class="modal-sub">Configure yearly PST stores, split on size/error failover, auto-provision folders, and rescue legacy rules</div>
+        </div>
+        <button class="modal-close" data-close="storeModal">×</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="subtab-btn active" data-subtab="store-overview">Stores &amp; Rotation</button>
+        <button class="subtab-btn" data-subtab="store-rescue">Rescue Old Stores &amp; Rules</button>
+        <button class="subtab-btn" data-subtab="store-native">Native Outlook Rules Sync</button>
+      </div>
+      <div class="modal-body">
+        <div id="subtab-store-overview" class="subtab-content active"></div>
+        <div id="subtab-store-rescue" class="subtab-content"></div>
+        <div id="subtab-store-native" class="subtab-content"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="storeModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: YAML & SHARING -->
+  <div id="yamlModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>YAML Configuration &amp; Team Sharing</h3>
+          <div class="modal-sub">Export full tree or single branch · Import with Diff Preview · 2-Layer Team + Personal sync</div>
+        </div>
+        <button class="modal-close" data-close="yamlModal">×</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="subtab-btn active" data-subtab="yaml-export">Export &amp; Share</button>
+        <button class="subtab-btn" data-subtab="yaml-import">Import &amp; Diff</button>
+        <button class="subtab-btn" data-subtab="yaml-team">Team 2-Layer Sources</button>
+        <button class="subtab-btn" data-subtab="yaml-editor">Raw YAML Editor</button>
+      </div>
+      <div class="modal-body">
+        <div id="subtab-yaml-export" class="subtab-content active"></div>
+        <div id="subtab-yaml-import" class="subtab-content"></div>
+        <div id="subtab-yaml-team" class="subtab-content"></div>
+        <div id="subtab-yaml-editor" class="subtab-content"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="yamlModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: ADVANCED RULE FORM -->
+  <div id="advancedRuleModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <div>
+          <h3>Add Advanced Condition</h3>
+          <div id="advRuleFolderLabel" class="modal-sub"></div>
+        </div>
+        <button class="modal-close" data-close="advancedRuleModal">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <label>Display label (optional)
+            <input id="advLabel" type="text" placeholder="e.g. Vendor Quote Part 1" />
+          </label>
+          <label>Sender / Domain (email, @domain, or $variable)
+            <input id="advFrom" type="text" placeholder="e.g. nguoi_1@company.com or @siemens.com or $vendor_domains" />
+          </label>
+          <label>Subject contains
+            <input id="advSubject" type="text" placeholder="e.g. [Part 1]" />
+          </label>
+          <label>Subject Regex (Local Runner)
+            <input id="advRegex" type="text" placeholder="e.g. \[(WARN|ALARM)\]" />
+          </label>
+          <label>Recipient To / CC contains
+            <input id="advToCc" type="text" placeholder="e.g. team1@company.com or {{ME}}" />
+          </label>
+          <label>Attachment extensions (comma-separated, Local Runner)
+            <input id="advAttachExt" type="text" placeholder="e.g. .pdf, .xlsx" />
+          </label>
+          <label>Exception — Ignore if subject contains (Except)
+            <input id="advExceptSubject" type="text" placeholder="e.g. [Draft]" />
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="advancedRuleModal">Cancel</button>
+        <button id="btnSaveAdvRule" class="btn btn-primary">Save Condition</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 5: MOVE RULE & RETROACTIVE MAIL MIGRATION -->
+  <div id="moveRuleModal" class="modal-backdrop hidden">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <div>
+          <h3>Move Address / Rule to Another Folder</h3>
+          <div id="moveRuleSubtitle" class="modal-sub"></div>
+        </div>
+        <button class="modal-close" data-close="moveRuleModal">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid" style="margin-bottom:12px;">
+          <label>New destination folder
+            <select id="selMoveRuleTarget"></select>
+          </label>
+        </div>
+
+        <div id="moveRuleChoices" class="option-list" style="margin-bottom:12px;"></div>
+
+        <div id="moveMigrationFilters" class="card" style="margin-bottom:12px;">
+          <div class="card-title"><span>Historical Mail Filter (Live Dry-Run)</span></div>
+          <div class="form-row-2">
+            <label style="font-size:12px;font-weight:600;">Only move emails received since (blank = all)
+              <input id="inpMoveSinceDate" type="date" style="margin-top:4px;width:100%;padding:6px 8px;border:1px solid var(--border-strong);border-radius:6px;" />
+            </label>
+            <label class="checkbox-row" style="align-self:end;padding-bottom:6px;">
+              <input id="chkMoveIncludeInbox" type="checkbox" />
+              Also move matching emails currently in Inbox
+            </label>
+          </div>
+        </div>
+
+        <div id="moveMailPreviewBox" class="card"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="moveRuleModal">Cancel</button>
+        <button id="btnConfirmMoveRule" class="btn btn-primary">Confirm Move</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
