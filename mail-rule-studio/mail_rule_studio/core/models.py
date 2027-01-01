@@ -147,6 +147,7 @@ class StorePolicy(BaseModel):
     naming_pattern: str = "Mail_{year}_{seq:02d}.pst"
     display_pattern: str = "Mail_{year}_{seq:02d}"
     rotate_yearly: bool = True
+    auto_attach_pst: bool = True
     max_size_gb: float = 15.0
     warn_ratio: float = 0.85
     active_store: Optional[StoreRef] = None
@@ -156,6 +157,7 @@ class StorageLocalConfig(BaseModel):
     schema_version: int = 1
     connector: Literal["sandbox", "outlook_com"] = "sandbox"
     me: str = ""
+    inbox_limit: int = 100
     source_folders: list[SourceFolderConfig] = Field(default_factory=list)
     store_policy: StorePolicy = Field(default_factory=StorePolicy)
     archive_stores: list[StoreRef] = Field(default_factory=list)
@@ -182,6 +184,30 @@ class MailMessage(BaseModel):
     is_read: bool = False
     categories: list[str] = Field(default_factory=list)
     headers: dict[str, str] = Field(default_factory=dict)
+
+
+class MailAttachmentInfo(BaseModel):
+    name: str
+    size_bytes: int = 0
+
+
+class MailDetail(BaseModel):
+    entry_id: str
+    store_id: str = ""
+    store_name: str = ""
+    folder_path: str = "Inbox"
+    subject: str = ""
+    sender_name: str = ""
+    sender_email: str = ""
+    to: list[str] = Field(default_factory=list)
+    cc: list[str] = Field(default_factory=list)
+    received_at: str = ""
+    body_text: str = ""
+    body_html: str = ""
+    has_attachment: bool = False
+    attachments: list[MailAttachmentInfo] = Field(default_factory=list)
+    is_read: bool = False
+    categories: list[str] = Field(default_factory=list)
 
 
 class StoreHealthInfo(BaseModel):

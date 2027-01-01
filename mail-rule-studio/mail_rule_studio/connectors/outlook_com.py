@@ -17,6 +17,8 @@ from typing import Any, Callable, Optional
 from ..core.conflict_detector import compile_native_rules_plan
 from ..core.models import (
     ActionConfig,
+    MailAttachmentInfo,
+    MailDetail,
     MailMessage,
     RescuedOutlookRule,
     RulesDocument,
@@ -589,6 +591,72 @@ class OutlookCOMConnector(MailConnector):
             return results
 
         return self._worker.submit(_run, timeout=30.0)
+
+    def get_mail_detail(self, entry_id: str, store_id: str = "") -> MailDetail:
+        def _run(app: Any, ns: Any) -> MailDetail:
+            item = ns.GetItemFromID(entry_id, store_id) if store_id else ns.GetItemFromID(entry_id)
+            parent = getattr(item, "Parent", None)
+            store = getattr(parent, "Store", None) if parent is not None else None
+            store_name = str(getattr(store, "DisplayName", "") or "")
+            resolved_sid = str(getattr(store, "StoreID", "") or store_id)
+            folder_path = str(getattr(parent, "Name", "") or "Inbox")
+
+            to_list, cc_list = _resolve_recipients(item)
+            atts: list[MailAttachmentInfo] = []
+            try:
+                for att in item.Attachments:
+                    fname = str(getattr(att, "FileName", None) or getattr(att, "DisplayName", "attachment"))
+                    fsize = 0
+                    try:
+                        fsize = int(getattr(att, "Size", 0) or 0)
+                    except Exception:
+                        fsize = 0
+                    atts.append(MailAttachmentInfo(name=fname, size_bytes=fsize))
+            except Exception:
+                pass
+
+            received_raw = getattr(item, "ReceivedTime", "")
+            received_str = (
+                received_raw.strftime("%Y-%m-%d %H:%M")
+                if hasattr(received_raw, "strftime")
+                else str(received_raw or "")
+            )
+            cats = [c.strip() for c in str(getattr(item, "Categories", "") or "").split(",") if c.strip()]
+            body_text = str(getattr(item, "Body", "") or "")
+            body_html = ""
+            try:
+                body_html = str(getattr(item, "HTMLBody", "") or "")
+            except Exception:
+                body_html = ""
+
+            return MailDetail(
+                entry_id=str(getattr(item, "EntryID", entry_id)),
+                store_id=resolved_sid,
+                store_name=store_name,
+                folder_path=folder_path,
+                subject=str(getattr(item, "Subject", "") or "(No Subject)"),
+                sender_name=str(getattr(item, "SenderName", "") or ""),
+                sender_email=_resolve_smtp_address(item),
+                to=to_list,
+                cc=cc_list,
+                received_at=received_str,
+                body_text=body_text,
+                body_html=body_html,
+                has_attachment=bool(atts),
+                attachments=atts,
+                is_read=not bool(getattr(item, "UnRead", True)),
+                categories=cats,
+            )
+
+        return self._worker.submit(_run, timeout=20.0)
+
+    def open_mail_in_client(self, entry_id: str, store_id: str = "") -> bool:
+        def _run(app: Any, ns: Any) -> bool:
+            item = ns.GetItemFromID(entry_id, store_id) if store_id else ns.GetItemFromID(entry_id)
+            item.Display(False)
+            return True
+
+        return bool(self._worker.submit(_run, timeout=15.0))
 
     def grab_selected_mails(self) -> list[MailMessage]:
         def _run(app: Any, ns: Any) -> list[MailMessage]:

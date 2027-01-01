@@ -22,6 +22,8 @@ from .models import (
     ExecutionMoveRecord,
     ExecutionRunSummary,
     ImportDiffReport,
+    MailAttachmentInfo,
+    MailDetail,
     MailMessage,
     RescuedOutlookRule,
     RuleEntry,
@@ -36,9 +38,11 @@ from .models import (
 )
 from .rule_engine import evaluate_rule_entry, match_mail, run_dry_run
 from .store_manager import (
+    default_pst_base_dir,
     detect_year_rollover_needed,
     evaluate_store_health,
     record_rotation_in_config,
+    scan_disk_pst_files,
     suggest_next_store,
 )
 from .yaml_store import (
@@ -186,7 +190,7 @@ class WorkspaceManager:
             )
 
         if not self.storage_config_path.exists():
-            default_store_dir = str(Path.home() / "Documents" / "MailRuleStudio" / "Stores")
+            default_store_dir = default_pst_base_dir()
             year = datetime.now().year
             if is_demo:
                 cfg = StorageLocalConfig(
@@ -376,12 +380,110 @@ class WorkspaceManager:
             existing_paths=[s.file_path for s in stores] + [a.path for a in cfg.archive_stores],
         )
         year_rollover = detect_year_rollover_needed(cfg)
+        disk_psts = scan_disk_pst_files(cfg.store_policy.base_dir, stores)
         return {
             "stores": [s.model_dump() for s in stores],
+            "disk_psts": disk_psts,
             "policy": cfg.store_policy.model_dump(),
             "archive_stores": [a.model_dump() for a in cfg.archive_stores],
             "next_suggested": {"name": next_name, "path": next_path},
             "year_rollover_needed": year_rollover,
+        }
+
+    def get_mail_detail(self, entry_id: str, store_id: str = "") -> MailDetail:
+        if entry_id in self._dropped_mail_cache:
+            m = self._dropped_mail_cache[entry_id]
+            atts = [MailAttachmentInfo(name=a, size_bytes=0) for a in m.attachments]
+            return MailDetail(
+                entry_id=m.entry_id,
+                store_id=m.store_id,
+                store_name=m.store_name,
+                folder_path=m.folder_path,
+                subject=m.subject,
+                sender_name=m.sender_name,
+                sender_email=m.sender_email,
+                to=list(m.to),
+                cc=list(m.cc),
+                received_at=m.received_at,
+                body_text=m.body_preview,
+                body_html="",
+                has_attachment=m.has_attachment or bool(atts),
+                attachments=atts,
+                is_read=m.is_read,
+                categories=list(m.categories),
+            )
+        return self.get_connector().get_mail_detail(entry_id=entry_id, store_id=store_id)
+
+    def open_mail_in_client(self, entry_id: str, store_id: str = "") -> bool:
+        return self.get_connector().open_mail_in_client(entry_id=entry_id, store_id=store_id)
+
+    def ensure_active_store_attached(self) -> Optional[dict[str, Any]]:
+        """Auto-attach the configured active .pst file into Outlook if auto_attach_pst is enabled and unmounted."""
+        cfg = self.storage_config
+        active = cfg.store_policy.active_store
+        if not cfg.store_policy.auto_attach_pst or active is None:
+            return None
+        if not active.path or not active.path.lower().endswith(".pst"):
+            return None
+        conn = self.get_connector()
+        if not conn.get_status().get("connected"):
+            return None
+        mounted = conn.list_stores()
+        want_name = active.name.strip().lower()
+        want_path = active.path.strip().lower()
+        already = any(
+            s.name.strip().lower() == want_name
+            or (s.file_path and s.file_path.strip().lower() == want_path)
+            for s in mounted
+        )
+        if already:
+            return None
+        info = conn.create_and_mount_store(active.name or Path(active.path).stem, active.path)
+        return info.model_dump()
+
+    def attach_pst_store(
+        self,
+        file_path: str,
+        display_name: str = "",
+        set_active: bool = True,
+        provision_folders: bool = True,
+    ) -> dict[str, Any]:
+        """Attach an existing .pst file (or create & attach a new Unicode .pst) into Outlook."""
+        raw_fp = (file_path or "").strip()
+        if not raw_fp:
+            raise ValueError("PST file path cannot be empty.")
+        cfg = self.storage_config
+        p = Path(raw_fp)
+        if not p.is_absolute():
+            base = Path(cfg.store_policy.base_dir) if cfg.store_policy.base_dir else Path(default_pst_base_dir())
+            p = base / raw_fp
+        if p.suffix.lower() != ".pst":
+            p = p.with_suffix(".pst")
+        final_name = (display_name or "").strip() or p.stem
+
+        conn = self.get_connector()
+        mounted = conn.create_and_mount_store(final_name, str(p))
+
+        if set_active:
+            cfg.store_policy.active_store = StoreRef(
+                name=mounted.name,
+                path=mounted.file_path,
+                root_subfolder=cfg.store_policy.active_store.root_subfolder if cfg.store_policy.active_store else "",
+                status="active",
+            )
+            self.save_storage(cfg)
+
+        provisioned: list[str] = []
+        if provision_folders:
+            provisioned = self.provision_active_store_folders(store_name=mounted.name)
+
+        return {
+            "store": mounted.model_dump(),
+            "provisioned_folders": provisioned,
+            "message": (
+                f"Attached '{mounted.name}' ({mounted.file_path}) into Outlook"
+                + (f" and provisioned {len(provisioned)} folder(s)." if provisioned else ".")
+            ),
         }
 
     def fetch_inbox_mails(
@@ -452,7 +554,8 @@ class WorkspaceManager:
                         live_stores=raw_stores,
                         live_sources=source_folders,
                     )
-                mails = self.fetch_inbox_mails(limit=100, force_refresh=force_refresh_mails)
+                limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
+                mails = self.fetch_inbox_mails(limit=limit, force_refresh=force_refresh_mails)
             except Exception as exc:
                 warnings.append(f"Connector read warning: {exc}")
 
@@ -1047,6 +1150,7 @@ class WorkspaceManager:
         source_path: str = "",
         only_entry_ids: Optional[list[str]] = None,
     ) -> ExecutionRunSummary:
+        self.ensure_active_store_attached()
         eff_doc, _ = self.effective_doc()
         cfg = self.storage_config
         conn = self.get_connector()
@@ -1159,6 +1263,8 @@ class WorkspaceManager:
     # -----------------------------------------------------------------------
 
     def provision_active_store_folders(self, store_name: Optional[str] = None) -> list[str]:
+        if store_name is None:
+            self.ensure_active_store_attached()
         eff_doc, _ = self.effective_doc()
         conn = self.get_connector()
         target_store = store_name or self.active_store_name()

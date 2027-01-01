@@ -129,13 +129,28 @@ class ExecuteReq(BaseModel):
     only_entry_ids: Optional[list[str]] = None
 
 
+class MailDetailReq(BaseModel):
+    entry_id: str
+    store_id: str = ""
+
+
+class AttachPstReq(BaseModel):
+    file_path: str
+    display_name: str = ""
+    set_active: bool = True
+    provision_folders: bool = True
+
+
 class StorePolicyUpdateReq(BaseModel):
     me: Optional[str] = None
+    inbox_limit: Optional[int] = None
     base_dir: Optional[str] = None
     naming_pattern: Optional[str] = None
     display_pattern: Optional[str] = None
     rotate_yearly: Optional[bool] = None
+    auto_attach_pst: Optional[bool] = None
     max_size_gb: Optional[float] = None
+    warn_ratio: Optional[float] = None
     active_store_name: Optional[str] = None
     active_store_path: Optional[str] = None
     root_subfolder: Optional[str] = None
@@ -318,6 +333,21 @@ def create_app(
             }
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/mails/detail")
+    def api_mail_detail(req: MailDetailReq) -> dict[str, Any]:
+        try:
+            return ws.get_mail_detail(entry_id=req.entry_id, store_id=req.store_id).model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mails/open")
+    def api_open_mail_in_client(req: MailDetailReq) -> dict[str, Any]:
+        try:
+            ok = ws.open_mail_in_client(entry_id=req.entry_id, store_id=req.store_id)
+            return {"ok": ok}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/mails/grab-selected")
     def grab_selected() -> dict[str, Any]:
@@ -587,6 +617,8 @@ def create_app(
         cfg = ws.storage_config
         if req.me is not None:
             cfg.me = req.me.strip()
+        if req.inbox_limit is not None:
+            cfg.inbox_limit = max(20, min(500, int(req.inbox_limit)))
         if req.base_dir is not None:
             cfg.store_policy.base_dir = req.base_dir.strip()
         if req.naming_pattern is not None:
@@ -595,8 +627,12 @@ def create_app(
             cfg.store_policy.display_pattern = req.display_pattern.strip()
         if req.rotate_yearly is not None:
             cfg.store_policy.rotate_yearly = req.rotate_yearly
+        if req.auto_attach_pst is not None:
+            cfg.store_policy.auto_attach_pst = req.auto_attach_pst
         if req.max_size_gb is not None:
             cfg.store_policy.max_size_gb = max(0.5, float(req.max_size_gb))
+        if req.warn_ratio is not None:
+            cfg.store_policy.warn_ratio = max(0.5, min(0.99, float(req.warn_ratio)))
         if req.active_store_name is not None:
             existing_path = cfg.store_policy.active_store.path if cfg.store_policy.active_store else ""
             # Try to resolve real path from mounted stores
@@ -621,8 +657,27 @@ def create_app(
                 SourceFolderConfig(store=req.source_store.strip(), path=(req.source_path or "Inbox").strip())
             ]
         ws.save_storage(cfg)
+        auto_attached = None
+        try:
+            auto_attached = ws.ensure_active_store_attached()
+        except Exception:
+            auto_attached = None
         ws.invalidate_inbox_cache()
-        return {"ok": True, "state": ws.get_full_state(force_refresh_mails=True)}
+        return {"ok": True, "auto_attached": auto_attached, "state": ws.get_full_state(force_refresh_mails=True)}
+
+    @app.post("/api/stores/attach")
+    def api_attach_pst(req: AttachPstReq) -> dict[str, Any]:
+        try:
+            res = ws.attach_pst_store(
+                file_path=req.file_path,
+                display_name=req.display_name,
+                set_active=req.set_active,
+                provision_folders=req.provision_folders,
+            )
+            res["state"] = ws.get_full_state()
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/stores/provision")
     def api_provision_folders() -> dict[str, Any]:

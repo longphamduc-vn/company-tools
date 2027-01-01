@@ -513,5 +513,102 @@ def test_outlook_default_store_priority_getrules_only_default_and_fallback(tmp_p
     assert healed.source_folders[0].store == "phamduclong04@lgdisplay.com"
 
 
+def test_default_pst_dir_prefers_drive_d_and_settings_policy_update(tmp_path: Path) -> None:
+    import os
+    from mail_rule_studio.core.store_manager import default_pst_base_dir
+
+    if os.name == "nt" and os.path.exists("D:\\"):
+        assert default_pst_base_dir().upper().startswith("D:\\")
+
+    project_root = Path(__file__).resolve().parents[1]
+    app = create_app(data_dir=tmp_path / "data", web_dir=project_root / "web", mode="demo")
+    client = TestClient(app)
+
+    res = client.put(
+        "/api/stores/policy",
+        json={
+            "base_dir": r"D:\outlook",
+            "max_size_gb": 20.0,
+            "warn_ratio": 0.8,
+            "inbox_limit": 200,
+            "root_subfolder": "ArchiveRoot",
+            "rotate_yearly": True,
+        },
+    )
+    assert res.status_code == 200
+    cfg = res.json()["state"]["storage_config"]
+    assert cfg["store_policy"]["base_dir"] == r"D:\outlook"
+    assert cfg["store_policy"]["max_size_gb"] == 20.0
+    assert cfg["store_policy"]["warn_ratio"] == 0.8
+    assert cfg["inbox_limit"] == 200
+    assert cfg["store_policy"]["active_store"]["root_subfolder"] == "ArchiveRoot"
+
+
+def test_mail_detail_viewer_and_auto_attach_pst(tmp_path: Path) -> None:
+    project_root = Path(__file__).resolve().parents[1]
+    pst_dir = tmp_path / "pst_dir"
+    pst_dir.mkdir()
+    unmounted_pst = pst_dir / "Archive_Old_2024.pst"
+    unmounted_pst.write_bytes(b"pst-dummy-bytes")
+
+    app = create_app(data_dir=tmp_path / "data", web_dir=project_root / "web", mode="demo")
+    client = TestClient(app)
+
+    # 1. Click email -> POST /api/mails/detail returns full body, HTML, recipients, attachments
+    det = client.post("/api/mails/detail", json={"entry_id": "sb_001", "store_id": "store_imap_main"})
+    assert det.status_code == 200
+    d = det.json()
+    assert d["subject"].startswith("[Part 1]")
+    assert d["sender_email"] == "nguoi_1@company.com"
+    assert d["body_text"]
+    assert d["body_html"]
+    assert len(d["attachments"]) == 2
+    assert d["attachments"][0]["name"] == "Part1_Rev3.pdf"
+
+    # Open in client endpoint succeeds
+    op = client.post("/api/mails/open", json={"entry_id": "sb_001", "store_id": "store_imap_main"})
+    assert op.status_code == 200 and op.json()["ok"] is True
+
+    # 2. Point base_dir to tmp pst_dir -> disk_psts discovers unmounted Archive_Old_2024.pst
+    client.put("/api/stores/policy", json={"base_dir": str(pst_dir)})
+    st_info = client.get("/api/stores").json()
+    disk_item = next(x for x in st_info["disk_psts"] if x["filename"] == "Archive_Old_2024.pst")
+    assert disk_item["mounted"] is False
+
+    # 3. 1-Click Attach into Outlook mounts it, sets active, and provisions YAML folders
+    att = client.post(
+        "/api/stores/attach",
+        json={
+            "file_path": str(unmounted_pst),
+            "display_name": "Archive_Old_2024",
+            "set_active": True,
+            "provision_folders": True,
+        },
+    )
+    assert att.status_code == 200
+    assert att.json()["store"]["name"] == "Archive_Old_2024"
+    assert "team 1/part 1" in att.json()["provisioned_folders"]
+
+    st_info2 = client.get("/api/stores").json()
+    disk_item2 = next(x for x in st_info2["disk_psts"] if x["filename"] == "Archive_Old_2024.pst")
+    assert disk_item2["mounted"] is True
+
+    # 4. Auto-attach when setting an unmounted .pst path via PUT /api/stores/policy
+    new_pst = pst_dir / "Auto_2027_03.pst"
+    res = client.put(
+        "/api/stores/policy",
+        json={
+            "auto_attach_pst": True,
+            "active_store_name": "Auto_2027_03",
+            "active_store_path": str(new_pst),
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["auto_attached"] is not None
+    assert res.json()["auto_attached"]["name"] == "Auto_2027_03"
+
+
+
+
 
 

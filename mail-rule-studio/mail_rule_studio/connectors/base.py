@@ -7,6 +7,7 @@ from typing import Any
 
 from ..core.models import (
     ActionConfig,
+    MailDetail,
     MailMessage,
     RescuedOutlookRule,
     RulesDocument,
@@ -38,6 +39,14 @@ class MailConnector(ABC):
         fallback_to_default_inbox: bool = True,
     ) -> list[MailMessage]:
         """Fetch recent emails from the specified source store/folder."""
+
+    @abstractmethod
+    def get_mail_detail(self, entry_id: str, store_id: str = "") -> MailDetail:
+        """Fetch full body (plain + HTML), recipients, and attachments for one email."""
+
+    @abstractmethod
+    def open_mail_in_client(self, entry_id: str, store_id: str = "") -> bool:
+        """Open the email natively inside the desktop mail client (e.g. Outlook MailItem.Display())."""
 
     @abstractmethod
     def grab_selected_mails(self) -> list[MailMessage]:

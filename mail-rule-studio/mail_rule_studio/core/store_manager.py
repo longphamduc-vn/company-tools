@@ -17,6 +17,20 @@ SCANPST_COMMON_PATHS = [
 ]
 
 
+def default_pst_base_dir() -> str:
+    """Prefer drive D: on Windows so large PST stores never fill up drive C:.
+
+    Checks D:\\outlook (if already present), then D:\\OutlookArchives, else D:\\MailArchive
+    whenever drive D:\\ exists; falls back to ~/Documents/MailRuleStudio/Stores otherwise.
+    """
+    if os.name == "nt" and os.path.exists("D:\\"):
+        for candidate in (r"D:\outlook", r"D:\OutlookArchives"):
+            if os.path.isdir(candidate):
+                return candidate
+        return r"D:\MailArchive"
+    return str(Path.home() / "Documents" / "MailRuleStudio" / "Stores")
+
+
 def find_scanpst_hint() -> str:
     for p in SCANPST_COMMON_PATHS:
         if os.path.exists(p):
@@ -35,7 +49,7 @@ def suggest_next_store(
     Example: if Mail_2027_01.pst exists, returns ('Mail_2027_02', '<base_dir>\\Mail_2027_02.pst').
     """
     target_year = year or datetime.now().year
-    base_dir = Path(policy.base_dir) if policy.base_dir else (Path.home() / "Documents" / "MailRuleStudio" / "Stores")
+    base_dir = Path(policy.base_dir) if policy.base_dir else Path(default_pst_base_dir())
 
     used_names = {n.strip().lower() for n in existing_names if n}
     used_files = {Path(p).name.lower() for p in existing_paths if p}
@@ -94,6 +108,45 @@ def evaluate_store_health(
                 item.status = "ok"
         enriched.append(item)
     return enriched
+
+
+def scan_disk_pst_files(base_dir: str, mounted_stores: list[StoreHealthInfo]) -> list[dict[str, object]]:
+    """Scan local PST directory (e.g. D:\\outlook) and flag which .pst files are not yet attached in Outlook."""
+    target_dir = Path(base_dir) if base_dir else Path(default_pst_base_dir())
+    if not target_dir.exists() or not target_dir.is_dir():
+        return []
+
+    mounted_paths = {
+        os.path.normcase(os.path.abspath(s.file_path))
+        for s in mounted_stores
+        if s.file_path
+    }
+    mounted_names = {s.name.strip().lower() for s in mounted_stores if s.name}
+
+    found: list[dict[str, object]] = []
+    try:
+        pst_files = sorted(target_dir.glob("*.pst"), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+
+    for p in pst_files:
+        abs_p = os.path.abspath(str(p))
+        try:
+            size_bytes = p.stat().st_size
+        except OSError:
+            size_bytes = 0
+        is_mounted = (os.path.normcase(abs_p) in mounted_paths) or (p.stem.lower() in mounted_names)
+        found.append(
+            {
+                "name": p.stem,
+                "filename": p.name,
+                "file_path": abs_p,
+                "size_bytes": size_bytes,
+                "size_gb": round(size_bytes / (1024**3), 2) if size_bytes else 0.0,
+                "mounted": is_mounted,
+            }
+        )
+    return found
 
 
 def detect_year_rollover_needed(config: StorageLocalConfig, current_year: Optional[int] = None) -> bool:

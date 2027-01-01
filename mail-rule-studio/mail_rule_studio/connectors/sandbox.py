@@ -10,6 +10,8 @@ from typing import Any
 from ..core.conflict_detector import compile_native_rules_plan
 from ..core.models import (
     ActionConfig,
+    MailAttachmentInfo,
+    MailDetail,
     MailMessage,
     RescuedOutlookRule,
     RulesDocument,
@@ -433,6 +435,35 @@ class SandboxConnector(MailConnector):
         ]
         results.sort(key=lambda x: x.received_at, reverse=True)
         return results[:limit]
+
+    def get_mail_detail(self, entry_id: str, store_id: str = "") -> MailDetail:
+        m = self._mails.get(entry_id)
+        if m is None:
+            raise ValueError(f"Email '{entry_id}' not found.")
+        atts = [MailAttachmentInfo(name=a, size_bytes=24_576) for a in m.attachments]
+        body_text = m.body_preview or "(No body content)"
+        body_html = f"<div style='font-family:Segoe UI,sans-serif;font-size:14px;line-height:1.5;'><p>{body_text}</p></div>"
+        return MailDetail(
+            entry_id=m.entry_id,
+            store_id=m.store_id,
+            store_name=m.store_name,
+            folder_path=m.folder_path,
+            subject=m.subject,
+            sender_name=m.sender_name,
+            sender_email=m.sender_email,
+            to=list(m.to),
+            cc=list(m.cc),
+            received_at=m.received_at,
+            body_text=body_text,
+            body_html=body_html,
+            has_attachment=m.has_attachment or bool(atts),
+            attachments=atts,
+            is_read=m.is_read,
+            categories=list(m.categories),
+        )
+
+    def open_mail_in_client(self, entry_id: str, store_id: str = "") -> bool:
+        return entry_id in self._mails
 
     def grab_selected_mails(self) -> list[MailMessage]:
         inbox = self.fetch_mails(limit=20)

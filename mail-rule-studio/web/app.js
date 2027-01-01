@@ -63,6 +63,9 @@
     mailFilter: "all",
     mailSearch: "",
     selectedMailIds: new Set(),
+    viewingMailId: null,
+    viewingMailDetail: null,
+    emailViewMode: "html", // "html" | "text"
     selectedFolderPath: null,
     collapsedFolders: new Set(),
     renamingFolderPath: null,      // inline rename state (no browser prompt!)
@@ -338,7 +341,8 @@
     for (const m of state.mails) {
       const card = document.createElement("div");
       const isSel = state.selectedMailIds.has(m.entry_id);
-      card.className = `mail-card ${isSel ? "selected" : ""}`;
+      const isViewing = state.viewingMailId === m.entry_id;
+      card.className = `mail-card ${isSel ? "selected" : ""} ${isViewing ? "viewing" : ""}`;
       card.draggable = true;
       card.dataset.entryId = m.entry_id;
 
@@ -347,8 +351,9 @@
         ? `<span class="badge badge-ok" title="Matched rule: ${esc(hit.rule_label)}">→ ${esc(hit.target_folder_path)}</span>`
         : `<span class="badge badge-warn">Unmatched</span>`;
 
+      const attCount = (m.attachments || []).length;
       const attachBadge = m.has_attachment
-        ? `<span class="badge badge-muted" title="${esc((m.attachments || []).join(", "))}">📎 ${(m.attachments || []).length}</span>`
+        ? `<span class="badge badge-muted" title="${esc(attCount ? m.attachments.join(", ") : "Has attachment(s)")}">📎${attCount ? ` ${attCount}` : ""}</span>`
         : "";
 
       card.innerHTML = `
@@ -380,12 +385,9 @@
           if (state.selectedMailIds.has(m.entry_id)) state.selectedMailIds.delete(m.entry_id);
           else state.selectedMailIds.add(m.entry_id);
           renderMails();
-        } else if (hit) {
-          state.selectedFolderPath = hit.folder_path;
-          expandAncestors(hit.folder_path);
-          renderTree();
-          renderInspector();
+          return;
         }
+        openEmailPreview(m);
       });
 
       card.addEventListener("dragstart", (e) => {
@@ -1062,6 +1064,148 @@
   }
 
   // -------------------------------------------------------------------------
+  // Column 3: Email Reader (Click any mail in Col 1 to view full body/attachments)
+  // -------------------------------------------------------------------------
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!n) return "";
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function openEmailPreview(mailSummary) {
+    state.viewingMailId = mailSummary.entry_id;
+    renderMails();
+    switchRightTab("email");
+
+    const box = document.getElementById("emailReaderContainer");
+    box.innerHTML = `<div class="empty-state"><div class="empty-icon">⏳</div><p>Loading email content...</p></div>`;
+
+    try {
+      const detail = await api("/api/mails/detail", {
+        method: "POST",
+        body: JSON.stringify({ entry_id: mailSummary.entry_id, store_id: mailSummary.store_id || "" }),
+      });
+      // Ignore stale response if user clicked another email faster
+      if (state.viewingMailId !== mailSummary.entry_id) return;
+      state.viewingMailDetail = { detail, summary: mailSummary };
+      renderEmailReader();
+    } catch (err) {
+      box.innerHTML = `<div class="conflict-item error">Could not load email content: ${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderEmailReader() {
+    const box = document.getElementById("emailReaderContainer");
+    const cur = state.viewingMailDetail;
+    if (!cur) return;
+    const { detail, summary } = cur;
+    const hit = summary?.match_preview?.matched ? summary.match_preview.primary_hit : null;
+    const hasHtml = Boolean(detail.body_html && detail.body_html.trim());
+    const useHtml = state.emailViewMode === "html" && hasHtml;
+    const selectedFolder = state.selectedFolderPath;
+
+    const attHtml = (detail.attachments && detail.attachments.length)
+      ? `<div class="email-att-bar">
+          ${detail.attachments.map((a) =>
+            `<span class="badge badge-muted">📎 ${esc(a.name)}${a.size_bytes ? ` (${formatBytes(a.size_bytes)})` : ""}</span>`
+          ).join("")}
+        </div>`
+      : "";
+
+    box.innerHTML = `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+          <div style="font-weight:700;font-size:14.5px;line-height:1.35;flex:1;">${esc(detail.subject)}</div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button id="btnOpenMailInOutlook" class="btn btn-xs btn-secondary" title="Open this email window in Outlook Classic">↗ Open in Outlook</button>
+            ${selectedFolder ? `<button id="btnAssignPreviewMail" class="btn btn-xs btn-primary" title="Create rule putting this email into '${esc(selectedFolder)}'">+ Rule → ${esc(selectedFolder)}</button>` : ""}
+          </div>
+        </div>
+
+        <div class="email-meta-grid">
+          <div class="email-meta-lbl">From</div>
+          <div><strong>${esc(detail.sender_name || detail.sender_email)}</strong> ${detail.sender_email ? `<span class="muted">&lt;${esc(detail.sender_email)}&gt;</span>` : ""}</div>
+          <div class="email-meta-lbl">To</div>
+          <div class="muted" style="word-break:break-word;">${esc((detail.to || []).join("; ") || "—")}</div>
+          ${detail.cc && detail.cc.length ? `<div class="email-meta-lbl">CC</div><div class="muted" style="word-break:break-word;">${esc(detail.cc.join("; "))}</div>` : ""}
+          <div class="email-meta-lbl">Date</div>
+          <div class="muted">${esc(detail.received_at || "—")}</div>
+          <div class="email-meta-lbl">Status</div>
+          <div>
+            ${hit
+              ? `<button id="btnJumpMatchedFolder" class="badge badge-ok" style="cursor:pointer;">→ ${esc(hit.target_folder_path)} (${esc(hit.rule_label)})</button>`
+              : `<span class="badge badge-warn">Unmatched — drag onto a folder to create a rule</span>`}
+          </div>
+        </div>
+        ${attHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Message Body</span>
+          <div style="display:flex;gap:4px;">
+            ${hasHtml ? `<button id="btnModeHtml" class="btn btn-xs ${useHtml ? "btn-primary" : "btn-secondary"}">HTML</button>` : ""}
+            <button id="btnModeText" class="btn btn-xs ${!useHtml ? "btn-primary" : "btn-secondary"}">Plain Text</button>
+          </div>
+        </div>
+        <div id="emailBodySlot"></div>
+      </div>
+    `;
+
+    const slot = document.getElementById("emailBodySlot");
+    if (useHtml) {
+      const iframe = document.createElement("iframe");
+      iframe.className = "email-html-frame";
+      iframe.setAttribute("sandbox", "");
+      iframe.setAttribute("referrerpolicy", "no-referrer");
+      iframe.srcdoc = detail.body_html;
+      slot.appendChild(iframe);
+    } else {
+      const pre = document.createElement("pre");
+      pre.className = "email-plain-body";
+      pre.textContent = detail.body_text || "(Empty message body)";
+      slot.appendChild(pre);
+    }
+
+    document.getElementById("btnOpenMailInOutlook").onclick = async () => {
+      try {
+        await api("/api/mails/open", {
+          method: "POST",
+          body: JSON.stringify({ entry_id: detail.entry_id, store_id: detail.store_id || "" }),
+        });
+        toast("Opened email in Outlook Classic.", "info");
+      } catch (err) {
+        toast(`Could not open in Outlook: ${err.message}`, "error");
+      }
+    };
+
+    const btnAssign = document.getElementById("btnAssignPreviewMail");
+    if (btnAssign && selectedFolder) {
+      btnAssign.onclick = () => openDropRuleBuilder([detail.entry_id], selectedFolder);
+    }
+    const btnJump = document.getElementById("btnJumpMatchedFolder");
+    if (btnJump && hit) {
+      btnJump.onclick = () => {
+        state.selectedFolderPath = hit.folder_path;
+        expandAncestors(hit.folder_path);
+        switchRightTab("inspector");
+        renderTree();
+        renderInspector();
+      };
+    }
+    const btnHtml = document.getElementById("btnModeHtml");
+    if (btnHtml) {
+      btnHtml.onclick = () => { state.emailViewMode = "html"; renderEmailReader(); };
+    }
+    document.getElementById("btnModeText").onclick = () => {
+      state.emailViewMode = "text";
+      renderEmailReader();
+    };
+  }
+
+  // -------------------------------------------------------------------------
   // Drag-and-Drop Rule Inference Modal
   // -------------------------------------------------------------------------
   async function openDropRuleBuilder(mailIds, targetFolderPath, inlineMails = []) {
@@ -1258,6 +1402,23 @@
       return `<option value="${esc(sf.store)}||${esc(sf.path)}" ${sf.store === curStore ? "selected" : ""}>${esc(sf.label)}</option>`;
     }).join("");
 
+    const diskPsts = info.disk_psts || [];
+    const diskPstHtml = diskPsts.length
+      ? diskPsts.map((p) => `
+          <div class="rule-detail-item">
+            <div style="min-width:0;">
+              <strong>📦 ${esc(p.filename)}</strong>
+              <span class="badge ${p.mounted ? "badge-ok" : "badge-warn"}">${p.mounted ? "Attached in Outlook" : "On Disk — Not Attached"}</span>
+              <span class="badge badge-muted">${p.size_gb} GB</span>
+              <div class="muted" style="font-size:11px;word-break:break-all;">${esc(p.file_path)}</div>
+            </div>
+            ${!p.mounted
+              ? `<button class="btn btn-xs btn-primary" data-attach-disk-pst="${esc(p.file_path)}" data-attach-disk-name="${esc(p.name)}">📎 Attach to Outlook</button>`
+              : `<span class="muted" style="font-size:11px;">Mounted</span>`}
+          </div>
+        `).join("")
+      : `<div class="muted" style="font-size:12px;">No <code>.pst</code> files found yet in <code>${esc(info.policy.base_dir || "D:\\MailArchive")}</code>.</div>`;
+
     el.innerHTML = `
       <div class="card">
         <div class="card-title">
@@ -1265,6 +1426,29 @@
           <button id="btnProvisionNow" class="btn btn-xs btn-secondary">📁 Provision Folders on Active Store</button>
         </div>
         <div style="display:flex;flex-direction:column;gap:8px;">${storeCards || `<div class="muted">No stores detected.</div>`}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>📎 Attach Existing or Create New .pst File into Outlook</span></div>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="form-row-2">
+            <label>PST File Path (full path or filename inside <code>${esc(info.policy.base_dir || "D:\\MailArchive")}</code>)
+              <input id="inpAttachPstPath" type="text" placeholder="e.g. D:\\outlook\\Mail_2027_01.pst" value="${esc(info.next_suggested.path || "")}" />
+            </label>
+            <label>Display Name in Outlook (optional)
+              <input id="inpAttachPstName" type="text" placeholder="e.g. Mail_2027_01" value="${esc(info.next_suggested.name || "")}" />
+            </label>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <label class="checkbox-row">
+              <input id="chkAttachSetActive" type="checkbox" checked />
+              Set as Active Store &amp; auto-create YAML folder tree inside it
+            </label>
+            <button id="btnAttachCustomPst" class="btn btn-sm btn-primary">📎 Attach / Create in Outlook</button>
+          </div>
+        </div>
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;color:#334155;">PST Files Found in <code>${esc(info.policy.base_dir || "D:\\MailArchive")}</code>:</div>
+        ${diskPstHtml}
       </div>
 
       <div class="card" style="border-color:#93c5fd;background:var(--primary-soft);">
@@ -1362,6 +1546,37 @@
         toast(`Provisioning failed: ${err.message}`, "error");
       }
     };
+
+    const doAttachPst = async (filePath, displayName, setActive) => {
+      try {
+        const res = await api("/api/stores/attach", {
+          method: "POST",
+          body: JSON.stringify({
+            file_path: filePath,
+            display_name: displayName || "",
+            set_active: setActive,
+            provision_folders: setActive,
+          }),
+        });
+        await loadAll(true);
+        renderStoreOverviewTab();
+        toast(res.message, "success");
+      } catch (err) {
+        toast(`Attach PST failed: ${err.message}`, "error");
+      }
+    };
+
+    document.getElementById("btnAttachCustomPst").onclick = () => {
+      const fp = document.getElementById("inpAttachPstPath").value.trim();
+      const dn = document.getElementById("inpAttachPstName").value.trim();
+      const setAct = document.getElementById("chkAttachSetActive").checked;
+      if (!fp) { toast("Enter a .pst file path first.", "warning"); return; }
+      doAttachPst(fp, dn, setAct);
+    };
+
+    el.querySelectorAll("[data-attach-disk-pst]").forEach((btn) => {
+      btn.onclick = () => doAttachPst(btn.dataset.attachDiskPst, btn.dataset.attachDiskName, true);
+    });
 
     document.getElementById("btnDoRotateStore").onclick = async () => {
       const reason = document.getElementById("selRotateReason").value;
@@ -2047,6 +2262,175 @@
   }
 
   // -------------------------------------------------------------------------
+  // Dedicated Settings Modal (Default D:\ PST dir, Active Store, Inbox, Paths)
+  // -------------------------------------------------------------------------
+  function openSettingsModal() {
+    renderSettingsModal();
+    openModal("settingsModal");
+  }
+
+  function renderSettingsModal() {
+    const el = document.getElementById("settingsModalBody");
+    const cfg = state.full.storage_config;
+    const info = state.full.stores_info;
+    const fp = state.full.file_paths || {};
+    const sources = state.full.source_folders || [];
+    const stores = info.stores || [];
+
+    const curSrcStore = cfg.source_folders?.[0]?.store || "";
+    const srcOptions = sources.map((sf) =>
+      `<option value="${esc(sf.store)}||${esc(sf.path)}" ${sf.store.toLowerCase() === curSrcStore.toLowerCase() ? "selected" : ""}>${esc(sf.label)}</option>`
+    ).join("");
+
+    const curActiveName = info.policy.active_store?.name || "";
+    const curActivePath = info.policy.active_store?.path || "";
+    const pstCandidates = stores.filter((s) => s.status !== "error");
+    const storeOptions = pstCandidates.map((s) => {
+      const selected = (curActivePath && s.file_path && s.file_path.toLowerCase() === curActivePath.toLowerCase())
+        || (!curActivePath && s.name.toLowerCase() === curActiveName.toLowerCase());
+      const loc = s.file_path ? ` — ${s.file_path}` : "";
+      return `<option value="${esc(s.name)}||${esc(s.file_path || "")}" ${selected ? "selected" : ""}>${esc(s.name)} [${esc(s.store_type.toUpperCase())}]${esc(loc)}</option>`;
+    }).join("");
+
+    const warnPct = Math.round((info.policy.warn_ratio ?? 0.85) * 100);
+    const inboxLimit = cfg.inbox_limit || 100;
+
+    el.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <div class="card-title"><span>1. PST Storage &amp; Default Folder (Drive D:)</span></div>
+          <div class="form-grid">
+            <label>Default PST Directory (new rotated .pst files are created here)
+              <input id="setBaseDir" type="text" value="${esc(info.policy.base_dir || "D:\\MailArchive")}" placeholder="D:\\MailArchive" />
+            </label>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <span class="muted" style="font-size:11.5px;">Quick presets:</span>
+              <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\outlook">D:\\outlook</button>
+              <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\OutlookArchives">D:\\OutlookArchives</button>
+              <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\MailArchive">D:\\MailArchive</button>
+            </div>
+            <label>Active Target Store (.pst receiving routed emails)
+              <select id="setActiveStore">${storeOptions || `<option value="">-- No mounted store detected --</option>`}</select>
+            </label>
+            <div class="form-row-2">
+              <label>Root Subfolder inside PST (optional, blank = PST root)
+                <input id="setRootSubfolder" type="text" value="${esc(info.policy.active_store?.root_subfolder || "")}" placeholder="e.g. Inbox (leave blank for PST root)" />
+              </label>
+              <label>PST Filename Pattern
+                <input id="setNamingPattern" type="text" value="${esc(info.policy.naming_pattern || "Mail_{year}_{seq:02d}.pst")}" />
+              </label>
+            </div>
+            <div class="form-row-2">
+              <label>Store Display Name Pattern
+                <input id="setDisplayPattern" type="text" value="${esc(info.policy.display_pattern || "Mail_{year}_{seq:02d}")}" />
+              </label>
+              <label>Max Size per PST (GB) / Warning at (%)
+                <div style="display:flex;gap:6px;">
+                  <input id="setMaxSizeGb" type="number" step="0.5" min="1" value="${info.policy.max_size_gb}" style="width:55%;" />
+                  <input id="setWarnPct" type="number" step="5" min="50" max="99" value="${warnPct}" style="width:45%;" title="Warning threshold %" />
+                </div>
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input id="setRotateYearly" type="checkbox" ${info.policy.rotate_yearly ? "checked" : ""} />
+              Automatically suggest a new PST store when a new year begins
+            </label>
+            <label class="checkbox-row">
+              <input id="setAutoAttachPst" type="checkbox" ${info.policy.auto_attach_pst !== false ? "checked" : ""} />
+              Auto-attach target <code>.pst</code> file into Outlook if not yet mounted
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>2. Account &amp; Source Inbox</span></div>
+          <div class="form-grid">
+            <label>Source Inbox to scan (Default account with ✓ is listed first)
+              <select id="setSourceInbox">${srcOptions || `<option value="">Default Inbox</option>`}</select>
+            </label>
+            <div class="form-row-2">
+              <label>Your Email Address (maps <code>{{ME}}</code> variable)
+                <input id="setMeEmail" type="text" value="${esc(cfg.me || "")}" placeholder="you@company.com" />
+              </label>
+              <label>Inbox Emails Loaded per Refresh (20–500)
+                <input id="setInboxLimit" type="number" step="20" min="20" max="500" value="${inboxLimit}" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>3. Local Workspace Files (<code>${esc(state.full.mode === "demo" ? "Sandbox Demo" : "Real Profile")}</code>)</span>
+            <button type="button" id="btnSettingsClearTree" class="btn btn-xs btn-secondary">🧹 Clear Rule Tree</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+            <div><strong>Rules YAML:</strong> <code>${esc(fp.personal_rules_yaml || "")}</code></div>
+            <div><strong>Storage Config:</strong> <code>${esc(fp.storage_config_yaml || "")}</code></div>
+            <div><strong>Audit / Undo DB:</strong> <code>${esc(fp.audit_db || "")}</code></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    el.querySelectorAll("[data-preset-dir]").forEach((btn) => {
+      btn.onclick = () => {
+        document.getElementById("setBaseDir").value = btn.dataset.presetDir;
+      };
+    });
+
+    document.getElementById("btnSettingsClearTree").onclick = async () => {
+      if (!confirm("Clear all folders and rules in the current profile and start with a blank tree?")) return;
+      try {
+        await api("/api/workspace/clear", { method: "POST" });
+        closeModal("settingsModal");
+        await loadAll(false);
+        toast("Workspace cleared to a clean empty tree.", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+  }
+
+  async function saveSettingsModal() {
+    const srcVal = document.getElementById("setSourceInbox").value;
+    const [sStore, sPath] = srcVal.includes("||") ? srcVal.split("||") : ["", "Inbox"];
+    const actVal = document.getElementById("setActiveStore").value;
+    const [aName, aPath] = actVal.includes("||") ? actVal.split("||") : [actVal, null];
+    const warnPct = parseFloat(document.getElementById("setWarnPct").value || "85");
+
+    const payload = {
+      me: document.getElementById("setMeEmail").value.trim(),
+      inbox_limit: parseInt(document.getElementById("setInboxLimit").value || "100", 10),
+      base_dir: document.getElementById("setBaseDir").value.trim(),
+      naming_pattern: document.getElementById("setNamingPattern").value.trim(),
+      display_pattern: document.getElementById("setDisplayPattern").value.trim(),
+      rotate_yearly: document.getElementById("setRotateYearly").checked,
+      auto_attach_pst: document.getElementById("setAutoAttachPst").checked,
+      max_size_gb: parseFloat(document.getElementById("setMaxSizeGb").value || "15"),
+      warn_ratio: Math.max(0.5, Math.min(0.99, warnPct / 100.0)),
+      root_subfolder: document.getElementById("setRootSubfolder").value.trim(),
+    };
+    if (sStore) {
+      payload.source_store = sStore;
+      payload.source_path = sPath || "Inbox";
+    }
+    if (aName) {
+      payload.active_store_name = aName;
+      if (aPath !== null) payload.active_store_path = aPath;
+    }
+
+    try {
+      await api("/api/stores/policy", { method: "PUT", body: JSON.stringify(payload) });
+      closeModal("settingsModal");
+      await loadAll(true, true);
+      toast("Settings saved.", "success");
+    } catch (err) {
+      toast(`Failed to save settings: ${err.message}`, "error");
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Advanced Rule Modal
   // -------------------------------------------------------------------------
   function openAdvancedRuleModal(folderPath) {
@@ -2221,6 +2605,8 @@
     document.getElementById("btnStorePill").onclick = () => openStoreModal("store-overview");
     document.getElementById("btnOpenStoreModal").onclick = () => openStoreModal("store-overview");
     document.getElementById("btnOpenYamlModal").onclick = () => openYamlModal("yaml-export");
+    document.getElementById("btnOpenSettingsModal").onclick = openSettingsModal;
+    document.getElementById("btnSaveSettingsModal").onclick = saveSettingsModal;
     document.getElementById("btnDryRun").onclick = () => {
       switchRightTab("dryrun");
       loadAll(true);

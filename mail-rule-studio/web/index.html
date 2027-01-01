@@ -38,6 +38,7 @@
       <button id="btnRunRules" class="btn btn-primary">▶ Run Rules</button>
       <button id="btnOpenStoreModal" class="btn btn-secondary">🔄 Stores &amp; Rescue</button>
       <button id="btnOpenYamlModal" class="btn btn-secondary">⇄ YAML &amp; Share</button>
+      <button id="btnOpenSettingsModal" class="btn btn-secondary" title="Workspace, Outlook Inbox, and PST storage settings">⚙ Settings</button>
     </div>
   </header>
 
@@ -109,12 +110,13 @@
       </div>
     </section>
 
-    <!-- COLUMN 3: INSPECTOR / DRY-RUN / HISTORY -->
+    <!-- COLUMN 3: INSPECTOR / EMAIL READER / DRY-RUN / HISTORY -->
     <section class="panel panel-inspector">
       <div class="tabs-bar">
-        <button class="tab-btn active" data-tab="inspector">Inspector &amp; Rules</button>
+        <button class="tab-btn active" data-tab="inspector">Inspector</button>
+        <button class="tab-btn" data-tab="email">✉ Email</button>
         <button class="tab-btn" data-tab="dryrun">Dry-Run <span id="tabDryRunCount" class="tab-pill">0</span></button>
-        <button class="tab-btn" data-tab="history">History &amp; Undo</button>
+        <button class="tab-btn" data-tab="history">History</button>
       </div>
 
       <!-- TAB 1: INSPECTOR -->
@@ -127,7 +129,17 @@
         <div id="inspectorBody" class="inspector-body hidden"></div>
       </div>
 
-      <!-- TAB 2: DRY-RUN & CONFLICTS -->
+      <!-- TAB 2: EMAIL READER -->
+      <div id="tab-email" class="tab-content">
+        <div id="emailReaderContainer" class="inspector-body">
+          <div class="empty-state">
+            <div class="empty-icon">✉</div>
+            <p>Click any email in <strong>Source Emails</strong> to read its full content, recipients, and attachments.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: DRY-RUN & CONFLICTS -->
       <div id="tab-dryrun" class="tab-content">
         <div id="dryRunContainer" class="inspector-body"></div>
       </div>
@@ -293,6 +305,24 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" data-close="moveRuleModal">Cancel</button>
         <button id="btnConfirmMoveRule" class="btn btn-primary">Confirm Move</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 6: DEDICATED SETTINGS -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3>Settings</h3>
+          <div class="modal-sub">Configure default D:\ PST directory, active target store, source Outlook Inbox, and local workspace preferences</div>
+        </div>
+        <button class="modal-close" data-close="settingsModal">×</button>
+      </div>
+      <div id="settingsModalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="settingsModal">Close</button>
+        <button id="btnSaveSettingsModal" class="btn btn-primary">💾 Save Settings</button>
       </div>
     </div>
   </div>

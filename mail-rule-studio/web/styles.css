@@ -409,6 +409,11 @@ code {
   background: var(--primary-soft);
 }
 
+.mail-card.viewing {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.16);
+}
+
 .mail-card.dragging { opacity: 0.45; }
 
 .mail-card-top {
@@ -935,6 +940,53 @@ code {
   vertical-align: top;
 }
 .data-table th { background: var(--surface-alt); font-weight: 700; color: #334155; }
+
+/* EMAIL READER */
+.email-meta-grid {
+  display: grid;
+  grid-template-columns: 62px 1fr;
+  gap: 4px 8px;
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+.email-meta-lbl {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.email-att-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.email-html-frame {
+  width: 100%;
+  min-height: 360px;
+  height: 50vh;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #ffffff;
+}
+
+.email-plain-body {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-alt);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 54vh;
+  overflow-y: auto;
+}
 
 /* MODALS */
 .modal-backdrop {
