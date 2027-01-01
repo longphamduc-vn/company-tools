@@ -33,11 +33,17 @@ py -3.12 -m pip install -r requirements.txt
 ```
 
 ### 2. Chạy ứng dụng
-- **Windows**: kích đúp `run_app.bat` hoặc chạy:
-  ```powershell
-  py -3.12 main.py
-  ```
-- **Linux / WSL** (chế độ Sandbox):
+- **Chạy thật với Outlook Classic trên Windows (dữ liệu sạch tại `data/`, KHÔNG có dữ liệu mẫu)**:
+  - Kích đúp `run_app.bat` hoặc chạy:
+    ```powershell
+    py -3.12 main.py
+    ```
+- **Chạy thử chế độ Sandbox Demo (dữ liệu mẫu tách riêng tại `data_sandbox/`, không ảnh hưởng dữ liệu thật)**:
+  - Kích đúp `run_demo.bat` hoặc chạy:
+    ```powershell
+    py -3.12 main.py --demo
+    ```
+- **Linux / WSL** (tự động chạy chế độ Sandbox):
   ```bash
   ./run_app.sh
   ```

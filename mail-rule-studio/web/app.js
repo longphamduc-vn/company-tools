@@ -165,8 +165,8 @@
     const lbl = document.getElementById("connectorLabel");
     dot.className = "dot" + (status.connected ? (status.connector === "sandbox" ? " warn" : "") : " err");
     lbl.textContent = status.connector === "sandbox"
-      ? "Sandbox (Offline Demo)"
-      : (status.connected ? "Outlook Classic COM" : "Outlook (Disconnected)");
+      ? "Sandbox Demo (Sample Data)"
+      : (status.connected ? "Outlook Classic (Real Data)" : "Outlook Classic (Not Connected)");
 
     document.getElementById("btnResetSandbox").classList.toggle("hidden", status.connector !== "sandbox");
 
@@ -192,16 +192,36 @@
 
   function renderWarnings() {
     const banner = document.getElementById("warningBanner");
+    const { status, stores_info } = state.full;
+
+    if (status.connector === "outlook_com" && !status.connected) {
+      banner.classList.remove("hidden");
+      banner.innerHTML = `
+        <span>⚠ Outlook Classic is not connected (${esc(status.error || "please open Outlook Classic first")}). Your real <code>data/</code> stays clean and untouched.</span>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button class="btn btn-xs btn-primary" id="btnBannerRetryOutlook">↻ Retry Outlook</button>
+          <button class="btn btn-xs btn-secondary" id="btnBannerGoDemo">Switch to Sandbox Demo</button>
+        </div>
+      `;
+      document.getElementById("btnBannerRetryOutlook").onclick = () => loadAll(true);
+      document.getElementById("btnBannerGoDemo").onclick = async () => {
+        await api("/api/connector/switch", { method: "POST", body: JSON.stringify({ connector: "sandbox" }) });
+        await loadAll(false);
+        toast("Switched to isolated Sandbox Demo (data_sandbox/).", "info");
+      };
+      return;
+    }
+
     const alerts = [...(state.full.warnings || [])];
-    const stores = state.full.stores_info.stores || [];
+    const stores = stores_info.stores || [];
     const active = stores.find((s) => s.is_active);
     if (active && active.status === "error") {
       alerts.unshift(`🚨 Active store '${active.name}' reported a read/write error! Click "Stores & Rescue" to rotate to a new PST.`);
     } else if (active && (active.status === "warning_size" || active.status === "over_limit")) {
-      alerts.unshift(`⚠ Active store '${active.name}' is at ${active.size_gb} / ${active.max_size_gb} GB (${active.usage_pct}%). Consider rotating to '${state.full.stores_info.next_suggested.name}'.`);
+      alerts.unshift(`⚠ Active store '${active.name}' is at ${active.size_gb} / ${active.max_size_gb} GB (${active.usage_pct}%). Consider rotating to '${stores_info.next_suggested.name}'.`);
     }
-    if (state.full.stores_info.year_rollover_needed) {
-      alerts.unshift(`📅 New year detected — consider rotating to '${state.full.stores_info.next_suggested.name}'.`);
+    if (stores_info.year_rollover_needed) {
+      alerts.unshift(`📅 New year detected — consider rotating to '${stores_info.next_suggested.name}'.`);
     }
 
     if (!alerts.length) {
@@ -234,6 +254,18 @@
     }
 
     if (!state.mails.length) {
+      if (state.full && state.full.status.connector === "outlook_com" && !state.full.status.connected) {
+        list.innerHTML = `
+          <div class="empty-state">
+            <div class="empty-icon">🔌</div>
+            <p><strong>Outlook Classic not connected</strong></p>
+            <p class="muted" style="font-size:12px;">Open Microsoft Outlook Classic, then click Retry below — or drop <code>.eml</code> / <code>.msg</code> files to build rules offline.</p>
+            <button id="btnEmptyRetryOutlook" class="btn btn-sm btn-primary" style="margin-top:8px;">↻ Retry Outlook</button>
+          </div>
+        `;
+        document.getElementById("btnEmptyRetryOutlook").onclick = () => loadAll(true);
+        return;
+      }
       list.innerHTML = `<div class="empty-state"><div class="empty-icon">📭</div><p>No emails match the current filter.</p></div>`;
       return;
     }
@@ -410,7 +442,21 @@
     }
 
     if (!tree.length) {
-      container.innerHTML = `<div class="empty-state"><div class="empty-icon">🌳</div><p>No folders yet. Type a folder name above (e.g. <code>team 1/part 1</code>) and press <strong>Enter</strong>.</p></div>`;
+      container.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">🌳</div>
+          <p><strong>Clean Workspace — No Folders Yet</strong></p>
+          <p class="muted" style="font-size:12px;">Type a folder or nested path above (e.g. <code>team 1/part 1</code>) + <strong>Enter</strong>, or start from your existing Outlook setup:</p>
+          <div style="display:flex;flex-direction:column;gap:8px;max-width:280px;margin:14px auto 0;">
+            <button id="btnEmptyScanPst" class="btn btn-sm btn-primary" style="justify-content:center;">📁 Scan Folders from Existing PST</button>
+            <button id="btnEmptyRescueRules" class="btn btn-sm btn-secondary" style="justify-content:center;">🛠 Rescue Existing Outlook Rules</button>
+            <button id="btnEmptyImportYaml" class="btn btn-sm btn-secondary" style="justify-content:center;">📥 Import Shared YAML File</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("btnEmptyScanPst").onclick = () => openStoreModal("store-rescue");
+      document.getElementById("btnEmptyRescueRules").onclick = () => openStoreModal("store-rescue");
+      document.getElementById("btnEmptyImportYaml").onclick = () => openYamlModal("yaml-import");
       return;
     }
 
@@ -1730,10 +1776,22 @@
     el.innerHTML = `
       <div style="font-size:12px;" class="muted">Edit <code>personal-rules.yaml</code> directly in Tree-as-Rule syntax and click Save.</div>
       <textarea id="txtRawYamlEditor" class="yaml-textarea">${esc(state.full.personal_yaml_text || "")}</textarea>
-      <div style="text-align:right;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <button id="btnClearWorkspaceTree" class="btn btn-sm btn-secondary">🧹 Clear All Folders (Start Empty)</button>
         <button id="btnSaveRawYaml" class="btn btn-sm btn-primary">💾 Validate &amp; Save YAML</button>
       </div>
     `;
+    document.getElementById("btnClearWorkspaceTree").onclick = async () => {
+      if (!confirm("Clear all folders and rules in the current profile and start with a blank tree?")) return;
+      try {
+        await api("/api/workspace/clear", { method: "POST" });
+        closeModal("yamlModal");
+        await loadAll(false);
+        toast("Cleared workspace to a clean empty tree.", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
     document.getElementById("btnSaveRawYaml").onclick = async () => {
       try {
         await api("/api/yaml", {

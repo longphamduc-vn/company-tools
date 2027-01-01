@@ -173,16 +173,25 @@ class OutlookCOMConnector(MailConnector):
             def _probe(app: Any, ns: Any) -> dict[str, Any]:
                 stores_count = ns.Stores.Count
                 default_name = ""
+                primary_smtp = ""
                 try:
                     default_name = str(ns.DefaultStore.DisplayName)
                 except Exception:
                     pass
+                try:
+                    if ns.Accounts.Count >= 1:
+                        primary_smtp = str(getattr(ns.Accounts.Item(1), "SmtpAddress", "") or "").strip().lower()
+                except Exception:
+                    pass
+                if not primary_smtp and "@" in default_name:
+                    primary_smtp = default_name.strip().lower()
                 return {
                     "connector": "outlook_com",
                     "connected": True,
                     "mode_label": f"Outlook Classic COM ({default_name or 'Connected'})",
                     "outlook_version": str(getattr(app, "Version", "")),
                     "stores_count": int(stores_count),
+                    "primary_smtp": primary_smtp,
                 }
 
             return self._worker.submit(_probe, timeout=15.0)

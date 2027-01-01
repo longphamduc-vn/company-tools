@@ -178,13 +178,21 @@ def create_app(
     web_dir: Optional[Path] = None,
     samples_dir: Optional[Path] = None,
     auth_token: Optional[str] = None,
+    mode: str = "real",
+    sandbox_data_dir: Optional[Path] = None,
 ) -> FastAPI:
     project_root = Path(__file__).resolve().parents[2]
     resolved_data = data_dir or (project_root / "data")
+    resolved_sandbox_data = sandbox_data_dir or (resolved_data.parent / f"{resolved_data.name}_sandbox")
     resolved_web = web_dir or (project_root / "web")
     resolved_samples = samples_dir or (project_root / "samples")
 
-    ws = WorkspaceManager(data_dir=resolved_data, samples_dir=resolved_samples)
+    ws = WorkspaceManager(
+        data_dir=resolved_data,
+        samples_dir=resolved_samples,
+        mode=mode,
+        sandbox_data_dir=resolved_sandbox_data,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -221,6 +229,11 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/workspace/clear")
+    def clear_workspace_tree() -> dict[str, Any]:
+        ws.clear_workspace_tree()
+        return {"ok": True, "state": ws.get_full_state()}
+
     @app.post("/api/sandbox/reset")
     def reset_sandbox() -> dict[str, Any]:
         conn = ws.get_connector("sandbox")
@@ -252,8 +265,16 @@ def create_app(
         limit: int = 150,
     ) -> dict[str, Any]:
         try:
+            conn = ws.get_connector()
+            if not conn.get_status().get("connected"):
+                return {
+                    "total": 0,
+                    "filtered": 0,
+                    "matched_count": 0,
+                    "unmatched_count": 0,
+                    "mails": [],
+                }
             mails = ws.fetch_inbox_mails(source_store=source_store, source_path=source_path, limit=limit)
-            eff_doc, _ = ws.effective_doc()
             dry_run = ws.execute_dry_run(source_store=source_store, source_path=source_path)["dry_run"]
             hit_map = {item["entry_id"]: item for item in dry_run["items"]}
 

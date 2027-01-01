@@ -124,54 +124,154 @@ tree:
 """
 
 
+EMPTY_REAL_RULES_YAML = """schema_version: 1
+metadata:
+  name: "My Mail Rules"
+  description: "Tree-as-Rule Outlook configuration"
+  version: "1.0.0"
+
+tree: {}
+"""
+
+
 class WorkspaceManager:
-    """Owns persistent YAML files, SQLite audit DB, and the active MailConnector."""
+    """Owns persistent YAML files, SQLite audit DB, and the active MailConnector.
 
-    def __init__(self, data_dir: Path, samples_dir: Optional[Path] = None) -> None:
-        self.data_dir = Path(data_dir)
+    Cleanly isolates Real Outlook Classic data (`data_dir`) from Demo/Sandbox data (`sandbox_data_dir`)
+    so sample/demo rules never pollute a real machine.
+    """
+
+    def __init__(
+        self,
+        data_dir: Path,
+        samples_dir: Optional[Path] = None,
+        mode: str = "real",
+        sandbox_data_dir: Optional[Path] = None,
+    ) -> None:
+        self.real_data_dir = Path(data_dir)
+        self.sandbox_data_dir = (
+            Path(sandbox_data_dir)
+            if sandbox_data_dir
+            else (self.real_data_dir.parent / f"{self.real_data_dir.name}_sandbox")
+        )
         self.samples_dir = Path(samples_dir) if samples_dir else None
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-
-        self.personal_rules_path = self.data_dir / "personal-rules.yaml"
-        self.storage_config_path = self.data_dir / "storage.local.yaml"
-        self.audit = AuditLogStore(self.data_dir / "audit.db")
 
         self._sandbox = SandboxConnector()
         self._outlook: Optional[OutlookCOMConnector] = None
         self._dropped_mail_cache: dict[str, MailMessage] = {}
 
+        self._active_mode: str = "demo" if mode == "demo" else "real"
+        self._bind_profile_dir()
+
+    def _bind_profile_dir(self) -> None:
+        self.data_dir = self.sandbox_data_dir if self._active_mode == "demo" else self.real_data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.personal_rules_path = self.data_dir / "personal-rules.yaml"
+        self.storage_config_path = self.data_dir / "storage.local.yaml"
+        self.audit = AuditLogStore(self.data_dir / "audit.db")
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
+        is_demo = self._active_mode == "demo"
         if not self.personal_rules_path.exists():
-            self.personal_rules_path.write_text(STARTER_RULES_YAML, encoding="utf-8")
+            self.personal_rules_path.write_text(
+                STARTER_RULES_YAML if is_demo else EMPTY_REAL_RULES_YAML,
+                encoding="utf-8",
+            )
 
         if not self.storage_config_path.exists():
             default_store_dir = str(Path.home() / "Documents" / "MailRuleStudio" / "Stores")
             year = datetime.now().year
-            cfg = StorageLocalConfig(
-                connector="sandbox",
-                me="nguyenvana@company.com",
-                source_folders=[SourceFolderConfig(store="nguyenvana@company.com (IMAP)", path="Inbox")],
-                store_policy=StorePolicy(
-                    base_dir=default_store_dir,
-                    naming_pattern="Mail_{year}_{seq:02d}.pst",
-                    display_pattern="Mail_{year}_{seq:02d}",
-                    rotate_yearly=True,
-                    max_size_gb=15.0,
-                    warn_ratio=0.85,
-                    active_store=StoreRef(
-                        name=f"Mail_{year}_01",
-                        path=str(Path(default_store_dir) / f"Mail_{year}_01.pst"),
-                        status="active",
+            if is_demo:
+                cfg = StorageLocalConfig(
+                    connector="sandbox",
+                    me="nguyenvana@company.com",
+                    source_folders=[SourceFolderConfig(store="nguyenvana@company.com (IMAP)", path="Inbox")],
+                    store_policy=StorePolicy(
+                        base_dir=default_store_dir,
+                        naming_pattern="Mail_{year}_{seq:02d}.pst",
+                        display_pattern="Mail_{year}_{seq:02d}",
+                        rotate_yearly=True,
+                        max_size_gb=15.0,
+                        warn_ratio=0.85,
+                        active_store=StoreRef(
+                            name=f"Mail_{year}_01",
+                            path=str(Path(default_store_dir) / f"Mail_{year}_01.pst"),
+                            status="active",
+                        ),
                     ),
-                ),
-                archive_stores=[
-                    StoreRef(name="Mail_2025_01", path=r"D:\MailArchive\Mail_2025_01.pst", status="archived"),
-                    StoreRef(name="Mail_2026_01", path=r"D:\MailArchive\Mail_2026_01.pst", status="archived"),
-                ],
-            )
+                    archive_stores=[
+                        StoreRef(name="Mail_2025_01", path=r"D:\MailArchive\Mail_2025_01.pst", status="archived"),
+                        StoreRef(name="Mail_2026_01", path=r"D:\MailArchive\Mail_2026_01.pst", status="archived"),
+                    ],
+                )
+            else:
+                # Real / Release mode starts completely clean — auto-discovers live Outlook stores on connect!
+                cfg = StorageLocalConfig(
+                    connector="outlook_com",
+                    me="",
+                    source_folders=[],
+                    store_policy=StorePolicy(
+                        base_dir=default_store_dir,
+                        naming_pattern="Mail_{year}_{seq:02d}.pst",
+                        display_pattern="Mail_{year}_{seq:02d}",
+                        rotate_yearly=True,
+                        max_size_gb=15.0,
+                        warn_ratio=0.85,
+                        active_store=None,
+                    ),
+                    archive_stores=[],
+                )
             save_storage_config(self.storage_config_path, cfg)
+
+        if not is_demo:
+            self._auto_discover_real_outlook_defaults()
+
+    def _auto_discover_real_outlook_defaults(self) -> None:
+        """Populate empty source_folders, `me`, and active_store from real Outlook Classic when connected."""
+        cfg = self.storage_config
+        if cfg.connector != "outlook_com":
+            return
+        if cfg.me and cfg.source_folders and cfg.store_policy.active_store:
+            return
+        conn = self.get_connector("outlook_com")
+        status = conn.get_status()
+        if not status.get("connected"):
+            return
+        changed = False
+        if not cfg.me and status.get("primary_smtp"):
+            cfg.me = str(status["primary_smtp"])
+            changed = True
+        try:
+            if not cfg.source_folders:
+                sources = conn.list_source_folders()
+                if sources:
+                    cfg.source_folders = [SourceFolderConfig(store=sources[0]["store"], path=sources[0]["path"])]
+                    changed = True
+            if cfg.store_policy.active_store is None:
+                stores = conn.list_stores()
+                pst_stores = [s for s in stores if s.store_type == "pst" and s.status != "error"]
+                if pst_stores:
+                    # Pick most recent/last PST store mounted in Outlook
+                    pick = sorted(pst_stores, key=lambda s: s.name.lower())[-1]
+                    cfg.store_policy.active_store = StoreRef(name=pick.name, path=pick.file_path, status="active")
+                    changed = True
+                elif stores:
+                    default_st = next((s for s in stores if s.is_default), stores[0])
+                    cfg.store_policy.active_store = StoreRef(
+                        name=default_st.name, path=default_st.file_path, status="active"
+                    )
+                    changed = True
+        except Exception:
+            pass
+        if changed:
+            self.save_storage(cfg)
+
+    def clear_workspace_tree(self) -> RulesDocument:
+        """Reset current profile's personal-rules.yaml to a clean empty tree."""
+        blank = parse_rules_yaml(EMPTY_REAL_RULES_YAML, source_layer="personal")
+        self.save_personal_doc(blank)
+        return blank
 
     @property
     def storage_config(self) -> StorageLocalConfig:
@@ -193,7 +293,7 @@ class WorkspaceManager:
         return build_effective_document(self.personal_doc, base_dir=self.data_dir)
 
     def get_connector(self, name: Optional[str] = None) -> MailConnector:
-        target = name or self.storage_config.connector
+        target = name or ("sandbox" if self._active_mode == "demo" else "outlook_com")
         if target == "outlook_com":
             if self._outlook is None:
                 self._outlook = OutlookCOMConnector()
@@ -202,25 +302,16 @@ class WorkspaceManager:
 
     def switch_connector(self, name: str) -> dict[str, Any]:
         if name not in ("sandbox", "outlook_com"):
-            raise ValueError("Connector phải là 'sandbox' hoặc 'outlook_com'.")
+            raise ValueError("Connector must be 'sandbox' or 'outlook_com'.")
+        self._active_mode = "demo" if name == "sandbox" else "real"
+        self._bind_profile_dir()
         conn = self.get_connector(name)
         status = conn.get_status()
         cfg = self.storage_config
         cfg.connector = name  # type: ignore[assignment]
-        if name == "outlook_com" and status.get("connected"):
-            # Auto-pick sensible source folder and active PST store if current ones are sandbox defaults
-            try:
-                sources = conn.list_source_folders()
-                if sources:
-                    cfg.source_folders = [SourceFolderConfig(store=sources[0]["store"], path=sources[0]["path"])]
-                stores = conn.list_stores()
-                pst_stores = [s for s in stores if s.store_type == "pst" and s.status != "error"]
-                if pst_stores:
-                    pick = pst_stores[-1]
-                    cfg.store_policy.active_store = StoreRef(name=pick.name, path=pick.file_path, status="active")
-            except Exception:
-                pass
         self.save_storage(cfg)
+        if name == "outlook_com" and status.get("connected"):
+            self._auto_discover_real_outlook_defaults()
         return status
 
     def active_source_folder(self) -> tuple[str, str]:
@@ -233,7 +324,7 @@ class WorkspaceManager:
         cfg = self.storage_config
         if cfg.store_policy.active_store and cfg.store_policy.active_store.name:
             return cfg.store_policy.active_store.name
-        return "Mail_2027_01"
+        return ""
 
     def active_root_subfolder(self) -> str:
         cfg = self.storage_config
@@ -279,6 +370,8 @@ class WorkspaceManager:
         return mails
 
     def get_full_state(self) -> dict[str, Any]:
+        if self._active_mode == "real":
+            self._auto_discover_real_outlook_defaults()
         cfg = self.storage_config
         conn = self.get_connector()
         status = conn.get_status()
@@ -300,7 +393,7 @@ class WorkspaceManager:
                 stores_info = self.get_enriched_stores()
                 mails = self.fetch_inbox_mails(limit=150)
             except Exception as exc:
-                warnings.append(f"Cảnh báo đọc dữ liệu từ connector: {exc}")
+                warnings.append(f"Connector read warning: {exc}")
 
         dry_run = run_dry_run(eff_doc, mails, active_store_name=self.active_store_name(), me_email=cfg.me)
         conflicts = detect_conflicts(eff_doc, dry_run=dry_run)
@@ -309,6 +402,8 @@ class WorkspaceManager:
         runs = self.audit.list_runs(limit=10)
 
         return {
+            "mode": self._active_mode,
+            "data_dir": str(self.data_dir),
             "status": status,
             "storage_config": cfg.model_dump(),
             "stores_info": stores_info,

@@ -35,6 +35,7 @@ def test_fastapi_full_workflow_drag_execute_undo_rotate_rescue(tmp_path: Path) -
         web_dir=project_root / "web",
         samples_dir=project_root / "samples",
         auth_token="secret-local-token",
+        mode="demo",
     )
     client = TestClient(app)
 
@@ -180,6 +181,7 @@ def test_move_rule_with_retroactive_migration_date_filter_and_undo(tmp_path: Pat
         data_dir=tmp_path / "data",
         web_dir=project_root / "web",
         samples_dir=project_root / "samples",
+        mode="demo",
     )
     client = TestClient(app)
 
@@ -265,7 +267,7 @@ def test_move_rule_with_retroactive_migration_date_filter_and_undo(tmp_path: Pat
 
 def test_fast_nested_folder_add_and_inline_rename(tmp_path: Path) -> None:
     project_root = Path(__file__).resolve().parents[1]
-    app = create_app(data_dir=tmp_path / "data", web_dir=project_root / "web")
+    app = create_app(data_dir=tmp_path / "data", web_dir=project_root / "web", mode="demo")
     client = TestClient(app)
 
     # Create nested path in one shot (e.g. "team 2/part 1")
@@ -279,5 +281,57 @@ def test_fast_nested_folder_add_and_inline_rename(tmp_path: Path) -> None:
     tree = r2.json()["state"]["effective_doc"]["tree"]
     t2 = next(n for n in tree if n["name"] == "team 2")
     assert any(c["name"] == "part 1_renamed" for c in t2["children"])
+
+
+def test_real_mode_starts_clean_and_isolated_from_demo(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    project_root = Path(__file__).resolve().parents[1]
+    real_dir = tmp_path / "data"
+    sandbox_dir = tmp_path / "data_sandbox"
+
+    # Prevent tests from touching any real desktop Outlook COM instance
+    with patch(
+        "mail_rule_studio.connectors.outlook_com.OutlookCOMConnector.get_status",
+        return_value={"connector": "outlook_com", "connected": False, "mode_label": "Outlook Classic (Disconnected)", "error": "Mocked offline"},
+    ):
+        app = create_app(
+            data_dir=real_dir,
+            sandbox_data_dir=sandbox_dir,
+            web_dir=project_root / "web",
+            mode="real",
+        )
+        client = TestClient(app)
+
+        # 1. Real mode starts 100% clean: zero demo folders, zero fake nguyenvana/Mail_2025_01 data!
+        st = client.get("/api/state").json()
+        assert st["mode"] == "real"
+        assert st["effective_doc"]["tree"] == []
+        assert st["storage_config"]["connector"] == "outlook_com"
+        assert st["storage_config"]["me"] == ""
+        assert st["storage_config"]["archive_stores"] == []
+        assert client.get("/api/mails").status_code == 200
+
+        # 2. Switching to Sandbox Demo uses data_sandbox/ with demo data
+        sw_demo = client.post("/api/connector/switch", json={"connector": "sandbox"})
+        assert sw_demo.status_code == 200
+        demo_state = sw_demo.json()["state"]
+        assert demo_state["mode"] == "demo"
+        assert len(demo_state["effective_doc"]["tree"]) >= 3
+
+        # 3. Switching back to Real Outlook Classic returns cleanly to data/ with ZERO demo pollution!
+        sw_real = client.post("/api/connector/switch", json={"connector": "outlook_com"})
+        assert sw_real.status_code == 200
+        real_state = sw_real.json()["state"]
+        assert real_state["mode"] == "real"
+        assert real_state["effective_doc"]["tree"] == []
+
+        # 4. Adding a real folder and then calling /api/workspace/clear wipes cleanly
+        client.post("/api/tree/folder", json={"parent_path": "", "name": "RealTeam/PartA"})
+        assert len(client.get("/api/state").json()["effective_doc"]["tree"]) == 1
+        clr = client.post("/api/workspace/clear")
+        assert clr.status_code == 200
+        assert clr.json()["state"]["effective_doc"]["tree"] == []
+
 
 
