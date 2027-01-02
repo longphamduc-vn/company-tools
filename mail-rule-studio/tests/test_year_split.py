@@ -517,6 +517,49 @@ def test_automatic_pst_can_be_turned_off_and_a_failure_is_not_repeated(
     assert len(calls) == 1
 
 
+def test_target_with_outlooks_default_name_is_named_after_its_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "Mail_2027_01.pst")
+    ws, fake = _without_target(tmp_path, StoreRef(name="Outlook Data File", path=path))
+    fake.add_store("Outlook Data File", path=path)
+
+    def rename(file_path: str, name: str) -> str:
+        store = fake._stores.pop("Outlook Data File")
+        fake._stores[name] = store.model_copy(update={"name": name})
+        return name
+
+    monkeypatch.setattr(fake, "rename_store", rename, raising=False)
+    ws.get_full_state()
+    active = ws.storage_config.store_policy.active_store
+    assert (active.name, active.path) == ("Mail_2027_01", path)
+    ws.get_full_state()
+    assert ws.storage_config.store_policy.active_store.name == "Mail_2027_01"
+
+
+def test_real_connector_names_a_pst_through_property_accessor() -> None:
+    class Opened:
+        StoreID, FilePath = "id", "D:\\pst\\New.pst"
+
+        def __init__(self, name: str) -> None:
+            self._name = name
+            self.PropertyAccessor = SimpleNamespace(SetProperty=self._set)
+
+        DisplayName = property(lambda self: self._name)  # read-only, as in Outlook
+
+        def _set(self, tag: str, value: str) -> None:
+            assert tag.endswith("0x3001001F")
+            self._name = value
+
+    ns = SimpleNamespace(Stores=[Opened("Outlook Data File"), Opened("Outlook Data File")])
+    conn = OutlookCOMConnector()
+    conn._worker.submit = lambda fn, timeout=30.0: fn(None, ns)  # type: ignore[method-assign]
+    with pytest.raises(ValueError, match="2 Outlook data files"):
+        conn._find_store(ns, "Outlook Data File")
+    assert conn.rename_store("D:\\pst\\New.pst", "New") == "New"
+    assert conn._find_store(ns, "new") is ns.Stores[0]
+
+
 def test_existing_pst_keeps_its_own_name_when_reattached(tmp_path: Path) -> None:
     ws, fake = _ws(tmp_path)
     pst = tmp_path / "Moved.pst"

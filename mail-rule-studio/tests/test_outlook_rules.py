@@ -817,6 +817,14 @@ def test_only_a_new_pst_gets_the_display_name(tmp_path: Path, exists: bool) -> N
         def DisplayName(self, value: str) -> None:
             pass
 
+        @property
+        def PropertyAccessor(self) -> Any:
+            return self
+
+        def SetProperty(self, tag: str, value: str) -> None:
+            assert tag.endswith("0x3001001F")
+            self._root.Name = value
+
     ns.AddStoreEx = lambda p, kind: ns.Stores.append(Opened("Original", p))  # type: ignore[attr-defined]
     assert conn.create_and_mount_store("New name", str(path)).name == ("Original" if exists else "New name")
 

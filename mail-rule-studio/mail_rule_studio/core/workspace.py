@@ -144,6 +144,8 @@ tree: {}
 
 DEMO_ME_EMAIL = "nguyenvana@company.com"
 DETAILS_CACHE_MAX = 3000
+# The name Outlook gives every new PST
+DEFAULT_PST_NAMES = {"outlook data file", "personal folders"}
 RUN_BUSY_MESSAGE = "Another job is scanning or moving mail. Wait for it to finish, or cancel it."
 
 
@@ -624,6 +626,23 @@ class WorkspaceManager:
         }
 
     @_locked
+    def _name_target_pst(self, stores: list[StoreHealthInfo]) -> bool:
+        """Name the target PST after its file when Outlook still shows its default name."""
+        cfg = self.storage_config
+        active = cfg.store_policy.active_store
+        if active is None or active.name.strip().lower() not in DEFAULT_PST_NAMES:
+            return False
+        path = active.path.strip().lower()
+        if not path.endswith(".pst") or not any(s.file_path.strip().lower() == path for s in stores):
+            return False
+        new_name = self.get_connector().rename_store(active.path, Path(active.path).stem)
+        if new_name == active.name:
+            return False
+        active.name = new_name
+        self.save_storage(cfg)
+        return True
+
+    @_locked
     def ensure_target_pst(self, stores: list[StoreHealthInfo]) -> Optional[str]:
         """When no PST is the target yet, open this year's PST or create it. Returns what was done.
 
@@ -760,6 +779,11 @@ class WorkspaceManager:
                             raw_stores = conn.list_stores()
                     except Exception as exc:
                         warnings.append(str(exc))
+                    try:
+                        if self._name_target_pst(raw_stores):
+                            raw_stores = conn.list_stores()
+                    except Exception:
+                        pass  # only the shown name; everything works under the default one
                 limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
                 active_ref = self.storage_config.store_policy.active_store
                 if active_ref is None:

@@ -38,6 +38,7 @@ from .outlook_year_split import (
 )
 
 OL_FOLDER_INBOX = 6
+PR_DISPLAY_NAME = "http://schemas.microsoft.com/mapi/proptag/0x3001001F"
 OL_STORE_UNICODE = 2
 OL_MSG_UNICODE = 9
 PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
@@ -194,6 +195,17 @@ class _OutlookSTAWorker:
             pythoncom.CoUninitialize()
 
 
+def _set_store_name(store: Any, display_name: str) -> None:
+    """Name a PST. Store.DisplayName is read-only, so Microsoft documents PropertyAccessor for this."""
+    if str(store.DisplayName).strip() == display_name:
+        return
+    try:
+        store.PropertyAccessor.SetProperty(PR_DISPLAY_NAME, display_name)
+    except Exception:
+        # The name is cosmetic: the PST works under its default name too
+        pass
+
+
 class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnector):
     """Connects locally to Microsoft Outlook Classic via COM (pywin32)."""
 
@@ -251,9 +263,12 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
     @staticmethod
     def _find_store(ns: Any, store_name: str) -> Any:
         target = store_name.strip().lower()
-        for store in ns.Stores:
-            if str(store.DisplayName).strip().lower() == target:
-                return store
+        named = [store for store in ns.Stores if str(store.DisplayName).strip().lower() == target]
+        if len(named) > 1:
+            # Outlook calls every new PST "Outlook Data File"; guessing could file mail into the wrong one
+            raise ValueError(f"{len(named)} Outlook data files are named '{store_name}'. Rename one of them in Outlook.")
+        if named:
+            return named[0]
         for store in ns.Stores:
             try:
                 fp = str(getattr(store, "FilePath", "") or "").strip().lower()
@@ -825,12 +840,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
             if is_new_file:
                 # An existing PST keeps the name its owner gave it
-                try:
-                    root = target_store.GetRootFolder()
-                    if str(root.Name).strip() != display_name:
-                        root.Name = display_name
-                except Exception:
-                    pass
+                _set_store_name(target_store, display_name)
             resolved_name = str(getattr(target_store, "DisplayName", "") or display_name)
 
             size_bytes = os.path.getsize(abs_path) if os.path.exists(abs_path) else 0
@@ -844,6 +854,19 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                 status="ok",
                 is_active=True,
             )
+
+        return self._worker.submit(_run, timeout=30.0)
+
+    def rename_store(self, file_path: str, display_name: str) -> str:
+        wanted = os.path.normcase(os.path.abspath(file_path))
+
+        def _run(app: Any, ns: Any) -> str:
+            for store in ns.Stores:
+                path = str(getattr(store, "FilePath", "") or "")
+                if path and os.path.normcase(os.path.abspath(path)) == wanted:
+                    _set_store_name(store, display_name)
+                    return str(store.DisplayName)
+            raise ValueError(f"'{file_path}' is not open in Outlook.")
 
         return self._worker.submit(_run, timeout=30.0)
 

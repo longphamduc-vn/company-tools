@@ -135,6 +135,10 @@ class MailConnector(ABC):
         """Open an existing PST under its own name. `fallback_name` is for connectors that cannot read it."""
         return self.create_and_mount_store(fallback_name or Path(file_path).stem, file_path)
 
+    def rename_store(self, file_path: str, display_name: str) -> str:
+        """Change the name Outlook shows for an open PST; returns the name it has afterwards."""
+        raise NotImplementedError
+
     # --- Managed Outlook rules ---------------------------------------------
 
     def read_managed_rules(self) -> list[dict[str, Any]]:
