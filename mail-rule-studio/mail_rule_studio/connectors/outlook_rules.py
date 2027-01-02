@@ -20,6 +20,8 @@ from ..core.outlook_rules import (
 from .base import OperationPendingError
 from .outlook_year_split import escape_folder_name
 
+DISPATCH_PROPERTYPUT = 4
+DISPATCH_PROPERTYPUTREF = 8
 OL_RULE_RECEIVE = 0
 OL_FOLDER_CLASS = 2
 OL_MARK_NO_DATE = 4
@@ -181,6 +183,27 @@ def _write_conditions(block: Any, values: dict[str, Any], label: str) -> None:
             block.HasAttachment.Enabled = True
 
 
+def _assign_folder(action: Any, folder: Any) -> None:
+    """Set the target folder the way VBScript's `Set` does.
+
+    pywin32 assigns with a plain property put, which Outlook accepts without an error and then ignores.
+    The action must already be enabled, otherwise Outlook ignores the folder too.
+    """
+    problems: list[str] = []
+    ole = action._oleobj_
+    dispid = ole.GetIDsOfNames(0, "Folder")
+    for flags in (DISPATCH_PROPERTYPUTREF, DISPATCH_PROPERTYPUTREF | DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUT):
+        try:
+            ole.Invoke(dispid, 0, flags, 0, getattr(folder, "_oleobj_", folder))
+        except Exception as exc:
+            problems.append(f"put {flags}: {_error_text(exc)}")
+            continue
+        if action.Folder is not None:
+            return
+        problems.append(f"put {flags}: ignored")
+    raise ValueError(f"Outlook did not accept this folder ({'; '.join(problems)})")
+
+
 def _create_rule(rules: Any, wanted: dict[str, Any], folder: Any) -> Any:
     conditions = wanted["conditions"]
     if not any(conditions.values()):
@@ -195,11 +218,8 @@ def _create_rule(rules: Any, wanted: dict[str, Any], folder: Any) -> Any:
         if actions[key]:
             with _step(f"target folder '{actions[key]['store']}/{actions[key]['path']}'"):
                 action = getattr(rule.Actions, member)
-                # Enabled first: Outlook silently ignores the folder of an action that is still off
                 action.Enabled = True
-                action.Folder = folder
-                if action.Folder is None:
-                    raise ValueError("Outlook did not accept this folder")
+                _assign_folder(action, folder)
     if actions["categories"]:
         with _step("category"):
             category = rule.Actions.AssignToCategory

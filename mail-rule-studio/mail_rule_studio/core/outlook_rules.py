@@ -470,7 +470,14 @@ def get_preview(ws: "WorkspaceManager") -> dict[str, Any]:
 
     warnings = list(ctx.warnings)
     if not ctx.target_name:
-        warnings.append("No active PST is selected, so the rules cannot be applied.")
+        warnings.append(
+            "No active PST is selected, so the rules cannot be applied. Create or choose one in Stores & Rescue."
+        )
+    elif ctx.desired and ctx.target_path and not ctx.target_path.lower().endswith(".pst"):
+        warnings.append(
+            f"The target '{ctx.target_name}' is a mailbox, not a PST file. Mail will be filed into folders of that "
+            "mailbox. To file it into a PST, create or choose one in Stores & Rescue first."
+        )
     if ctx.plan["precedence_warning"]:
         warnings.append(ctx.plan["precedence_warning"])
     if any(

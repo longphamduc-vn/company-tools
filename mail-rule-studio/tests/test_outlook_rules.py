@@ -17,7 +17,7 @@ from mail_rule_studio.connectors.base import OperationPendingError
 from mail_rule_studio.connectors.outlook_com import OutlookCOMConnector
 from mail_rule_studio.core import outlook_rules
 from mail_rule_studio.core.conflict_detector import compile_native_rules_plan
-from mail_rule_studio.core.models import ActionConfig, MailMessage, StoreRef
+from mail_rule_studio.core.models import MailMessage, StoreHealthInfo, StoreRef
 from mail_rule_studio.core.outlook_rules import desired_rule, rule_matches_mail
 from mail_rule_studio.core.rule_engine import match_mail
 from mail_rule_studio.core.workspace import WorkspaceManager
@@ -85,12 +85,23 @@ def _part(type_member: str, kind: int, value_member: str = "") -> Any:
 
     if value_member == "Folder":
 
-        def set_folder(self: Any, folder: Any) -> None:
-            # Real Outlook silently ignores the folder of an action that is still off
-            if self._enabled:
-                self._folder = folder
+        class Ole:
+            """Real Outlook silently ignores `action.Folder = x`; only a by-reference put on an enabled action works."""
 
-        Part.Folder = property(lambda self: self._folder, set_folder)  # type: ignore[attr-defined]
+            def __init__(self, action: Any) -> None:
+                self.action = action
+
+            def GetIDsOfNames(self, _lcid: int, name: str) -> int:
+                assert name == "Folder"
+                return 7
+
+            def Invoke(self, dispid: int, _lcid: int, flags: int, _result: int, folder: Any) -> None:
+                assert dispid == 7
+                if flags & 8 and self.action._enabled:
+                    self.action._folder = folder
+
+        Part.Folder = property(lambda self: self._folder, lambda self, folder: None)  # type: ignore[attr-defined]
+        Part._oleobj_ = property(Ole)  # type: ignore[attr-defined]
 
     part = Part()
     setattr(part, type_member, kind)
@@ -496,6 +507,31 @@ def test_rejected_rule_names_the_step_and_shows_outlooks_own_text(tmp_path: Path
     res = apply(ws)
     assert res["errors"] == ["[MRS:A]: turn the rule on: Invalid conditions."]
     assert ns.server.saves == 0
+
+
+def test_folder_outlook_never_accepts_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, ns = make_ws(tmp_path, rules_yaml(A='"a@b.c"'))
+    monkeypatch.setattr("mail_rule_studio.connectors.outlook_rules.DISPATCH_PROPERTYPUTREF", 0)
+    errors = apply(ws)["errors"]
+    assert len(errors) == 1 and "target folder 'Work/A'" in errors[0] and "did not accept" in errors[0]
+    assert ns.server.saves == 0
+
+
+def test_mailbox_as_target_is_pointed_out_and_never_chosen_automatically(tmp_path: Path) -> None:
+    ws, ns = make_ws(tmp_path, rules_yaml(A='"a@b.c"'))
+    assert not any("not a PST" in w for w in outlook_rules.get_preview(ws)["warnings"])
+    cfg = ws.storage_config
+    cfg.store_policy.active_store = StoreRef(name="me@c.com", path="C:\\me.ost")
+    ws.save_storage(cfg)
+    assert any("'me@c.com' is a mailbox, not a PST" in w for w in outlook_rules.get_preview(ws)["warnings"])
+
+    cfg.store_policy.active_store = None
+    ws.save_storage(cfg)
+    mailbox = StoreHealthInfo(name="me@c.com", file_path="C:\\me.ost", store_type="imap", is_default=True)
+    ws._auto_discover_real_outlook_defaults(status={"connected": True}, live_stores=[mailbox], live_sources=[])
+    assert ws.storage_config.store_policy.active_store is None
+    assert "No active PST" in apply(ws)["message"]
+    assert [f.Name for f in ns.DefaultStore.GetRootFolder().Folders] == ["Hộp thư đến"]
 
 
 def test_apply_is_idempotent_and_keeps_the_users_own_rules(tmp_path: Path) -> None:

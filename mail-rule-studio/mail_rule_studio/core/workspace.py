@@ -353,11 +353,9 @@ class WorkspaceManager:
                     pick = sorted(pst_stores, key=lambda s: s.name.lower())[-1]
                     cfg.store_policy.active_store = StoreRef(name=pick.name, path=pick.file_path, status="active")
                     changed = True
-                elif stores:
-                    default_st = next((s for s in stores if s.is_default), stores[0])
-                    cfg.store_policy.active_store = StoreRef(
-                        name=default_st.name, path=default_st.file_path, status="active"
-                    )
+                elif active_ref is not None:
+                    # Nothing valid is left. A mailbox is never picked as the target without asking
+                    cfg.store_policy.active_store = None
                     changed = True
         except Exception:
             pass
@@ -706,7 +704,11 @@ class WorkspaceManager:
                     )
                 limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
                 active_ref = self.storage_config.store_policy.active_store
-                if active_ref and not self._active_store_is_mounted(raw_stores):
+                if active_ref is None:
+                    warnings.append(
+                        "No PST file is selected for your mail. Create or choose one in Stores & Rescue."
+                    )
+                elif not self._active_store_is_mounted(raw_stores):
                     warnings.append(
                         f"Active store '{active_ref.name}' is not open in Outlook ({active_ref.path}). "
                         "Attach it or choose another store; rules will not run until then."
