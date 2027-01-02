@@ -876,8 +876,19 @@ class WorkspaceManager:
         src_store_name, src_folder_path = self.active_source_folder()
         matched_src = next(
             (sf for sf in source_folders if sf.get("store", "").lower() == src_store_name.lower()),
-            source_folders[0] if source_folders else {},
+            None,
         )
+        src_store = next((s for s in raw_stores if s.name.lower() == src_store_name.lower()), None)
+        src_norm = normalize_folder_path(src_folder_path).lower()
+        if matched_src is None and src_store is None:
+            matched_src = source_folders[0] if source_folders else {}  # the reader falls back to it too
+        elif matched_src is None or src_norm not in ("", "inbox", "hộp thư đến", matched_src["path"].lower()):
+            # A PST without an Inbox, or another folder than the Inbox
+            matched_src = {
+                "store": src_store_name,
+                "path": src_folder_path,
+                "file_path": src_store.file_path if src_store else (matched_src or {}).get("file_path", ""),
+            }
         active_st_obj = next((s for s in stores_info.get("stores", []) if s.get("is_active")), None)
         active_st_path = (
             (active_st_obj.get("file_path") if active_st_obj else "")

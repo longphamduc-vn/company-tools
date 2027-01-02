@@ -29,6 +29,7 @@ from mail_rule_studio.core.models import (
     ExecutionMoveRecord,
     ExecutionRunSummary,
     MailMessage,
+    SourceFolderConfig,
     StoreHealthInfo,
     StorePolicy,
     StoreRef,
@@ -893,3 +894,36 @@ def test_old_records_still_restore_through_the_new_path(tmp_path: Path) -> None:
     ws.audit.save_run(summary)
     assert ws.undo_run("run_1")["restored"] == 1
     assert fake.where() == {"a": ("me@c.com", "Inbox")}
+
+
+def test_com_mail_list_reads_any_folder_of_a_pst() -> None:
+    pst = ComStore("P25")  # a PST without an Inbox
+
+    def at(eid: str, month: int) -> dict[str, Any]:
+        return _row(eid, _utc(2025, month, 1), _utc(2025, month, 1))
+
+    team = ComFolder("Team", pst.root, rows=[at("3", 3), at("1", 1)])  # the fake table does not sort
+    ComFolder("Q/A", team, rows=[at("2", 2)])
+    ComFolder("Sent Items", pst.root, rows=[at("9", 9)])
+    conn, _ = _com(ComStore("me"), pst)
+
+    assert [(m.entry_id, m.folder_path) for m in conn.fetch_mails("P25", "*")] == [
+        ("3", "Team"),
+        ("2", "Team/Q%2FA"),
+        ("1", "Team"),
+    ]
+    assert [m.entry_id for m in conn.fetch_mails("P25", "*", limit=1)] == ["3"]
+    assert [m.entry_id for m in conn.fetch_mails("P25", "Team/Q%2FA")] == ["2"]
+    with pytest.raises(ValueError, match="not found"):
+        conn.fetch_mails("P25", "Gone")
+
+
+def test_state_names_the_chosen_source_even_without_an_inbox(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    pst = next(s for s in fake.list_stores() if s.store_type == "pst")
+    cfg = ws.storage_config
+    cfg.source_folders = [SourceFolderConfig(store=pst.name, path="*")]
+    ws.save_storage(cfg)
+    paths = ws.get_full_state()["file_paths"]
+    assert (paths["source_store_name"], paths["source_folder_path"]) == (pst.name, "*")
+    assert paths["source_file_path"] == pst.file_path

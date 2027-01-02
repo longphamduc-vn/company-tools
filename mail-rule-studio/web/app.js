@@ -250,6 +250,73 @@
   // -------------------------------------------------------------------------
   // Topbar & Warning Banner
   // -------------------------------------------------------------------------
+  const ALL_FOLDERS = "*";
+  const sourceFolderCache = new Map(); // store name -> its mail folders, or null while loading
+
+  function currentSource() {
+    const fp = state.full.file_paths || {};
+    return { store: fp.source_store_name || "", path: fp.source_folder_path || "Inbox" };
+  }
+
+  function sourceLabel(path) {
+    return path === ALL_FOLDERS ? "All folders" : path;
+  }
+
+  /** <option>s for the source selects in the dialogs. The current source is always one of them, so saving keeps it. */
+  function sourceOptionsHtml() {
+    const cur = currentSource();
+    const same = (sf) => sf.store.toLowerCase() === cur.store.toLowerCase() && sf.path.toLowerCase() === cur.path.toLowerCase();
+    const list = [...(state.full.source_folders || [])];
+    if (cur.store && !list.some(same)) list.push({ ...cur, label: `${cur.store} / ${sourceLabel(cur.path)}` });
+    return list.map((sf) =>
+      `<option value="${esc(sf.store)}||${esc(sf.path)}" ${same(sf) ? "selected" : ""}>${esc(sf.label)}</option>`
+    ).join("");
+  }
+
+  function renderSourcePickers() {
+    const storeSel = document.getElementById("selQuickSourceInbox");
+    const folderSel = document.getElementById("selSourceFolder");
+    const cur = currentSource();
+    const names = (state.full.stores_info.stores || []).filter((s) => s.status !== "error").map((s) => s.name);
+    if (cur.store && !names.some((n) => n.toLowerCase() === cur.store.toLowerCase())) names.unshift(cur.store);
+    storeSel.disabled = folderSel.disabled = !names.length;
+    if (!names.length) {
+      storeSel.innerHTML = `<option value="">📬 Default Inbox</option>`;
+      folderSel.innerHTML = "";
+      return;
+    }
+    storeSel.innerHTML = names.map((n) =>
+      `<option value="${esc(n)}" ${n.toLowerCase() === cur.store.toLowerCase() ? "selected" : ""}>📬 ${esc(n)}</option>`).join("");
+    const inbox = (state.full.source_folders || []).find((sf) => sf.store.toLowerCase() === cur.store.toLowerCase())?.path;
+    const paths = [ALL_FOLDERS];
+    for (const p of [inbox, cur.path, ...(sourceFolderCache.get(cur.store) || [])]) {
+      if (p && !paths.some((x) => x.toLowerCase() === p.toLowerCase())) paths.push(p);
+    }
+    folderSel.innerHTML = paths.map((p) =>
+      `<option value="${esc(p)}" ${p.toLowerCase() === cur.path.toLowerCase() ? "selected" : ""}>${p === ALL_FOLDERS ? "🗂" : "📁"} ${esc(sourceLabel(p))}</option>`).join("");
+    loadSourceFolders(cur.store);
+  }
+
+  async function loadSourceFolders(store) {
+    if (!store || sourceFolderCache.has(store) || !state.full.status.connected) return;
+    sourceFolderCache.set(store, null);
+    try {
+      const res = await api(`/api/year-split/folders?store=${encodeURIComponent(store)}`);
+      sourceFolderCache.set(store, res.folders || []);
+      if (currentSource().store === store) renderSourcePickers();
+    } catch {
+      sourceFolderCache.delete(store); // tried again on the next refresh
+    }
+  }
+
+  function switchSource(store, path) {
+    state.selectedMailIds.clear();
+    return mutateAndReload(
+      () => saveStorePolicy({ source_store: store, source_path: path }),
+      `Showing mail from '${store}' / ${sourceLabel(path)}`,
+    );
+  }
+
   function renderTopbar() {
     const { status, stores_info } = state.full;
     const dot = document.getElementById("connectorDot");
@@ -275,19 +342,8 @@
       ? `Target Store: ${activeStore.name}\nFile: ${activePath}\nClick to manage PST stores & rotation`
       : "Manage PST Stores, monitor size, and rotate yearly or on error";
 
-    // Column 1: Source Inbox dropdown + exact .ost/.pst source file path
-    const srcSel = document.getElementById("selQuickSourceInbox");
-    const sources = state.full.source_folders || [];
-    const curSrcStore = fp.source_store_name || (state.full.storage_config.source_folders?.[0]?.store || "");
-    if (sources.length) {
-      srcSel.innerHTML = sources.map((sf) =>
-        `<option value="${esc(sf.store)}||${esc(sf.path)}" ${sf.store.toLowerCase() === curSrcStore.toLowerCase() ? "selected" : ""}>📬 ${esc(sf.label)}</option>`
-      ).join("");
-      srcSel.disabled = false;
-    } else {
-      srcSel.innerHTML = `<option value="">📬 Default Inbox</option>`;
-      srcSel.disabled = true;
-    }
+    // Column 1: where the emails come from (any open store and folder) + exact .ost/.pst source file path
+    renderSourcePickers();
     const srcPathEl = document.getElementById("sourceFilePathBar");
     if (fp.source_file_path) {
       srcPathEl.classList.remove("hidden");
@@ -432,6 +488,7 @@
         <div class="mail-subject">${esc(m.subject)}</div>
         <div class="mail-footer">
           ${matchBadge}
+          ${currentSource().path === ALL_FOLDERS ? `<span class="badge badge-muted" title="Folder this email is in">📁 ${esc(m.folder_path)}</span>` : ""}
           ${attachBadge}
         </div>
       `;
@@ -1525,7 +1582,6 @@
     const info = state.full.stores_info;
     const cfg = state.full.storage_config;
     const isSandbox = state.full.status.connector === "sandbox";
-    const sources = state.full.source_folders || [];
 
     const storeCards = (info.stores || []).map((s) => {
       const barCls = s.status === "error" || s.status === "over_limit" ? "err" : (s.status === "warning_size" ? "warn" : "");
@@ -1555,10 +1611,7 @@
       `;
     }).join("");
 
-    const srcOptions = sources.map((sf) => {
-      const curStore = (cfg.source_folders && cfg.source_folders[0]?.store) || "";
-      return `<option value="${esc(sf.store)}||${esc(sf.path)}" ${sf.store === curStore ? "selected" : ""}>${esc(sf.label)}</option>`;
-    }).join("");
+    const srcOptions = sourceOptionsHtml();
 
     const diskPsts = info.disk_psts || [];
     const diskPstHtml = diskPsts.length
@@ -2172,13 +2225,10 @@
     const cfg = state.full.storage_config;
     const info = state.full.stores_info;
     const fp = state.full.file_paths || {};
-    const sources = state.full.source_folders || [];
     const stores = info.stores || [];
 
     const curSrcStore = cfg.source_folders?.[0]?.store || "";
-    const srcOptions = sources.map((sf) =>
-      `<option value="${esc(sf.store)}||${esc(sf.path)}" ${sf.store.toLowerCase() === curSrcStore.toLowerCase() ? "selected" : ""}>${esc(sf.label)}</option>`
-    ).join("");
+    const srcOptions = sourceOptionsHtml();
 
     const curActiveName = info.policy.active_store?.name || "";
     const curActivePath = info.policy.active_store?.path || "";
@@ -3763,12 +3813,12 @@
     });
 
     // Source Inbox quick switcher in Column 1 + click-to-copy path chips
-    document.getElementById("selQuickSourceInbox").onchange = async (e) => {
-      const val = e.target.value;
-      if (!val || !val.includes("||")) return;
-      const [sStore, sPath] = val.split("||");
-      await mutateAndReload(() => saveStorePolicy({ source_store: sStore, source_path: sPath }), `Switched source Inbox to '${sStore} / ${sPath}'`);
+    document.getElementById("selQuickSourceInbox").onchange = (e) => {
+      const store = e.target.value;
+      const inbox = (state.full.source_folders || []).find((sf) => sf.store === store)?.path;
+      return switchSource(store, inbox || ALL_FOLDERS); // most PST files have no Inbox
     };
+    document.getElementById("selSourceFolder").onchange = (e) => switchSource(currentSource().store, e.target.value);
 
     const copyPathChip = async (el) => {
       const p = el.dataset.copyPath;
@@ -3815,7 +3865,10 @@
       state.selectedMailIds = new Set(state.mails.map((m) => m.entry_id));
       renderMails();
     };
-    document.getElementById("btnRefreshMails").onclick = () => loadAll(true, true);
+    document.getElementById("btnRefreshMails").onclick = () => {
+      sourceFolderCache.clear();
+      return loadAll(true, true);
+    };
     document.getElementById("btnResetSandbox").onclick = async () => {
       await api("/api/sandbox/reset", { method: "POST" });
       await loadAll(true);

@@ -24,6 +24,10 @@ class OperationPendingError(TimeoutError):
         self.future = future
 
 
+# Source path that means "every mail folder of the store"
+ALL_FOLDERS = "*"
+
+
 class MailConnector(ABC):
     name: str = "base"
 

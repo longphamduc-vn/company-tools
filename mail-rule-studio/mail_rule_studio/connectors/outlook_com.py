@@ -27,17 +27,21 @@ from ..core.models import (
 )
 from ..core.store_manager import find_scanpst_hint
 from ..core.yaml_store import normalize_folder_path
-from .base import MailConnector, OperationPendingError
+from .base import ALL_FOLDERS, MailConnector, OperationPendingError
 from .outlook_rules import OutlookRulesMixin
 from .outlook_year_split import (
     INBOX_NAMES,
     OutlookYearSplitMixin,
     _child_by_name,
+    _resolve_folder,
     _unescape_folder_name,
     escape_folder_name,
 )
 
 OL_FOLDER_INBOX = 6
+OL_FOLDER_SENT = 5
+SENT_FOLDER_NAMES = ("sent items", "sent", "sent mail", "thư đã gửi", "mục đã gửi")
+READ_FOLDERS_BATCH = 5
 PR_DISPLAY_NAME = "http://schemas.microsoft.com/mapi/proptag/0x3001001F"
 OL_STORE_UNICODE = 2
 OL_MSG_UNICODE = 9
@@ -607,6 +611,39 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
             loaded.update(self._worker.submit(_run, timeout=60.0))
         return loaded
 
+    def _fetch_all_folders(self, store_name: str, limit: int) -> list[MailMessage]:
+        """Newest mails of a whole store. Sent mail is left out: its sender is always the user."""
+        paths = self.list_mail_folders(store_name)
+        found: list[MailMessage] = []
+        # Small batches keep the single COM thread responsive for other requests
+        for start in range(0, len(paths), READ_FOLDERS_BATCH):
+            batch = paths[start : start + READ_FOLDERS_BATCH]
+
+            def _run(app: Any, ns: Any, batch: list[str] = batch) -> list[MailMessage]:
+                store = self._find_store(ns, store_name)
+                sid, sname = str(store.StoreID), str(store.DisplayName)
+                try:
+                    sent_id = str(store.GetDefaultFolder(OL_FOLDER_SENT).EntryID)
+                except Exception:
+                    sent_id = ""
+                out: list[MailMessage] = []
+                for path in batch:
+                    if path.rsplit("/", 1)[-1].casefold() in SENT_FOLDER_NAMES:
+                        continue
+                    try:
+                        folder, real_path = _resolve_folder(store, path)
+                        if sent_id and str(getattr(folder, "EntryID", "")) == sent_id:
+                            continue
+                        out.extend(self._fetch_folder_via_table(folder, sname, sid, real_path, limit=limit))
+                    except Exception:
+                        continue  # one unreadable folder must not hide the others
+                return out
+
+            found.extend(self._worker.submit(_run, timeout=60.0))
+            found.sort(key=lambda m: m.received_at, reverse=True)
+            del found[limit:]
+        return found
+
     def fetch_mails(
         self,
         source_store: str = "",
@@ -614,6 +651,9 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
         limit: int = 100,
         fallback_to_default_inbox: bool = True,
     ) -> list[MailMessage]:
+        if source_store and source_path.strip() == ALL_FOLDERS:
+            return self._fetch_all_folders(source_store, limit)
+
         def _run(app: Any, ns: Any) -> list[MailMessage]:
             resolved_path = source_path or "Inbox"
             folder = None
@@ -622,15 +662,6 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
             if source_store:
                 try:
                     store = self._find_store(ns, source_store)
-                    root = store.GetRootFolder()
-                    if normalize_folder_path(resolved_path).lower() in ("", "inbox", "hộp thư đến"):
-                        try:
-                            folder = store.GetDefaultFolder(OL_FOLDER_INBOX)
-                            resolved_path = str(folder.Name)
-                        except Exception:
-                            folder = self._find_folder(root, resolved_path)
-                    else:
-                        folder = self._find_folder(root, resolved_path)
                 except ValueError:
                     if not fallback_to_default_inbox:
                         return []
@@ -638,6 +669,8 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                     folder = ns.GetDefaultFolder(OL_FOLDER_INBOX)
                     store = folder.Store
                     resolved_path = str(folder.Name)
+                if folder is None:
+                    folder, resolved_path = _resolve_folder(store, resolved_path)
             else:
                 folder = ns.GetDefaultFolder(OL_FOLDER_INBOX)
                 store = folder.Store
