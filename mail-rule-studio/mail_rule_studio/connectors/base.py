@@ -185,6 +185,20 @@ class MailConnector(ABC):
         """Whether this mail still exists and is directly in `folder`."""
         raise NotImplementedError
 
+    # --- Empty data files ----------------------------------------------------
+
+    def find_store_use(self, store_name: str, should_stop: Callable[[], bool]) -> str:
+        """Why a data file is needed: what it holds, or that mail is delivered to it. "" when it is empty."""
+        raise NotImplementedError
+
+    def detach_empty_store(self, store_name: str) -> None:
+        """Close the data file in Outlook; raises when it is not empty at that moment. The file itself stays."""
+        raise NotImplementedError
+
+    def recycle_store_file(self, file_path: str) -> None:
+        """Move a closed data file to the Recycle Bin, or raise with the reason."""
+        raise NotImplementedError
+
     # --- Managed Outlook rules ---------------------------------------------
 
     def read_managed_rules(self) -> list[dict[str, Any]]:

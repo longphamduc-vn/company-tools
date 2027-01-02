@@ -1,4 +1,4 @@
-"""REST endpoints for folder sizes, empty folders and duplicate mail. Progress and cancel use the year split job endpoints."""
+"""REST endpoints for folder sizes, empty folders, duplicate mail and empty files. Progress and cancel use the year split job endpoints."""
 
 from __future__ import annotations
 
@@ -24,6 +24,11 @@ class CleanupRemoveReq(BaseModel):
 class CleanupDuplicatesReq(BaseModel):
     scan_job_id: str
     folders: list[str] = Field(default_factory=list)
+
+
+class CleanupFilesReq(BaseModel):
+    scan_job_id: str
+    paths: list[str] = Field(default_factory=list)
 
 
 class CleanupRestoreReq(BaseModel):
@@ -52,6 +57,21 @@ def register_cleanup_routes(app: FastAPI, ws: WorkspaceManager) -> None:
     def api_cleanup_move_duplicates(req: CleanupDuplicatesReq) -> dict[str, Any]:
         with _http_errors():
             return {"job_id": cleanup.start_move_duplicates(req.scan_job_id, req.folders)}
+
+    @app.post("/api/cleanup/find-empty-files")
+    def api_cleanup_find_empty_files() -> dict[str, Any]:
+        with _http_errors():
+            return {"job_id": cleanup.start_find_empty_files()}
+
+    @app.post("/api/cleanup/remove-files")
+    def api_cleanup_remove_files(req: CleanupFilesReq) -> dict[str, Any]:
+        with _http_errors():
+            return {"job_id": cleanup.start_remove_files(req.scan_job_id, req.paths)}
+
+    @app.post("/api/cleanup/retry-files")
+    def api_cleanup_retry_files(req: CleanupRestoreReq) -> dict[str, Any]:
+        with _http_errors():
+            return cleanup.retry_recycle(req.job_id)
 
     @app.post("/api/cleanup/restore")
     def api_cleanup_restore(req: CleanupRestoreReq) -> dict[str, Any]:

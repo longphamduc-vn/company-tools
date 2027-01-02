@@ -497,6 +497,20 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
             raise ValueError("The folder is no longer empty.")
         self._store_folders[name].discard(folder.path)
 
+    def find_store_use(self, store_name: str, should_stop: Callable[[], bool]) -> str:
+        used = next((m for m in self._mails.values() if m.store_name.lower() == store_name.lower()), None)
+        return f"It holds items in '{used.folder_path}'." if used else ""
+
+    def detach_empty_store(self, store_name: str) -> None:
+        name = next(n for n in self._stores if n.lower() == store_name.lower())
+        if use := self.find_store_use(name, lambda: False):
+            raise ValueError(use)
+        del self._stores[name]
+        self._store_folders.pop(name, None)
+
+    def recycle_store_file(self, file_path: str) -> None:
+        pass  # the sample paths may exist for real on this computer, so the disk is never touched here
+
     def mail_is_in_folder(self, entry_id: str, store_id: str, folder: FolderStat) -> bool:
         mail = self._mails.get(entry_id)
         return mail is not None and mail.store_id == store_id and mail.folder_path.casefold() == folder.path.casefold()

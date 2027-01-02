@@ -3930,9 +3930,11 @@
   // -------------------------------------------------------------------------
   const newCleanup = () => ({
     phase: "setup", // setup | job | result | confirm | done | dupResult | dupConfirm | dupDone
+    //        | files | filesConfirm | filesDone
     store: "", job: null, scanJobId: "", usage: null, open: new Set(), chosen: new Set(),
     sort: "size", removed: null, removeJobId: "", error: "", busy: false,
     dups: null, dupJobId: "", dupFolders: new Set(), dupDone: null, undone: false,
+    files: null, filesJobId: "", filesChosen: new Set(), filesDone: null, filesRemoveId: "",
   });
   state.cleanup = newCleanup();
 
@@ -4026,6 +4028,29 @@
       <div class="muted" style="font-size:12px;">Mail in your rule tree folders always stays. Inbox, Sent Items and other Outlook folders are not checked.</div>`;
   }
 
+  function filesHtml() {
+    const cl = state.cleanup;
+    const empty = cl.files.filter((f) => f.empty).length;
+    return `
+      <div>${empty ? `<strong>${plural(empty, "PST file")}</strong> ${empty === 1 ? "is" : "are"} empty.` : "No PST file is empty."} Only files that are open in Outlook are checked.</div>
+      <table class="data-table">
+        <thead><tr><th scope="col" aria-label="Remove"></th><th scope="col">File</th><th scope="col" class="num">Size</th><th scope="col">Contents</th></tr></thead>
+        <tbody>${[...cl.files].sort((a, b) => b.empty - a.empty).map((f) => `<tr>
+          <td>${f.empty ? `<input type="checkbox" data-empty-file="${esc(f.path)}" aria-label="Remove ${esc(f.path)}" ${cl.filesChosen.has(f.path) ? "checked" : ""} />` : ""}</td>
+          <td class="wrap-anywhere">${esc(f.name)}<div class="muted">${esc(f.path)}</div></td>
+          <td class="num">${formatBytes(f.size_bytes) || "0 B"}</td>
+          <td class="wrap-anywhere">${f.empty ? `<span class="badge badge-muted">Empty</span>` : esc(f.note)}</td></tr>`).join("")}</tbody>
+      </table>`;
+  }
+
+  function filesDoneHtml() {
+    const { removed, left, errors } = state.cleanup.filesDone;
+    return `${noteHtml(left.length || errors.length ? "warning" : "info", `<strong>${plural(removed.length, "file")} moved to the Recycle Bin.</strong>${removed.length ? listHtml(removed) : ""}`, "status")}
+      ${left.length ? noteHtml("warning", `Closed in Outlook, but still on the disk:${listHtml(left.map((f) => `${f.path}: ${f.reason}`))}Outlook can keep a file locked for a while. Try again in a few minutes, or close Outlook and delete the file yourself.`) : ""}
+      ${errors.length ? noteHtml("warning", `Not removed:${listHtml(errors)}`) : ""}
+      ${removed.length ? `<div class="muted" style="font-size:12px;">To get a file back: restore it from the Recycle Bin, then open it in Outlook with File → Open &amp; Export → Open Outlook Data File.</div>` : ""}`;
+  }
+
   function dupDoneHtml() {
     const cl = state.cleanup;
     const r = cl.dupDone;
@@ -4066,15 +4091,20 @@
           <select id="selCleanupStore">${stores.map((s) =>
             `<option value="${esc(yearStoreId(s))}" ${yearStoreId(s) === cl.store ? "selected" : ""}>${esc(shownStoreName(s))}${s.size_gb ? ` (${s.size_gb} GB)` : ""}</option>`).join("")}</select>
         </label></div>
-        <div class="muted" style="font-size:12px;"><strong>Scan folders</strong> shows sizes and finds empty folders. <strong>Find duplicates</strong> looks for the same email saved more than once in one PST. Both only read.</div>` : noteHtml("warning", "No store is open. Connect to Outlook first.")),
+        <div class="muted" style="font-size:12px;"><strong>Scan folders</strong> shows sizes and finds empty folders. <strong>Find duplicates</strong> looks for the same email saved more than once in one PST. <strong>Find empty files</strong> checks every open PST. All three only read.</div>` : noteHtml("warning", "No store is open. Connect to Outlook first.")),
       job: () => `
-        <div role="status">${{ usage: "Measuring", cleanup: "Removing empty folders from", duplicates: "Looking for duplicate mail in", dedupe: "Moving extra copies in" }[cl.job.kind]} <strong>${esc(shownStoreName(cl.store))}</strong></div>
+        <div role="status">${{ usage: "Measuring", cleanup: "Removing empty folders from", duplicates: "Looking for duplicate mail in", dedupe: "Moving extra copies in", emptyfiles: "Checking all open PST files", removefiles: "Closing the files and moving them to the Recycle Bin" }[cl.job.kind]}${/files$/.test(cl.job.kind) ? "" : ` <strong>${esc(shownStoreName(cl.store))}</strong>`}</div>
         <progress id="cleanupProgress" class="job-progress" aria-label="Progress"></progress>
         <div id="cleanupProgressText">Looking up folders...</div>
         <div class="muted" style="font-size:12px;">You can close this window and come back later.</div>`,
       result: cleanupResultHtml,
       dupResult: dupResultHtml,
       dupDone: dupDoneHtml,
+      files: filesHtml,
+      filesDone: filesDoneHtml,
+      filesConfirm: () => `<div>Close ${cl.filesChosen.size === 1 ? "this file" : `these ${cl.filesChosen.size} files`} in Outlook and move ${cl.filesChosen.size === 1 ? "it" : "them"} to the Recycle Bin?</div>
+        ${noteHtml("warning", "Each file is checked again and stays if it holds anything. If one of your own Outlook rules files mail into one of these files, that rule stops working.", "alert")}
+        <div class="card">${list([...cl.filesChosen])}</div>`,
       dupConfirm: () => `<div>Move ${plural(dupCount(), "extra copy", "extra copies")} to the folder <strong>_Cleanup</strong> of <strong>${esc(shownStoreName(cl.store))}</strong>?</div>
         ${noteHtml("info", "Nothing is deleted. Right before each move the app checks that the copy to keep is still there. You can undo this.")}
         <div class="card">${list(dupChosen().map((f) => f.path))}</div>`,
@@ -4097,10 +4127,13 @@
     document.getElementById("cleanupBody").scrollTop = scroll;
     const count = cl.phase === "result" || cl.phase === "confirm" ? cleanupChosen().length : 0;
     document.getElementById("cleanupFooter").innerHTML = button("btnCleanupClose", "Close") + {
-      setup: () => button("btnCleanupScan", "Scan folders", "btn-primary", !cl.store || cl.busy) + button("btnDupFind", "Find duplicates", "btn-primary", !cl.store || cl.busy),
+      setup: () => button("btnCleanupScan", "Scan folders", "btn-primary", !cl.store || cl.busy) + button("btnDupFind", "Find duplicates", "btn-primary", !cl.store || cl.busy) + button("btnFilesFind", "Find empty files", "btn-primary", !cl.store || cl.busy),
       job: () => button("btnCleanupStop", cl.job.stopping ? "Stopping..." : "Stop", "btn-danger", cl.job.stopping),
       result: () => button("btnCleanupBack", "Another file") + button("btnCleanupReview", `Remove ${plural(count, "empty folder")}...`, "btn-primary", !count),
       dupResult: () => button("btnCleanupBack", "Back") + button("btnDupReview", `Put aside ${plural(dupCount(), "copy", "copies")}...`, "btn-primary", !dupCount()),
+      files: () => button("btnCleanupBack", "Back") + button("btnFilesReview", `Remove ${plural(cl.filesChosen.size, "file")}...`, "btn-primary", !cl.filesChosen.size),
+      filesConfirm: () => button("btnFilesToList", "Back", "btn-secondary", cl.busy) + button("btnFilesRemove", `Remove ${plural(cl.filesChosen.size, "file")}`, "btn-danger", cl.busy),
+      filesDone: () => (cl.filesDone.left.length ? button("btnFilesRetry", cl.busy ? "Trying..." : "Try again", "btn-secondary", cl.busy) : "") + button("btnCleanupBack", "Done", "btn-primary", cl.busy),
       dupConfirm: () => button("btnDupToResult", "Back", "btn-secondary", cl.busy) + button("btnDupMove", `Move ${plural(dupCount(), "copy", "copies")}`, "btn-danger", cl.busy),
       dupDone: () => (cl.dupDone.moved && !cl.undone ? button("btnDupUndo", cl.busy ? "Undoing..." : "↩ Undo", "btn-secondary", cl.busy) : "") + button("btnCleanupBack", "Done", "btn-primary", cl.busy),
       confirm: () => button("btnCleanupToResult", "Back", "btn-secondary", cl.busy) + button("btnCleanupRemove", `Remove ${plural(count, "folder")}`, "btn-danger", cl.busy),
@@ -4116,7 +4149,7 @@
     if (!bar || !job || !job.total) return;
     bar.max = job.total;
     bar.value = job.processed;
-    document.getElementById("cleanupProgressText").textContent = `${job.processed.toLocaleString("en-US")} of ${plural(job.total, job.kind === "dedupe" ? "email" : "folder")}`;
+    document.getElementById("cleanupProgressText").textContent = `${job.processed.toLocaleString("en-US")} of ${plural(job.total, job.kind === "dedupe" ? "email" : (/files$/.test(job.kind) ? "file" : "folder"))}`;
   }
 
   function bindCleanup() {
@@ -4133,7 +4166,31 @@
     on("selCleanupStore", (e) => { cl.store = e.target.value; }, "onchange");
     on("btnCleanupScan", startCleanupScan);
     on("btnCleanupAgain", startCleanupScan);
-    on("btnCleanupBack", () => { Object.assign(cl, { usage: null, dups: null }); go("setup"); });
+    on("btnCleanupBack", () => { Object.assign(cl, { usage: null, dups: null, files: null }); go("setup"); });
+    on("btnFilesFind", () => runCleanupJob("emptyfiles", "/api/cleanup/find-empty-files", {}, "setup"));
+    on("btnFilesReview", () => go("filesConfirm"));
+    on("btnFilesToList", () => go("files"));
+    on("btnFilesRemove", () => runCleanupJob("removefiles", "/api/cleanup/remove-files", { scan_job_id: cl.filesJobId, paths: [...cl.filesChosen] }, "filesConfirm"));
+    on("btnFilesRetry", async () => {
+      cl.busy = true;
+      cl.error = "";
+      renderCleanup();
+      try {
+        cl.filesDone = await api("/api/cleanup/retry-files", { method: "POST", body: JSON.stringify({ job_id: cl.filesRemoveId }) });
+      } catch (err) {
+        cl.error = err.message;
+      }
+      cl.busy = false;
+      renderCleanup();
+    });
+    document.querySelectorAll("#cleanupBody [data-empty-file]").forEach((box) => {
+      box.onchange = () => {
+        cl.filesChosen[box.checked ? "add" : "delete"](box.dataset.emptyFile);
+        const btn = document.getElementById("btnFilesReview");
+        btn.textContent = `Remove ${plural(cl.filesChosen.size, "file")}...`;
+        btn.disabled = !cl.filesChosen.size;
+      };
+    });
     on("btnDupFind", () => runCleanupJob("duplicates", "/api/cleanup/find-duplicates", { store: cl.store }, "setup"));
     on("btnDupReview", () => go("dupConfirm"));
     on("btnDupToResult", () => go("dupResult"));
@@ -4255,6 +4312,14 @@
     } else if (job.kind === "duplicates") {
       if (res.status === "done") Object.assign(cl, { phase: "dupResult", dups: res.result, dupJobId: job.id, dupFolders: new Set(res.result.folders.map((f) => f.path)) });
       else Object.assign(cl, { phase: "setup", error: res.status === "cancelled" ? "" : `The search failed: ${res.error}` });
+    } else if (job.kind === "emptyfiles") {
+      if (res.status === "done") Object.assign(cl, { phase: "files", files: res.result.files, filesJobId: job.id, filesChosen: new Set() });
+      else Object.assign(cl, { phase: "setup", error: res.status === "cancelled" ? "" : `The check failed: ${res.error}` });
+    } else if (job.kind === "removefiles") {
+      sourceFolderCache.clear();
+      if (res.result) Object.assign(cl, { phase: "filesDone", filesDone: res.result, filesRemoveId: job.id, files: null });
+      else Object.assign(cl, { phase: backTo, error: res.error });
+      loadAll(true);
     } else if (job.kind === "dedupe") {
       sourceFolderCache.clear();
       if (res.result) Object.assign(cl, { phase: "dupDone", dupDone: res.result, undone: false, dups: null });
@@ -4267,7 +4332,7 @@
       renderSourcePickers();
     }
     renderCleanup();
-    if (!isModalOpen("cleanupModal")) toast(`Clean Up: ${{ usage: "the scan", cleanup: "removing folders", duplicates: "the search for duplicates", dedupe: "moving extra copies" }[job.kind]} has finished.`, "info");
+    if (!isModalOpen("cleanupModal")) toast(`Clean Up: ${{ usage: "the scan", cleanup: "removing folders", duplicates: "the search for duplicates", dedupe: "moving extra copies", emptyfiles: "the check for empty files", removefiles: "removing files" }[job.kind]} has finished.`, "info");
   }
 
   // -------------------------------------------------------------------------

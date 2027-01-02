@@ -1,11 +1,13 @@
-"""Folder sizes of a store, and removal of empty folders and duplicate mail in archive PST files.
+"""Folder sizes of a store, and removal of empty folders, duplicate mail and empty archive PST files.
 
 Only on explicit request. Mail is never deleted: a folder is removed only when it is empty at that very moment, and
-extra copies of a mail are moved to a folder of the same file, which can be undone.
+extra copies of a mail are moved to a folder of the same file, which can be undone. Empty files go to the Recycle Bin.
 """
 
 from __future__ import annotations
 
+import os
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +25,9 @@ DUPLICATES_FOLDER = "_Cleanup"
 # Copies of one mail differ a little in size; a copy that lost its attachments differs more
 SAME_SIZE_RATIO = 0.95
 SHOWN_DUPLICATES = 300
+# Outlook may keep a file locked for a while after closing it
+RECYCLE_TRIES = 5
+RECYCLE_WAIT_S = 1.0
 
 
 def _short_errors(errors: list[str]) -> list[str]:
@@ -378,6 +383,139 @@ class CleanupManager:
             summary=f"Move extra copy to {DUPLICATES_FOLDER}",
             target_store=store_address_,
         )
+
+    # --- Empty data files --------------------------------------------------
+
+    def _file_kept_because(self, store: StoreHealthInfo) -> str:
+        """Why the app needs this PST, whatever it holds."""
+        if store.is_active:
+            return "New mail is filed into this PST."
+        if store.is_default:
+            return "It is the default data file of Outlook."
+        if store.status == "error":
+            return "Outlook cannot open it, so it may hold mail that is not visible."
+        if not store.file_path.lower().endswith(".pst"):
+            return "Its file is not known."
+        names = {store.name.strip().casefold(), store.file_path.strip().casefold()}
+        if any(sf.store.strip().casefold() in names for sf in self._ws.storage_config.source_folders):
+            return "It is open in the list of source emails. Choose another source first."
+        return ""
+
+    def start_find_empty_files(self) -> str:
+        conn = self._ws.get_connector()
+        stores = [s for s in self._ws.year_split._stores(conn) if s.store_type == "pst"]
+        if not stores:
+            raise ValueError("No PST file is open in Outlook.")
+        job = YearSplitJob(job_id=uuid.uuid4().hex, kind="emptyfiles", connector=conn, total=len(stores))
+        return self._ws.year_split._start(job, lambda j: self._find_empty_files(j, stores))
+
+    def _find_empty_files(self, job: YearSplitJob, stores: list[StoreHealthInfo]) -> None:
+        files: list[dict[str, Any]] = []
+        for store in stores:
+            if job.cancel.is_set():
+                return
+            reason = self._file_kept_because(store)
+            if not reason:
+                try:
+                    reason = job.connector.find_store_use(store_address(store, stores), job.cancel.is_set)
+                except TimeoutError:
+                    raise
+                except Exception as exc:
+                    reason = f"It could not be checked: {exc}"
+            files.append(
+                {
+                    "name": store.name,
+                    "path": store.file_path,
+                    "size_bytes": store.size_bytes,
+                    "empty": not reason,
+                    "note": reason,
+                }
+            )
+            job.processed += 1
+        job.result = {"files": files}
+
+    def start_remove_files(self, scan_job_id: str, paths: list[str]) -> str:
+        scan = self._ws.year_split.get_job(scan_job_id)
+        if scan.kind != "emptyfiles" or scan.status != "done" or scan.result is None:
+            raise ValueError("The check has not finished. Wait for it, or check again.")
+        conn = self._ws.get_connector()
+        if conn is not scan.connector:
+            raise ValueError("The app switched to another mailbox after this check. Check again.")
+        allowed = {f["path"] for f in scan.result["files"] if f["empty"]}
+        if not paths or set(paths) - allowed:
+            raise ValueError("Choose files that were empty in this check.")
+        wanted = list(dict.fromkeys(paths))
+        job = YearSplitJob(job_id=uuid.uuid4().hex, kind="removefiles", connector=conn, total=len(wanted))
+        return self._ws.year_split._start(job, lambda j: self._remove_files(j, wanted))
+
+    def _remove_files(self, job: YearSplitJob, paths: list[str]) -> None:
+        result: dict[str, Any] = {"removed": [], "left": [], "errors": []}
+        job.result = result
+        with self._ws.outlook_first():
+            try:
+                for path in paths:
+                    if job.cancel.is_set():
+                        break
+                    job.processed += 1
+                    try:
+                        stores = self._ws.year_split._stores(job.connector)
+                        store = next((s for s in stores if s.file_path.casefold() == path.casefold()), None)
+                        if store is None:
+                            raise ValueError("It is no longer open in Outlook, so it was left alone.")
+                        if reason := self._file_kept_because(store):
+                            raise ValueError(reason)
+                        job.connector.detach_empty_store(store_address(store, stores))
+                    except OperationPendingError as exc:
+                        result["errors"].append(f"{path}: {exc} Stopped here.")
+                        break
+                    except Exception as exc:
+                        result["errors"].append(f"{path}: {exc}")
+                        continue
+                    self._recycle(job, path, result)
+                    self._forget_archive(path)
+            finally:
+                self._ws.forget_folder_lists()
+                self._ws.invalidate_inbox_cache()
+
+    @staticmethod
+    def _recycle(job: YearSplitJob, path: str, result: dict[str, Any]) -> None:
+        reason = ""
+        for attempt in range(RECYCLE_TRIES):
+            if attempt:
+                time.sleep(RECYCLE_WAIT_S)
+            try:
+                job.connector.recycle_store_file(path)
+                result["removed"].append(path)
+                return
+            except OSError as exc:
+                reason = str(exc)
+        result["left"].append({"path": path, "reason": reason})
+
+    def _forget_archive(self, path: str) -> None:
+        with self._ws.lock:
+            cfg = self._ws.storage_config
+            kept = [a for a in cfg.archive_stores if a.path.strip().casefold() != path.casefold()]
+            if len(kept) != len(cfg.archive_stores):
+                cfg.archive_stores = kept
+                self._ws.save_storage(cfg)
+
+    def retry_recycle(self, job_id: str) -> dict[str, Any]:
+        """Try the files again that Outlook still had locked after closing them."""
+        job = self._ws.year_split.get_job(job_id)
+        if job.kind != "removefiles" or job.status == "running" or job.result is None:
+            raise ValueError("There is nothing to try again.")
+        if self._ws.get_connector() is not job.connector:
+            raise ValueError("The app switched to another mailbox.")
+        with self._ws._exclusive_run():
+            waiting, job.result["left"] = job.result["left"], []
+            open_files = {os.path.normcase(s.file_path) for s in job.connector.list_stores() if s.file_path}
+            for item in waiting:
+                path = item["path"]
+                if os.path.normcase(path) in open_files:
+                    job.result["errors"].append(f"{path}: it was opened in Outlook again, so it was left alone.")
+                else:
+                    self._recycle(job, path, job.result)
+        return job.result
 
     def restore(self, job_id: str) -> int:
         """Create the removed folders again (they were empty)."""

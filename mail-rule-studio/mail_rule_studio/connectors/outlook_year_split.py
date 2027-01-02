@@ -7,6 +7,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ..core.models import FolderStat, MailHeader, StoreHealthInfo
+from ..core.recycle_bin import recycle_file
 from ..core.yaml_store import normalize_folder_path
 
 OL_FOLDER_INBOX = 6
@@ -161,6 +162,33 @@ def _archive_path(store: Any, real_path: str) -> str:
     return f"Inbox/{rest}" if rest else "Inbox"
 
 
+def _delivery_use(ns: Any, store: Any) -> str:
+    store_id = str(store.StoreID)
+    if str(ns.DefaultStore.StoreID) == store_id:
+        return "It is the default data file of Outlook."
+    for account in ns.Accounts:
+        try:
+            delivers_here = str(account.DeliveryStore.StoreID) == store_id
+        except Exception:
+            continue  # accounts without a data file of their own
+        if delivers_here:
+            return "An email account delivers its mail to this file."
+    return ""
+
+
+def _next_used_folder(stack: list[tuple[Any, str]], until: Optional[float]) -> Optional[str]:
+    """Look for items of any type in every folder. "" when there are none, None when time ran out first."""
+    while stack:
+        if until is not None and time.monotonic() > until:
+            return None
+        folder, path = stack.pop()
+        count = int(folder.Items.Count)
+        if count:
+            return f"It holds {count:,} item(s) in '{path or 'the top level'}'."
+        stack.extend((sub, f"{path}/{sub.Name}" if path else str(sub.Name)) for sub in folder.Folders)
+    return ""
+
+
 class _HeaderCursor:
     """An open MAPI table plus its position, so each batch continues instead of re-reading the folder."""
 
@@ -220,6 +248,7 @@ class OutlookYearSplitMixin:
 
     _worker: Any
     _find_store: Any
+    _move_targets: dict[Any, Any]
     # Only touched on the COM thread
     _mail_folder_ids: dict[tuple[str, str], str]
     _header_cursor: Optional[tuple[tuple[str, str], _HeaderCursor]] = None
@@ -372,6 +401,41 @@ class OutlookYearSplitMixin:
             target.Delete()
 
         self._worker.submit(_run, timeout=30.0)
+
+    def find_store_use(self, store_name: str, should_stop: Callable[[], bool]) -> str:
+        stack: Optional[list[tuple[Any, str]]] = None
+
+        def _run(app: Any, ns: Any) -> Optional[str]:
+            nonlocal stack
+            if stack is None:
+                store = self._find_store(ns, store_name)
+                if use := _delivery_use(ns, store):
+                    return use
+                stack = [(store.GetRootFolder(), "")]
+            return _next_used_folder(stack, time.monotonic() + WALK_STEP_S)
+
+        while (use := self._worker.submit(_run, timeout=60.0)) is None:
+            if should_stop():
+                return "Not checked completely."
+        return use
+
+    def detach_empty_store(self, store_name: str) -> None:
+        def _run(app: Any, ns: Any) -> None:
+            store = self._find_store(ns, store_name)
+            root = store.GetRootFolder()
+            # In the same call as the removal, so nothing can be filed there in between through this app
+            use = _delivery_use(ns, store) or _next_used_folder([(root, "")], None)
+            if use:
+                raise ValueError(use)
+            # What still refers to the file would keep it locked
+            self._header_cursor = None
+            self._move_targets.clear()
+            ns.RemoveStore(root)
+
+        self._worker.submit(_run, timeout=60.0)
+
+    def recycle_store_file(self, file_path: str) -> None:
+        recycle_file(file_path)
 
     def mail_is_in_folder(self, entry_id: str, store_id: str, folder: FolderStat) -> bool:
         def _run(app: Any, ns: Any) -> bool:

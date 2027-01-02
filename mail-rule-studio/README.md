@@ -42,6 +42,7 @@
    - Xóa thư mục rỗng trong các PST lưu trữ, chỉ khi bạn chọn và xác nhận. Mỗi thư mục được kiểm tra lại ngay trước khi xóa. Không xóa mail.
    - Tìm mail trùng trong một PST lưu trữ (giống Message-ID, tiêu đề và giờ gửi). Giữ lại một bản, chuyển bản thừa vào thư mục `_Cleanup` của chính file đó, có Undo. Không xóa mail.
    - Hộp thư, PST đang nhận mail, thư mục mặc định của Outlook và thư mục có trong cây rule chỉ được xem.
+   - Tìm các file PST rỗng đang mở trong Outlook. Khi bạn chọn và xác nhận, app kiểm tra lại, đóng file trong Outlook rồi chuyển vào Thùng rác (Recycle Bin).
 7. **Chế độ Sandbox Offline**: thử các tính năng mà không cần Outlook.
 
 ## Cách cài đặt & khởi chạy
