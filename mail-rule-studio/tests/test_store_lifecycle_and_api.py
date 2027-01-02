@@ -608,6 +608,114 @@ def test_mail_detail_viewer_and_auto_attach_pst(tmp_path: Path) -> None:
     assert res.json()["auto_attached"]["name"] == "Auto_2027_03"
 
 
+def test_outlook_move_before_save_and_copy_without_draft() -> None:
+    """Verify Move calls Move() before Save() and Copy uses SaveAs(olMSGUnicode)+OpenSharedItem (never Item.Copy())."""
+    from mail_rule_studio.connectors.outlook_com import OL_MSG_UNICODE, OutlookCOMConnector
+    from mail_rule_studio.core.models import ActionConfig, MailMessage
+
+    events: list[str] = []
+
+    class _FakeMail:
+        def __init__(self, eid: str) -> None:
+            self.EntryID = eid
+            self.UnRead = True
+            self.FlagStatus = 0
+            self.Categories = ""
+
+        def Save(self) -> None:
+            events.append(f"save:{self.EntryID}")
+
+        def Copy(self) -> "_FakeMail":
+            events.append("BAD_ITEM_COPY")
+            return _FakeMail("bad_draft_copy")
+
+        def SaveAs(self, path: str, fmt: int) -> None:
+            assert fmt == OL_MSG_UNICODE
+            events.append("save_as_msg_unicode")
+            Path(path).write_bytes(b"msg-bytes")
+
+        def Close(self, _mode: int) -> None:
+            events.append(f"close:{self.EntryID}")
+
+        def Move(self, _folder: object) -> "_FakeMail":
+            events.append(f"move:{self.EntryID}")
+            return _FakeMail(f"moved_{self.EntryID}")
+
+    class _FakeFolder:
+        def __init__(self, name: str) -> None:
+            self.Name = name
+            self.Folders = _FakeFolderList()
+
+    class _FakeFolderList:
+        def __init__(self) -> None:
+            self._items: list[_FakeFolder] = []
+
+        def Add(self, name: str) -> _FakeFolder:
+            f = _FakeFolder(name)
+            self._items.append(f)
+            return f
+
+        def __iter__(self):
+            return iter(self._items)
+
+    class _FakeStore:
+        def __init__(self) -> None:
+            self.DisplayName = "store-2026"
+            self.StoreID = "sid_pst"
+            self.FilePath = r"D:\outlook\store-2026.pst"
+            self._root = _FakeFolder("store-2026")
+
+        def GetRootFolder(self) -> _FakeFolder:
+            return self._root
+
+    pst = _FakeStore()
+
+    class _FakeNS:
+        def __init__(self) -> None:
+            self.Stores = [pst]
+
+        def GetItemFromID(self, eid: str, _sid: str = "") -> _FakeMail:
+            return _FakeMail(eid)
+
+        def OpenSharedItem(self, path: str) -> _FakeMail:
+            assert Path(path).exists()
+            events.append("open_shared_item")
+            return _FakeMail("shared_clean_item")
+
+    conn = OutlookCOMConnector()
+    fake_ns = _FakeNS()
+    conn._worker.submit = lambda fn, timeout=30.0: fn(object(), fake_ns)  # type: ignore[method-assign]
+
+    mail = MailMessage(entry_id="orig_1", store_id="sid_imap", subject="Test")
+
+    # 1. Normal Move + Flag: Move MUST happen BEFORE Save()!
+    events.clear()
+    new_eid, new_sid, _ = conn.move_mail(
+        mail,
+        target_store_name="store-2026",
+        target_folder_path="Team2/TAB",
+        actions=ActionConfig(move_to_folder=True, copy_instead=False, flag=True),
+    )
+    assert new_eid == "moved_orig_1"
+    assert new_sid == "sid_pst"
+    assert events == ["move:orig_1", "save:moved_orig_1"]
+
+    # 2. Copy Only + Flag: MUST use SaveAs(olMSGUnicode) + OpenSharedItem + Move (NEVER Item.Copy()!)
+    events.clear()
+    c_eid, c_sid, _ = conn.move_mail(
+        mail,
+        target_store_name="store-2026",
+        target_folder_path="Team2/TAB",
+        actions=ActionConfig(move_to_folder=True, copy_instead=True, flag=True),
+    )
+    assert c_eid == "moved_shared_clean_item"
+    assert c_sid == "sid_pst"
+    assert "BAD_ITEM_COPY" not in events
+    assert events[:3] == ["save_as_msg_unicode", "open_shared_item", "move:shared_clean_item"]
+    assert "save:moved_shared_clean_item" in events
+
+
+
 
 
 

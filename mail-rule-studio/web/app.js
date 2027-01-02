@@ -2284,13 +2284,25 @@
 
     const curActiveName = info.policy.active_store?.name || "";
     const curActivePath = info.policy.active_store?.path || "";
-    const pstCandidates = stores.filter((s) => s.status !== "error");
-    const storeOptions = pstCandidates.map((s) => {
+    const pstCandidates = stores.filter((s) => s.status !== "error" && s.store_type === "pst");
+    const ostCandidates = stores.filter((s) => s.status !== "error" && s.store_type !== "pst");
+
+    const buildOpt = (s) => {
       const selected = (curActivePath && s.file_path && s.file_path.toLowerCase() === curActivePath.toLowerCase())
         || (!curActivePath && s.name.toLowerCase() === curActiveName.toLowerCase());
       const loc = s.file_path ? ` — ${s.file_path}` : "";
       return `<option value="${esc(s.name)}||${esc(s.file_path || "")}" ${selected ? "selected" : ""}>${esc(s.name)} [${esc(s.store_type.toUpperCase())}]${esc(loc)}</option>`;
-    }).join("");
+    };
+
+    let storeOptions = "";
+    if (pstCandidates.length) {
+      storeOptions += `<optgroup label="Local PST Archive Files (Recommended)">${pstCandidates.map(buildOpt).join("")}</optgroup>`;
+    }
+    if (ostCandidates.length) {
+      storeOptions += `<optgroup label="Mail Account (.ost — Server Synced)">${ostCandidates.map(buildOpt).join("")}</optgroup>`;
+    }
+
+    const activeIsOst = ostCandidates.some((s) => s.is_active) && pstCandidates.length > 0;
 
     const warnPct = Math.round((info.policy.warn_ratio ?? 0.85) * 100);
     const inboxLimit = cfg.inbox_limit || 100;
@@ -2312,6 +2324,7 @@
             <label>Active Target Store (.pst receiving routed emails)
               <select id="setActiveStore">${storeOptions || `<option value="">-- No mounted store detected --</option>`}</select>
             </label>
+            ${activeIsOst ? `<div class="conflict-item warning" style="margin:0;">⚠ Currently targeting your IMAP/Exchange <code>.ost</code> account instead of a local <code>.pst</code> file. Select a <code>.pst</code> store above (e.g. <code>store-2026</code>) to archive locally.</div>` : ""}
             <div class="form-row-2">
               <label>Root Subfolder inside PST (optional, blank = PST root)
                 <input id="setRootSubfolder" type="text" value="${esc(info.policy.active_store?.root_subfolder || "")}" placeholder="e.g. Inbox (leave blank for PST root)" />

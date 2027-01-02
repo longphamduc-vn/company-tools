@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
 import sys
+import tempfile
 import threading
 from concurrent.futures import Future
 from pathlib import Path
@@ -31,10 +33,13 @@ from .base import MailConnector
 OL_FOLDER_INBOX = 6
 OL_STORE_UNICODE = 2
 OL_RULE_RECEIVE = 0
+OL_MSG_UNICODE = 9
 PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
 PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
 PR_SENDER_EMAIL_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F"
 PR_HASATTACH = "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B"
+PR_MESSAGE_FLAGS = "http://schemas.microsoft.com/mapi/proptag/0x0E070003"
+MSGFLAG_UNSENT = 0x00000008
 MRS_PREFIX = "[MRS:"
 
 
@@ -792,35 +797,78 @@ class OutlookCOMConnector(MailConnector):
     ) -> tuple[str, str, str]:
         full = normalize_folder_path(f"{root_subfolder}/{target_folder_path}" if root_subfolder else target_folder_path)
 
+        def _apply_post_actions(msg_item: Any) -> None:
+            changed = False
+            if actions.mark_read and getattr(msg_item, "UnRead", False):
+                msg_item.UnRead = False
+                changed = True
+            if actions.flag:
+                try:
+                    msg_item.FlagStatus = 2  # olFlagMarked
+                    changed = True
+                except Exception:
+                    pass
+            if actions.category:
+                existing = [c.strip() for c in str(getattr(msg_item, "Categories", "") or "").split(",") if c.strip()]
+                if actions.category not in existing:
+                    existing.append(actions.category)
+                    msg_item.Categories = ", ".join(existing)
+                    changed = True
+            if changed:
+                msg_item.Save()
+
+        def _copy_without_draft(ns: Any, src_item: Any, target_folder: Any) -> Any:
+            """Copy a received email cleanly without Outlook IMAP's [Draft] (MSGFLAG_UNSENT) bug.
+
+            Outlook's `MailItem.Copy()` inside an IMAP .ost folder creates an unsent draft copy.
+            Exporting to a temporary Unicode .msg (olMSGUnicode=9) and importing via OpenSharedItem
+            preserves Sent=True, Sender, ReceivedTime, HTMLBody, and attachments with zero [Draft] flag.
+            """
+            tmp_dir = tempfile.mkdtemp(prefix="mrs_copy_")
+            tmp_msg = os.path.join(tmp_dir, "copy.msg")
+            try:
+                src_item.SaveAs(tmp_msg, OL_MSG_UNICODE)
+                shared = ns.OpenSharedItem(tmp_msg)
+                try:
+                    return shared.Move(target_folder)
+                finally:
+                    try:
+                        shared.Close(1)  # olDiscard handle release
+                    except Exception:
+                        pass
+            except Exception:
+                # Fallback to Copy + Move + strip MSGFLAG_UNSENT bit if possible
+                copied = src_item.Copy()
+                moved = copied.Move(target_folder)
+                try:
+                    flags = int(moved.PropertyAccessor.GetProperty(PR_MESSAGE_FLAGS))
+                    if flags & MSGFLAG_UNSENT:
+                        moved.PropertyAccessor.SetProperty(PR_MESSAGE_FLAGS, flags & ~MSGFLAG_UNSENT)
+                        moved.Save()
+                except Exception:
+                    pass
+                return moved
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
         def _run(app: Any, ns: Any) -> tuple[str, str, str]:
             item = ns.GetItemFromID(mail.entry_id, mail.store_id) if mail.store_id else ns.GetItemFromID(mail.entry_id)
             target_store = self._find_store(ns, target_store_name)
             target_folder = self._find_folder(target_store.GetRootFolder(), full, create_missing=True)
 
-            working = item.Copy() if actions.copy_instead else item
-            changed = False
-            if actions.mark_read and getattr(working, "UnRead", False):
-                working.UnRead = False
-                changed = True
-            if actions.flag:
-                try:
-                    working.FlagStatus = 2  # olFlagMarked
-                    changed = True
-                except Exception:
-                    pass
-            if actions.category:
-                existing = [c.strip() for c in str(getattr(working, "Categories", "") or "").split(",") if c.strip()]
-                if actions.category not in existing:
-                    existing.append(actions.category)
-                    working.Categories = ", ".join(existing)
-                    changed = True
-            if changed:
-                working.Save()
-
-            if actions.move_to_folder or actions.copy_instead:
-                moved = working.Move(target_folder)
+            if actions.copy_instead:
+                moved = _copy_without_draft(ns, item, target_folder)
+                _apply_post_actions(moved)
                 return str(moved.EntryID), str(target_store.StoreID), full
-            return str(working.EntryID), mail.store_id, mail.folder_path
+
+            if actions.move_to_folder:
+                # ALWAYS Move BEFORE modifying/saving so Outlook IMAP never re-saves source as [Draft]
+                moved = item.Move(target_folder)
+                _apply_post_actions(moved)
+                return str(moved.EntryID), str(target_store.StoreID), full
+
+            _apply_post_actions(item)
+            return str(item.EntryID), mail.store_id, mail.folder_path
 
         return self._worker.submit(_run, timeout=30.0)
 
