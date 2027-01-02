@@ -927,3 +927,52 @@ def test_state_names_the_chosen_source_even_without_an_inbox(tmp_path: Path) -> 
     paths = ws.get_full_state()["file_paths"]
     assert (paths["source_store_name"], paths["source_folder_path"]) == (pst.name, "*")
     assert paths["source_file_path"] == pst.file_path
+
+
+def _same_name_stores() -> tuple[ComStore, ComStore, ComStore]:
+    def one(eid: str) -> list[dict[str, Any]]:
+        return [_row(eid, _utc(2025, 1, 1), _utc(2025, 1, 1))]
+
+    me = ComStore("me")
+    me.defaults[6] = ComFolder("Inbox", me.root, rows=one("main"))
+    first = ComStore("Outlook Data File", path="D:\\a\\Old.pst")
+    first.StoreID = "S:1"
+    ComFolder("Team", first.root, rows=one("old"))
+    second = ComStore("Outlook Data File", path="D:\\a\\New.pst")
+    second.StoreID = "S:2"
+    second.defaults[6] = ComFolder("Inbox", second.root, rows=one("new"))
+    return me, first, second
+
+
+def test_com_pst_files_with_the_same_name_are_told_apart_by_path() -> None:
+    conn, _ = _com(*_same_name_stores())
+    assert [m.entry_id for m in conn.fetch_mails("D:\\a\\Old.pst", "*")] == ["old"]
+    assert [m.entry_id for m in conn.fetch_mails("D:\\a\\New.pst", "Inbox")] == ["new"]
+    assert [e["store"] for e in conn.list_source_folders()] == ["me", "D:\\a\\New.pst"]
+    # Never another mailbox's mail without saying so
+    with pytest.raises(ValueError, match="2 Outlook data files are named"):
+        conn.fetch_mails("Outlook Data File", "Inbox")
+
+
+def test_com_unreadable_store_is_an_error_not_an_empty_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ComStore("P")
+    folder = ComFolder("A", store.root)
+
+    def broken() -> Any:
+        raise RuntimeError("table refused")
+
+    monkeypatch.setattr(folder, "GetTable", broken)
+    with pytest.raises(RuntimeError, match="could not be read"):
+        _com(store)[0].fetch_mails("P", "*")
+
+
+def test_source_chosen_by_path_survives_a_reload(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("Same A", path="D:\\a\\Old.pst")
+    cfg = ws.storage_config
+    cfg.source_folders = [SourceFolderConfig(store="D:\\a\\Old.pst", path="*")]
+    ws.save_storage(cfg)
+    for _ in range(2):
+        paths = ws.get_full_state(force_refresh_mails=True)["file_paths"]
+        assert (paths["source_store_name"], paths["source_folder_path"]) == ("D:\\a\\Old.pst", "*")
+        assert paths["source_file_path"] == "D:\\a\\Old.pst"

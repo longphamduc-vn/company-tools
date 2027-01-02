@@ -322,7 +322,7 @@ class WorkspaceManager:
                 not cfg.source_folders
                 or (
                     cfg.source_folders[0].store
-                    and cfg.source_folders[0].store.strip().lower() not in valid_store_names
+                    and cfg.source_folders[0].store.strip().lower() not in valid_store_names | valid_store_paths
                 )
             )
             if src_missing:
@@ -878,7 +878,9 @@ class WorkspaceManager:
             (sf for sf in source_folders if sf.get("store", "").lower() == src_store_name.lower()),
             None,
         )
-        src_store = next((s for s in raw_stores if s.name.lower() == src_store_name.lower()), None)
+        src_store = next(
+            (s for s in raw_stores if src_store_name.lower() in (s.name.lower(), s.file_path.lower())), None
+        )
         src_norm = normalize_folder_path(src_folder_path).lower()
         if matched_src is None and src_store is None:
             matched_src = source_folders[0] if source_folders else {}  # the reader falls back to it too

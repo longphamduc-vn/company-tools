@@ -76,6 +76,7 @@
     dragPayload: null,
     sortTree: localStorage.getItem("mrs_sort_tree") !== "0",
     yamlTree: [],
+    switchingSource: null,
     pendingDrop: null,
     pendingMoveRule: null,
     advRuleTargetFolder: null,
@@ -254,6 +255,7 @@
   const sourceFolderCache = new Map(); // store name -> its mail folders, or null while loading
 
   function currentSource() {
+    if (state.switchingSource) return state.switchingSource; // the choice being loaded
     const fp = state.full.file_paths || {};
     return { store: fp.source_store_name || "", path: fp.source_folder_path || "Inbox" };
   }
@@ -277,16 +279,24 @@
     const storeSel = document.getElementById("selQuickSourceInbox");
     const folderSel = document.getElementById("selSourceFolder");
     const cur = currentSource();
-    const names = (state.full.stores_info.stores || []).filter((s) => s.status !== "error").map((s) => s.name);
-    if (cur.store && !names.some((n) => n.toLowerCase() === cur.store.toLowerCase())) names.unshift(cur.store);
-    storeSel.disabled = folderSel.disabled = !names.length;
-    if (!names.length) {
+    const open = (state.full.stores_info.stores || []).filter((s) => s.status !== "error");
+    // Outlook gives many PST files the same name; those are chosen by file path
+    const choices = open.map((s) => {
+      const twin = s.file_path && open.some((o) => o !== s && o.name.toLowerCase() === s.name.toLowerCase());
+      return twin
+        ? { id: s.file_path, label: `${s.name} (${s.file_path.split(/[\\/]/).pop()})` }
+        : { id: s.name, label: s.name, path: s.file_path };
+    });
+    const isCur = (c) => [c.id, c.path].some((v) => v && v.toLowerCase() === cur.store.toLowerCase());
+    if (cur.store && !choices.some(isCur)) choices.unshift({ id: cur.store, label: cur.store });
+    storeSel.disabled = folderSel.disabled = !choices.length;
+    if (!choices.length) {
       storeSel.innerHTML = `<option value="">📬 Default Inbox</option>`;
       folderSel.innerHTML = "";
       return;
     }
-    storeSel.innerHTML = names.map((n) =>
-      `<option value="${esc(n)}" ${n.toLowerCase() === cur.store.toLowerCase() ? "selected" : ""}>📬 ${esc(n)}</option>`).join("");
+    storeSel.innerHTML = choices.map((c) =>
+      `<option value="${esc(c.id)}" ${isCur(c) ? "selected" : ""}>📬 ${esc(c.label)}</option>`).join("");
     const inbox = (state.full.source_folders || []).find((sf) => sf.store.toLowerCase() === cur.store.toLowerCase())?.path;
     const paths = [ALL_FOLDERS];
     for (const p of [inbox, cur.path, ...(sourceFolderCache.get(cur.store) || [])]) {
@@ -309,12 +319,26 @@
     }
   }
 
-  function switchSource(store, path) {
+  async function switchSource(store, path) {
+    const wanted = { store, path };
+    const list = document.getElementById("mailList");
     state.selectedMailIds.clear();
-    return mutateAndReload(
-      () => saveStorePolicy({ source_store: store, source_path: path }),
-      `Showing mail from '${store}' / ${sourceLabel(path)}`,
-    );
+    state.switchingSource = wanted;
+    renderSourcePickers();
+    list.setAttribute("aria-busy", "true");
+    await mutateAndReload(async () => {
+      try {
+        return await saveStorePolicy({ source_store: store, source_path: path });
+      } finally {
+        if (state.switchingSource === wanted) state.switchingSource = null;
+      }
+    });
+    if (state.switchingSource) return; // another choice was made meanwhile
+    list.removeAttribute("aria-busy");
+    renderSourcePickers();
+    const problem = (state.full.warnings || []).find((w) => w.startsWith("Connector read warning"));
+    if (problem) toast(problem, "error");
+    else toast(`${(state.full.mails || []).length} email(s) from ${store} / ${sourceLabel(path)}`, "success");
   }
 
   function renderTopbar() {

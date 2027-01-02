@@ -42,6 +42,10 @@ OL_FOLDER_INBOX = 6
 OL_FOLDER_SENT = 5
 SENT_FOLDER_NAMES = ("sent items", "sent", "sent mail", "thư đã gửi", "mục đã gửi")
 READ_FOLDERS_BATCH = 5
+
+
+class SameNameStoresError(ValueError):
+    """Several open data files have the requested name, so only a file path can tell them apart."""
 PR_DISPLAY_NAME = "http://schemas.microsoft.com/mapi/proptag/0x3001001F"
 OL_STORE_UNICODE = 2
 OL_MSG_UNICODE = 9
@@ -270,7 +274,9 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
         named = [store for store in ns.Stores if str(store.DisplayName).strip().lower() == target]
         if len(named) > 1:
             # Outlook calls every new PST "Outlook Data File"; guessing could file mail into the wrong one
-            raise ValueError(f"{len(named)} Outlook data files are named '{store_name}'. Rename one of them in Outlook.")
+            raise SameNameStoresError(
+                f"{len(named)} Outlook data files are named '{store_name}'. Rename one of them in Outlook."
+            )
         if named:
             return named[0]
         for store in ns.Stores:
@@ -423,6 +429,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
             default_entries: list[dict[str, str]] = []
             other_entries: list[dict[str, str]] = []
+            names = [str(store.DisplayName).strip().lower() for store in ns.Stores]
 
             for store in ns.Stores:
                 sname = str(store.DisplayName)
@@ -452,7 +459,8 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                     file_path = ""
 
                 entry = {
-                    "store": sname,
+                    # Only the file path tells data files with the same name apart
+                    "store": file_path if file_path and names.count(sname.strip().lower()) > 1 else sname,
                     "path": inbox_name,
                     "file_path": file_path,
                     "label": f"{sname} / {inbox_name}" + (" (Default)" if is_default else ""),
@@ -611,15 +619,43 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
             loaded.update(self._worker.submit(_run, timeout=60.0))
         return loaded
 
+    def _read_folder(self, folder: Any, sname: str, sid: str, path: str, limit: int) -> list[MailMessage]:
+        # Fast path: MAPI GetTable() + GetArray() (returns in ~0.1-0.3s, never hangs on Exchange/IMAP!)
+        try:
+            return self._fetch_folder_via_table(folder, sname, sid, path, limit=limit)
+        except Exception:
+            pass
+
+        # Fallback path: classic Items iteration
+        items = folder.Items
+        try:
+            items.Sort("[ReceivedTime]", True)
+        except Exception:
+            pass
+
+        results: list[MailMessage] = []
+        count = min(int(items.Count), limit)
+        for idx in range(1, count + 1):
+            try:
+                mail = self._mail_item_to_model(items.Item(idx), sname, sid, path)
+                if mail is not None:
+                    results.append(mail)
+            except Exception:
+                continue
+        return results
+
     def _fetch_all_folders(self, store_name: str, limit: int) -> list[MailMessage]:
         """Newest mails of a whole store. Sent mail is left out: its sender is always the user."""
         paths = self.list_mail_folders(store_name)
         found: list[MailMessage] = []
+        read = 0
+        errors: list[str] = []
         # Small batches keep the single COM thread responsive for other requests
         for start in range(0, len(paths), READ_FOLDERS_BATCH):
             batch = paths[start : start + READ_FOLDERS_BATCH]
 
             def _run(app: Any, ns: Any, batch: list[str] = batch) -> list[MailMessage]:
+                nonlocal read
                 store = self._find_store(ns, store_name)
                 sid, sname = str(store.StoreID), str(store.DisplayName)
                 try:
@@ -634,14 +670,17 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                         folder, real_path = _resolve_folder(store, path)
                         if sent_id and str(getattr(folder, "EntryID", "")) == sent_id:
                             continue
-                        out.extend(self._fetch_folder_via_table(folder, sname, sid, real_path, limit=limit))
-                    except Exception:
-                        continue  # one unreadable folder must not hide the others
+                        out.extend(self._read_folder(folder, sname, sid, real_path, limit))
+                        read += 1
+                    except Exception as exc:
+                        errors.append(f"{path}: {exc}")  # one unreadable folder must not hide the others
                 return out
 
             found.extend(self._worker.submit(_run, timeout=60.0))
             found.sort(key=lambda m: m.received_at, reverse=True)
             del found[limit:]
+        if errors and not read:
+            raise RuntimeError(f"The folders of '{store_name}' could not be read. {errors[0]}")
         return found
 
     def fetch_mails(
@@ -662,6 +701,8 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
             if source_store:
                 try:
                     store = self._find_store(ns, source_store)
+                except SameNameStoresError:
+                    raise
                 except ValueError:
                     if not fallback_to_default_inbox:
                         return []
@@ -679,29 +720,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
             sname = str(store.DisplayName)
             sid = str(store.StoreID)
 
-            # Fast path: MAPI GetTable() + GetArray() (returns in ~0.1-0.3s, never hangs on Exchange/IMAP!)
-            try:
-                return self._fetch_folder_via_table(folder, sname, sid, resolved_path, limit=limit)
-            except Exception:
-                pass
-
-            # Fallback path: classic Items iteration
-            items = folder.Items
-            try:
-                items.Sort("[ReceivedTime]", True)
-            except Exception:
-                pass
-
-            results: list[MailMessage] = []
-            count = min(int(items.Count), limit)
-            for idx in range(1, count + 1):
-                try:
-                    mail = self._mail_item_to_model(items.Item(idx), sname, sid, resolved_path)
-                    if mail is not None:
-                        results.append(mail)
-                except Exception:
-                    continue
-            return results
+            return self._read_folder(folder, sname, sid, resolved_path, limit)
 
         return self._worker.submit(_run, timeout=30.0)
 
