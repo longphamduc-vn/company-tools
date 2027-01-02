@@ -38,8 +38,7 @@
         Apply to Outlook <span id="applyOutlookBadge" class="btn-count hidden"></span>
       </button>
       <button id="btnSplitByYear" class="btn btn-secondary" title="Move old mail into one PST per year, based on the date it was sent">📅 Split by Year</button>
-      <button id="btnDryRun" class="btn btn-secondary">🧪 Dry-Run</button>
-      <button id="btnRunRules" class="btn btn-secondary" title="This app moves the matching Inbox mail itself, once, now. It does not use Outlook rules. You can undo it in History.">▶ Run Rules in App</button>
+      <button id="btnDryRun" class="btn btn-secondary" title="See which Inbox emails match your rules. Nothing is moved.">🧪 Match Preview</button>
       <button id="btnOpenStoreModal" class="btn btn-secondary">🔄 Stores &amp; Rescue</button>
       <button id="btnOpenYamlModal" class="btn btn-secondary">⇄ YAML &amp; Share</button>
       <button id="btnOpenSettingsModal" class="btn btn-secondary" title="Workspace, Outlook Inbox, and PST storage settings">⚙ Settings</button>
@@ -115,12 +114,12 @@
       </div>
     </section>
 
-    <!-- COLUMN 3: INSPECTOR / EMAIL READER / DRY-RUN / HISTORY -->
+    <!-- COLUMN 3: INSPECTOR / EMAIL READER / MATCH PREVIEW / HISTORY -->
     <section class="panel panel-inspector">
       <div class="tabs-bar">
         <button class="tab-btn active" data-tab="inspector">Inspector</button>
         <button class="tab-btn" data-tab="email">✉ Email</button>
-        <button class="tab-btn" data-tab="dryrun">Dry-Run <span id="tabDryRunCount" class="tab-pill">0</span></button>
+        <button class="tab-btn" data-tab="dryrun">Preview <span id="tabDryRunCount" class="tab-pill">0</span></button>
         <button class="tab-btn" data-tab="history">History</button>
       </div>
 
@@ -144,7 +143,7 @@
         </div>
       </div>
 
-      <!-- TAB 3: DRY-RUN & CONFLICTS -->
+      <!-- TAB 3: MATCH PREVIEW & CONFLICTS -->
       <div id="tab-dryrun" class="tab-content">
         <div id="dryRunContainer" class="inspector-body"></div>
       </div>
@@ -252,16 +251,8 @@
           <label>Subject contains
             <input id="advSubject" type="text" placeholder="e.g. [Part 1]" />
           </label>
-          <label>Subject Regex
-            <input id="advRegex" type="text" placeholder="e.g. \[(WARN|ALARM)\]" aria-describedby="capNoteRegex" />
-            <span id="capNoteRegex" class="cap-note"></span>
-          </label>
           <label>Recipient To / CC contains
             <input id="advToCc" type="text" placeholder="e.g. team1@company.com or {{ME}}" />
-          </label>
-          <label>Attachment extensions (comma-separated)
-            <input id="advAttachExt" type="text" placeholder="e.g. .pdf, .xlsx" aria-describedby="capNoteAttachExt" />
-            <span id="capNoteAttachExt" class="cap-note"></span>
           </label>
           <label>Exception — Ignore if subject contains (Except)
             <input id="advExceptSubject" type="text" placeholder="e.g. [Draft]" />
@@ -275,7 +266,7 @@
     </div>
   </div>
 
-  <!-- MODAL 5: MOVE RULE & RETROACTIVE MAIL MIGRATION -->
+  <!-- MODAL 5: MOVE RULE -->
   <div id="moveRuleModal" class="modal-backdrop hidden">
     <div class="modal modal-md">
       <div class="modal-header">
@@ -292,26 +283,14 @@
           </label>
         </div>
 
-        <div id="moveRuleChoices" class="option-list" style="margin-bottom:12px;"></div>
-
-        <div id="moveMigrationFilters" class="card" style="margin-bottom:12px;">
-          <div class="card-title"><span>Historical Mail Filter (Live Dry-Run)</span></div>
-          <div class="form-row-2">
-            <label style="font-size:12px;font-weight:600;">Only move emails received since (blank = all)
-              <input id="inpMoveSinceDate" type="date" style="margin-top:4px;width:100%;padding:6px 8px;border:1px solid var(--border-strong);border-radius:6px;" />
-            </label>
-            <label class="checkbox-row" style="align-self:end;padding-bottom:6px;">
-              <input id="chkMoveIncludeInbox" type="checkbox" />
-              Also move matching emails currently in Inbox
-            </label>
-          </div>
-        </div>
-
-        <div id="moveMailPreviewBox" class="card"></div>
+        <p class="muted" style="font-size:12px;margin:0;">
+          Only the rule moves. Emails already filed stay where they are. Click <strong>Apply to Outlook</strong>
+          afterwards, so new mail goes to the new folder.
+        </p>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary" data-close="moveRuleModal">Cancel</button>
-        <button id="btnConfirmMoveRule" class="btn btn-primary">Confirm Move</button>
+        <button id="btnConfirmMoveRule" class="btn btn-primary">Move Rule</button>
       </div>
     </div>
   </div>

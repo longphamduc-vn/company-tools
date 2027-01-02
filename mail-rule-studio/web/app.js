@@ -81,7 +81,7 @@
     attachIssue: null,
     undoing: new Set(), // run ids with an undo request in progress
     outlook: {
-      status: null, statusError: "", capabilities: null,
+      status: null, statusError: "",
       phase: "idle", // idle | previewing | ready | applying | result | error
       preview: null, previewSeq: 0, result: null, error: "", notice: "",
       run: { phase: "idle" }, // idle | confirm | running | done
@@ -725,7 +725,7 @@
         await openDropRuleBuilder(payload.mailIds, path);
       } else if (payload.type === "rule") {
         if (payload.sourcePath.toLowerCase() === path.toLowerCase()) return;
-        await openMoveRuleModal(payload.sourcePath, payload.ruleId, path);
+        openMoveRuleModal(payload.sourcePath, payload.ruleId, path);
       } else if (payload.type === "folder") {
         if (payload.folderPath.toLowerCase() === path.toLowerCase()) return;
         await mutateAndReload(() => api("/api/tree/folder/move", {
@@ -792,7 +792,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Column 3: Inspector, Dry-Run, History
+  // Column 3: Inspector, Match Preview, History
   // -------------------------------------------------------------------------
   function renderInspector() {
     const emptyEl = document.getElementById("inspectorEmpty");
@@ -827,7 +827,7 @@
         );
       }
       if (folderPlan.runner_only_count > 0) {
-        parts.push(`${folderPlan.runner_only_count} only run in this app`);
+        parts.push(`${folderPlan.runner_only_count} not supported by Outlook`);
       }
       compileSummaryText = `Matches ANY condition below · Becomes: ${parts.join(" + ")}`;
     }
@@ -840,7 +840,7 @@
           const c = compatMap.get(`${path}::${r.id}`);
           const compatBadge = c && c.compatible
             ? `<span class="badge badge-ok" title="${esc(c.reason)}">✓ Works in Outlook</span>`
-            : `<span class="badge badge-muted" title="${esc(c ? c.reason : "")}">⊘ App only</span>`;
+            : `<span class="badge badge-muted" title="${esc(c ? c.reason : "")}">⊘ Not supported by Outlook</span>`;
           return `
             <div class="rule-detail-item">
               <div style="min-width:0;">
@@ -851,7 +851,7 @@
                 </div>
               </div>
               <div style="display:flex;gap:5px;flex-shrink:0;">
-                <button class="btn btn-xs btn-secondary" data-move-rule="${esc(r.id)}" title="Move to another folder (with optional historical mail migration)">⇄ Move</button>
+                <button class="btn btn-xs btn-secondary" data-move-rule="${esc(r.id)}" title="Move this rule to another folder">⇄ Move</button>
                 <button class="btn btn-xs btn-secondary" data-del-rule="${esc(r.id)}">Remove</button>
               </div>
             </div>
@@ -902,7 +902,7 @@
           </label>
         </div>
         <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:9px;">
-          <label class="checkbox-row"><input id="chkActMarkRead" type="checkbox" ${node.actions.mark_read ? "checked" : ""} /> Mark as read</label>
+          ${node.actions.mark_read ? `<label class="checkbox-row" title="Outlook does not let programs create rules that mark mail as read. Untick this and save, so the rules of this folder can be applied."><input id="chkActMarkRead" type="checkbox" checked /> Mark as read (⊘ not supported by Outlook)</label>` : ""}
           <label class="checkbox-row"><input id="chkActFlag" type="checkbox" ${node.actions.flag ? "checked" : ""} /> Flag</label>
           <label class="checkbox-row"><input id="chkActCopy" type="checkbox" ${node.actions.copy_instead ? "checked" : ""} /> Copy only</label>
         </div>
@@ -968,7 +968,7 @@
           actions: {
             move_to_folder: true,
             copy_instead: document.getElementById("chkActCopy").checked,
-            mark_read: document.getElementById("chkActMarkRead").checked,
+            mark_read: Boolean(document.getElementById("chkActMarkRead")?.checked),
             flag: document.getElementById("chkActFlag").checked,
             category: catVal || null,
             stop_processing: true,
@@ -1001,9 +1001,29 @@
       ? conflicts.map((c) => `<div class="conflict-item ${esc(c.severity)}"><strong>${esc(c.kind)}:</strong> ${esc(c.message)}</div>`).join("")
       : `<div class="badge badge-ok">✓ No duplicate or shadowed rules detected</div>`;
 
+    const unsupported = state.full.native_plan?.runner_only_rules || [];
+    const unsupportedKeys = new Set(unsupported.map((u) => `${u.folder_path}::${u.rule_id}`));
+    const unsupportedHtml = unsupported.length
+      ? `
+      <div class="card">
+        <div class="card-title"><span>Rules Outlook cannot run</span><span class="badge badge-warn">${unsupported.length}</span></div>
+        <div class="muted" style="font-size:12px;margin-bottom:6px;">These rules stay in your YAML but do nothing until you replace them. Open the folder, remove the rule and add one that Outlook supports.</div>
+        <table class="data-table">
+          <thead><tr><th scope="col">Rule</th><th scope="col">Reason</th></tr></thead>
+          <tbody>${unsupported.map((u) => `
+            <tr>
+              <td class="wrap-anywhere"><button class="btn btn-xs btn-secondary" data-open-folder="${esc(u.folder_path)}">📁 ${esc(u.folder_path)}</button><br/>${esc(u.rule_label)}</td>
+              <td>${esc(u.reason)}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>
+      </div>`
+      : "";
+
     const rowsHtml = (dr.items || []).map((it) => {
+      const skipped = it.matched && unsupportedKeys.has(`${it.primary_hit.folder_path}::${it.primary_hit.rule_id}`);
       const dest = it.matched
-        ? `<strong>${esc(it.primary_hit.target_folder_path)}</strong><br/><span class="muted">${esc(it.primary_hit.rule_label)}</span>`
+        ? `<strong>${esc(it.primary_hit.target_folder_path)}</strong><br/><span class="muted">${esc(it.primary_hit.rule_label)}</span>${skipped ? `<br/><span class="badge badge-muted">⊘ Outlook cannot run this rule</span>` : ""}`
         : `<span class="muted">— Keep in Inbox</span>`;
       return `
         <tr>
@@ -1025,26 +1045,34 @@
         <div class="card-title"><span>Conflicts &amp; Warnings</span></div>
         ${conflictsHtml}
       </div>
-
+      ${unsupportedHtml}
       <div class="card">
         <div class="card-title">
-          <span>Dry-Run Details (Target Store: ${esc(dr.active_store)})</span>
-          <button id="btnRunFromDryTab" class="btn btn-xs btn-secondary" title="This app moves the matching Inbox mail itself, once, now. You can undo it in History.">▶ Run in App (${dr.matched_count})</button>
+          <span>Match Preview (Target Store: ${esc(dr.active_store)})</span>
         </div>
+        <div class="muted" style="font-size:12px;margin-bottom:6px;">Nothing is moved here. Outlook files new mail after you click <strong>Apply to Outlook</strong>.</div>
         <table class="data-table">
           <thead><tr><th>Email</th><th>Destination</th></tr></thead>
           <tbody>${rowsHtml || `<tr><td colspan="2" class="muted">No emails found.</td></tr>`}</tbody>
         </table>
       </div>
     `;
-    document.getElementById("btnRunFromDryTab").onclick = executeRulesNow;
+    el.querySelectorAll("[data-open-folder]").forEach((btn) => {
+      btn.onclick = () => {
+        state.selectedFolderPath = btn.dataset.openFolder;
+        expandAncestors(btn.dataset.openFolder);
+        renderTree();
+        renderInspector();
+        switchRightTab("inspector");
+      };
+    });
   }
 
   function renderHistoryTab() {
     const el = document.getElementById("historyContainer");
     const runs = state.full.recent_runs || [];
     if (!runs.length) {
-      el.innerHTML = `<div class="empty-state"><div class="empty-icon">📜</div><p>No execution history yet. Click <strong>▶ Run Rules in App</strong>, split mail by year or migrate historical mail to record an undoable run here.</p></div>`;
+      el.innerHTML = `<div class="empty-state"><div class="empty-icon">📜</div><p>No history yet. Mail moved by <strong>📅 Split by Year</strong> appears here and can be undone.</p></div>`;
       return;
     }
 
@@ -1333,38 +1361,6 @@
   // -------------------------------------------------------------------------
   // Execution & Undo
   // -------------------------------------------------------------------------
-  async function executeRulesNow() {
-    try {
-      const preview = await api("/api/execute/dry-run", { method: "POST", body: JSON.stringify({}) });
-      const dr = preview.dry_run;
-      if (!dr.matched_count) {
-        toast("No matching emails to move.", "info");
-        return;
-      }
-      const folders = Object.entries(dr.folder_counts).slice(0, 10).map(([f, n]) => `  • ${f}: ${n}`).join("\n");
-      const notes = (preview.warnings || []).map((x) => `\n⚠ ${x}`).join("");
-      if (!confirm(
-        `This app will move the mail itself (Outlook rules are not used).\n\nRun rules on ${dr.matched_count} of ${dr.total_mails} email(s) into '${dr.active_store}'?\n\n${folders}${notes}`
-      )) return;
-      const res = await api("/api/execute/run", { method: "POST", body: JSON.stringify({}) });
-      const s = res.summary;
-      await loadAll(true);
-      if (s.total_moved > 0) {
-        toast(
-          `Routed ${s.total_moved} email(s) into store '${s.active_store}'.`,
-          s.total_errors ? "warning" : "success",
-          { label: "↩ Undo", onClick: () => undoRun(s.run_id) }
-        );
-      } else if (s.total_errors) {
-        toast(`No email was moved: ${s.errors[0]}`, "error");
-      } else {
-        toast("Nothing new to move or copy.", "info");
-      }
-    } catch (err) {
-      toast(`Execution failed: ${err.message}`, "error");
-    }
-  }
-
   function setUndoing(runId, busy) {
     if (busy) state.undoing.add(runId);
     else state.undoing.delete(runId);
@@ -1641,7 +1637,6 @@
             new_store_path: document.getElementById("inpRotatePath").value.trim(),
             reason,
             mark_old_corrupted: reason === "corrupted_failover",
-            rebuild_native_rules: false,
           }),
         });
         await loadAll(true);
@@ -2013,7 +2008,7 @@
   // -------------------------------------------------------------------------
   // Move Rule & Retroactive Mail Migration Modal
   // -------------------------------------------------------------------------
-  async function openMoveRuleModal(sourcePath, ruleId, initialTargetPath = "") {
+  function openMoveRuleModal(sourcePath, ruleId, initialTargetPath = "") {
     const flat = flattenTree(state.full.effective_doc.tree).filter(
       (x) => x.path.toLowerCase() !== sourcePath.toLowerCase()
     );
@@ -2026,156 +2021,37 @@
       sourcePath,
       ruleId,
       targetPath,
-      migrateExisting: false,
-      preview: null,
     };
 
     const sel = document.getElementById("selMoveRuleTarget");
     sel.innerHTML = flat.map((x) =>
       `<option value="${esc(x.path)}" ${x.path.toLowerCase() === targetPath.toLowerCase() ? "selected" : ""}>${esc(x.path)}</option>`
     ).join("");
-    document.getElementById("inpMoveSinceDate").value = "";
-    document.getElementById("chkMoveIncludeInbox").checked = false;
-
-    openModal("moveRuleModal");
-    await refreshMoveRulePreview();
-  }
-
-  async function refreshMoveRulePreview() {
-    const pm = state.pendingMoveRule;
-    if (!pm) return;
-    pm.targetPath = document.getElementById("selMoveRuleTarget").value;
-    const sinceDate = document.getElementById("inpMoveSinceDate").value.trim() || null;
-    const includeInbox = document.getElementById("chkMoveIncludeInbox").checked;
-
-    try {
-      const prev = await api("/api/tree/rule/move/preview", {
-        method: "POST",
-        body: JSON.stringify({
-          source_path: pm.sourcePath,
-          rule_id: pm.ruleId,
-          target_path: pm.targetPath,
-          since_date: sinceDate,
-          include_inbox: includeInbox,
-        }),
-      });
-      pm.preview = prev;
-      if (pm._initialized !== true) {
-        pm.migrateExisting = prev.total_match_count > 0;
-        pm._initialized = true;
-      }
-      renderMoveRuleModalContent();
-    } catch (err) {
-      toast(`Move preview failed: ${err.message}`, "error");
-    }
-  }
-
-  function renderMoveRuleModalContent() {
-    const pm = state.pendingMoveRule;
-    const prev = pm?.preview;
-    if (!prev) return;
-
+    const rule = findTreeNode(state.full.effective_doc.tree, sourcePath)?.rules.find((r) => r.id === ruleId);
     document.getElementById("moveRuleSubtitle").textContent =
-      `Rule '${prev.rule_label}' · '${prev.source_path}' → '${prev.target_path}' (Active Store: ${prev.active_store})`;
-
-    const choicesEl = document.getElementById("moveRuleChoices");
-    choicesEl.innerHTML = `
-      <div class="option-card ${!pm.migrateExisting ? "selected" : ""}" id="optMoveRuleOnly">
-        <input type="radio" name="moveRuleMode" ${!pm.migrateExisting ? "checked" : ""} style="margin-top:3px;" />
-        <div>
-          <div class="option-title">Apply to future emails only (keep existing mail)</div>
-          <div class="option-sub">Ideal when someone changes teams — keeps historical emails inside <code>${esc(prev.old_store_folder)}</code>.</div>
-        </div>
-      </div>
-      <div class="option-card ${pm.migrateExisting ? "selected" : ""}" id="optMoveRuleAndMails">
-        <input type="radio" name="moveRuleMode" ${pm.migrateExisting ? "checked" : ""} style="margin-top:3px;" />
-        <div>
-          <div class="option-title">
-            Move rule AND migrate ${prev.total_match_count} existing email(s) to '${esc(prev.target_path)}'
-            <span class="badge badge-primary">${prev.old_folder_match_count} in PST${prev.include_inbox ? ` + ${prev.inbox_match_count} in Inbox` : ""}</span>
-          </div>
-          <div class="option-sub">Moves matching emails on Active Store <code>${esc(prev.active_store)}</code> with full 1-click Undo. Older archive PSTs remain untouched.</div>
-        </div>
-      </div>
-    `;
-
-    document.getElementById("optMoveRuleOnly").onclick = () => {
-      pm.migrateExisting = false;
-      renderMoveRuleModalContent();
-    };
-    document.getElementById("optMoveRuleAndMails").onclick = () => {
-      pm.migrateExisting = true;
-      renderMoveRuleModalContent();
-    };
-
-    const filtersEl = document.getElementById("moveMigrationFilters");
-    filtersEl.style.opacity = pm.migrateExisting ? "1" : "0.55";
-
-    const previewBox = document.getElementById("moveMailPreviewBox");
-    if (!prev.sample_mails.length) {
-      previewBox.innerHTML = `
-        <div class="card-title"><span>Matched Historical Emails</span><span class="badge badge-muted">0</span></div>
-        <div class="muted" style="font-size:12px;">No existing emails matching '${esc(prev.rule_label)}' found in <code>${esc(prev.active_store)} \\ ${esc(prev.old_store_folder)}</code>${prev.since_date ? ` (since ${esc(prev.since_date)})` : ""}.</div>
-      `;
-    } else {
-      previewBox.innerHTML = `
-        <div class="card-title">
-          <span>Emails to Migrate</span>
-          <span class="badge badge-ok">${prev.total_match_count} email(s)</span>
-        </div>
-        <table class="data-table">
-          <thead><tr><th>Subject &amp; Sender</th><th>Current Location</th><th>Received</th></tr></thead>
-          <tbody>
-            ${prev.sample_mails.slice(0, 12).map((m) => `
-              <tr>
-                <td><strong>${esc(m.subject)}</strong><br/><span class="muted">${esc(m.sender_email)}</span></td>
-                <td><code>${esc(m.source_location)}</code></td>
-                <td class="muted">${esc(m.received_at)}</td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
-      `;
-    }
-
-    const confirmBtn = document.getElementById("btnConfirmMoveRule");
-    confirmBtn.textContent = pm.migrateExisting && prev.total_match_count > 0
-      ? `Move Rule & Migrate ${prev.total_match_count} Email(s)`
-      : "Move Rule (Future Only)";
+      `${rule ? `Rule '${ruleChipLabel(rule)}'` : "Rule"} in '${sourcePath}'`;
+    openModal("moveRuleModal");
   }
 
   async function confirmMoveRule() {
     const pm = state.pendingMoveRule;
     if (!pm) return;
-    const sinceDate = document.getElementById("inpMoveSinceDate").value.trim() || null;
-    const includeInbox = document.getElementById("chkMoveIncludeInbox").checked;
+    pm.targetPath = document.getElementById("selMoveRuleTarget").value;
     closeModal("moveRuleModal");
 
     try {
-      const res = await api("/api/tree/rule/move", {
+      await api("/api/tree/rule/move", {
         method: "POST",
         body: JSON.stringify({
           source_path: pm.sourcePath,
           rule_id: pm.ruleId,
           target_path: pm.targetPath,
-          migrate_existing: pm.migrateExisting,
-          since_date: sinceDate,
-          include_inbox: includeInbox,
         }),
       });
       state.selectedFolderPath = pm.targetPath;
       expandAncestors(pm.targetPath);
       await loadAll(true);
-      const mig = res.migration_summary;
-      if (mig && mig.total_moved > 0) {
-        toast(
-          `Moved rule to '${pm.targetPath}' and migrated ${mig.total_moved} email(s).`,
-          mig.total_errors ? "warning" : "success",
-          { label: "↩ Undo Migration", onClick: () => undoRun(mig.run_id) }
-        );
-      } else {
-        toast(`Moved rule to '${pm.targetPath}' (applies to new emails).`, "success");
-      }
+      toast(`Moved rule to '${pm.targetPath}'. Click Apply to Outlook to use it for new mail.`, "success");
     } catch (err) {
       toast(`Failed to move rule: ${err.message}`, "error");
     }
@@ -2417,10 +2293,9 @@
   function openAdvancedRuleModal(folderPath) {
     state.advRuleTargetFolder = folderPath;
     document.getElementById("advRuleFolderLabel").textContent = `Add to _rule of '${folderPath}'`;
-    ["advLabel", "advFrom", "advSubject", "advRegex", "advToCc", "advAttachExt", "advExceptSubject"].forEach(
+    ["advLabel", "advFrom", "advSubject", "advToCc", "advExceptSubject"].forEach(
       (id) => (document.getElementById(id).value = "")
     );
-    renderCapabilityNotes();
     openModal("advancedRuleModal");
   }
 
@@ -2431,9 +2306,7 @@
     const label = document.getElementById("advLabel").value.trim();
     const fromVal = document.getElementById("advFrom").value.trim();
     const subjVal = document.getElementById("advSubject").value.trim();
-    const regexVal = document.getElementById("advRegex").value.trim();
     const toCcVal = document.getElementById("advToCc").value.trim();
-    const attachVal = document.getElementById("advAttachExt").value.trim();
     const excVal = document.getElementById("advExceptSubject").value.trim();
 
     if (label) ruleObj.label = label;
@@ -2442,9 +2315,7 @@
       else ruleObj.from = fromVal;
     }
     if (subjVal) ruleObj.subject = subjVal;
-    if (regexVal) ruleObj.regex = regexVal;
     if (toCcVal) ruleObj.to_cc = toCcVal;
-    if (attachVal) ruleObj.attachment_ext = attachVal.split(",").map((s) => s.trim()).filter(Boolean);
     if (excVal) ruleObj.except = [{ subject: excVal }];
 
     if (!Object.keys(ruleObj).filter((k) => k !== "label" && k !== "except").length) {
@@ -2680,7 +2551,7 @@
     return `
       <div class="card">
         <div class="card-title"><span>Not supported by Outlook (${items.length})</span></div>
-        <div class="muted" style="font-size:12px;margin-bottom:6px;">These conditions are left out. Use Run Rules in App for them.</div>
+        <div class="muted" style="font-size:12px;margin-bottom:6px;">These rules are left out. Replace them with conditions that Outlook supports; nothing is deleted from your YAML.</div>
         <table class="data-table">
           <thead><tr><th scope="col">Rule</th><th scope="col">Reason</th></tr></thead>
           <tbody>${items.map((u) => `
@@ -2851,30 +2722,6 @@
     }
     renderRunNow();
     await loadAll(true, true);
-  }
-
-  async function renderCapabilityNotes() {
-    const fields = [
-      { id: "capNoteRegex", match: /regex|regular/i },
-      { id: "capNoteAttachExt", match: /attachment.*(ext|type|name)|(ext|type|name).*attachment/i },
-    ];
-    const paint = () => {
-      const missing = state.outlook.capabilities?.not_supported;
-      for (const f of fields) {
-        const hit = (missing || []).find((x) => f.match.test(x.name || ""));
-        document.getElementById(f.id).textContent = hit
-          ? `⊘ Outlook cannot run this: ${hit.reason} Only Run Rules in App uses it.`
-          : (missing ? "" : "⊘ Not available in Outlook rules. Only Run Rules in App uses it.");
-      }
-    };
-    paint();
-    if (state.outlook.capabilities) return;
-    try {
-      state.outlook.capabilities = await api("/api/outlook-rules/capabilities");
-      paint();
-    } catch {
-      // The built-in text above stays
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -3543,7 +3390,7 @@
   // -------------------------------------------------------------------------
   // Rules, scans and PST problems belong to one connector and mean nothing for the other
   function resetConnectorState() {
-    Object.assign(state.outlook, { status: null, capabilities: null, preview: null, phase: "idle", run: { phase: "idle" } });
+    Object.assign(state.outlook, { status: null, preview: null, phase: "idle", run: { phase: "idle" } });
     state.attachIssue = null;
     if (state.year.job?.kind !== "move") {
       state.year = newYearState();
@@ -3723,7 +3570,6 @@
       loadAll(true);
     };
     document.getElementById("btnConflictPill").onclick = () => switchRightTab("dryrun");
-    document.getElementById("btnRunRules").onclick = executeRulesNow;
     document.getElementById("btnApplyOutlook").onclick = openOutlookRulesModal;
     document.getElementById("btnOutlookApply").onclick = applyOutlookRules;
     document.getElementById("btnOutlookRepreview").onclick = () => {
@@ -3845,9 +3691,6 @@
     document.getElementById("btnConfirmDropRule").onclick = confirmDropRule;
     document.getElementById("btnSaveAdvRule").onclick = saveAdvancedRule;
     document.getElementById("btnConfirmMoveRule").onclick = confirmMoveRule;
-    document.getElementById("selMoveRuleTarget").onchange = refreshMoveRulePreview;
-    document.getElementById("inpMoveSinceDate").onchange = refreshMoveRulePreview;
-    document.getElementById("chkMoveIncludeInbox").onchange = refreshMoveRulePreview;
   }
 
   state.year = newYearState();

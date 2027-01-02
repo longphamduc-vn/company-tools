@@ -15,7 +15,6 @@ from ..connectors.sandbox import SandboxConnector
 from ..core.models import (
     ActionConfig,
     MailMessage,
-    RescuedOutlookRule,
     SourceFolderConfig,
     StoreRef,
     TeamSource,
@@ -82,21 +81,10 @@ class DeleteRuleReq(BaseModel):
     rule_id: str
 
 
-class MoveRulePreviewReq(BaseModel):
-    source_path: str
-    rule_id: str
-    target_path: str
-    since_date: Optional[str] = None
-    include_inbox: bool = False
-
-
 class MoveRuleReq(BaseModel):
     source_path: str
     rule_id: str
     target_path: str
-    migrate_existing: bool = False
-    since_date: Optional[str] = None
-    include_inbox: bool = False
 
 
 class SaveYamlReq(BaseModel):
@@ -123,12 +111,6 @@ class ImportApplyReq(BaseModel):
     mount_under: str = ""
     strategy: str = "merge"
     provision_folders: bool = True
-
-
-class ExecuteReq(BaseModel):
-    source_store: str = ""
-    source_path: str = ""
-    only_entry_ids: Optional[list[str]] = None
 
 
 class MailDetailReq(BaseModel):
@@ -165,20 +147,11 @@ class RotateStoreReq(BaseModel):
     new_store_path: Optional[str] = None
     reason: str = "yearly_or_size_rotation"
     mark_old_corrupted: bool = False
-    rebuild_native_rules: bool = False
 
 
 class RescueScanFoldersReq(BaseModel):
     store_name: str
     apply_to_yaml: bool = False
-
-
-class RescueImportRulesReq(BaseModel):
-    rules: list[RescuedOutlookRule]
-
-
-class NativeSyncReq(BaseModel):
-    dry_run: bool = True
 
 
 class SimulateErrorReq(BaseModel):
@@ -476,35 +449,11 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/tree/rule/move/preview")
-    def api_move_rule_preview(req: MoveRulePreviewReq) -> dict[str, Any]:
-        try:
-            return ws.preview_move_rule(
-                source_path=req.source_path,
-                rule_id=req.rule_id,
-                target_path=req.target_path,
-                since_date=req.since_date,
-                include_inbox=req.include_inbox,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     @app.post("/api/tree/rule/move")
     def api_move_rule(req: MoveRuleReq) -> dict[str, Any]:
         try:
-            _, migration_summary = ws.move_rule(
-                source_path=req.source_path,
-                rule_id=req.rule_id,
-                target_path=req.target_path,
-                migrate_existing=req.migrate_existing,
-                since_date=req.since_date,
-                include_inbox=req.include_inbox,
-            )
-            return {
-                "ok": True,
-                "migration_summary": migration_summary.model_dump() if migration_summary else None,
-                "state": ws.get_full_state(),
-            }
+            ws.move_rule(source_path=req.source_path, rule_id=req.rule_id, target_path=req.target_path)
+            return {"ok": True, "state": ws.get_full_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -573,27 +522,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # -------------------------------------------------------------------
-    # Dry-Run, Execute Local Runner & 1-Click Undo
+    # History & 1-Click Undo of mail moved by this app
     # -------------------------------------------------------------------
-
-    @app.post("/api/execute/dry-run")
-    def api_dry_run(req: ExecuteReq) -> dict[str, Any]:
-        try:
-            return ws.execute_dry_run(source_store=req.source_store, source_path=req.source_path)
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    @app.post("/api/execute/run")
-    def api_execute_run(req: ExecuteReq) -> dict[str, Any]:
-        try:
-            summary = ws.execute_rules(
-                source_store=req.source_store,
-                source_path=req.source_path,
-                only_entry_ids=req.only_entry_ids,
-            )
-            return {"summary": summary.model_dump(), "state": ws.get_full_state()}
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/execute/history")
     def api_execute_history() -> dict[str, Any]:
@@ -609,7 +539,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # -------------------------------------------------------------------
-    # Store Lifecycle: Policy, Provision, Rotate / Failover, Rescue, Native Sync
+    # Store Lifecycle: Policy, Provision, Rotate / Failover, Rescue
     # -------------------------------------------------------------------
 
     @app.get("/api/stores")
@@ -706,7 +636,6 @@ def create_app(
                 new_store_path=req.new_store_path,
                 reason=req.reason,
                 mark_old_corrupted=req.mark_old_corrupted,
-                rebuild_native_rules=req.rebuild_native_rules,
             )
             res["state"] = ws.get_full_state()
             return res
@@ -722,29 +651,6 @@ def create_app(
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.get("/api/stores/rescue/native-rules")
-    def api_rescue_native_rules() -> dict[str, Any]:
-        try:
-            return ws.rescue_inspect_native_rules()
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    @app.post("/api/stores/rescue/import-rules")
-    def api_rescue_import_rules(req: RescueImportRulesReq) -> dict[str, Any]:
-        try:
-            res = ws.rescue_import_native_rules(req.rules)
-            res["state"] = ws.get_full_state()
-            return res
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.post("/api/stores/native-sync")
-    def api_native_sync(req: NativeSyncReq) -> dict[str, Any]:
-        try:
-            return ws.sync_native_rules(dry_run=req.dry_run)
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     register_year_split_routes(app, ws)
     register_outlook_rules_routes(app, ws)

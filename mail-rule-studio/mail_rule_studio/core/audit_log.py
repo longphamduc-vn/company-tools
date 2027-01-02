@@ -136,14 +136,6 @@ class AuditLogStore:
                 "UPDATE runs SET status = ?, total_errors = ? WHERE run_id = ?", (status, total_errors, run_id)
             )
 
-    def copied_keys(self) -> set[tuple[str, str]]:
-        """(source entry id, rule folder) pairs already copied and not undone."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT old_entry_id, matched_folder FROM move_records WHERE operation = 'copy' AND undone = 0"
-            ).fetchall()
-            return {(r["old_entry_id"], r["matched_folder"].lower()) for r in rows}
-
     def list_runs(self, limit: int = 20) -> list[ExecutionRunSummary]:
         with self._connect() as conn:
             rows = conn.execute(

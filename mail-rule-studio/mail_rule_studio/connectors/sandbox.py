@@ -13,7 +13,6 @@ from ..core.models import (
     MailDetail,
     MailHeader,
     MailMessage,
-    RescuedOutlookRule,
     StoreHealthInfo,
 )
 from ..core.outlook_rules import SandboxRulesMixin
@@ -212,7 +211,7 @@ def _default_demo_mails() -> list[MailMessage]:
             has_attachment=True,
             attachments=["Vibration_Report.xlsx"],
         ),
-        # Historical emails already archived inside Active PST (Mail_2027_01) for testing retroactive rule migration!
+        # Historical emails already archived inside Active PST (Mail_2027_01)
         MailMessage(
             entry_id="pst_hist_001",
             store_id="store_pst_2027_01",
@@ -314,7 +313,6 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
                 size_gb=3.2,
                 status="ok",
                 is_default=True,
-                native_rules_supported=True,
             ),
             "Mail_2025_01": StoreHealthInfo(
                 name="Mail_2025_01",
@@ -376,37 +374,6 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
                 "00_VIP",
             },
         }
-        self._legacy_rules: list[RescuedOutlookRule] = [
-            RescuedOutlookRule(
-                name="Old Rule - Part 1 Team",
-                enabled=False,
-                broken=True,
-                broken_reason="Target folder points to old PST 'Mail_2025_01.pst' which is no longer active.",
-                senders=["nguoi_1@company.com", "nguoi_2@company.com"],
-                subject_terms=["[Part 1]"],
-                target_folder_hint="Mail_2025_01/team 1/part 1",
-                suggested_folder_path="team 1/part 1",
-            ),
-            RescuedOutlookRule(
-                name="Old Rule - Omron Vendor",
-                enabled=False,
-                broken=True,
-                broken_reason="Rule marked client-only / broken target after switching 2026 PST.",
-                senders=["@omron-partner.vn"],
-                subject_terms=[],
-                target_folder_hint="Mail_2026_01/02_Vendors/Omron",
-                suggested_folder_path="02_Vendors/Omron",
-            ),
-            RescuedOutlookRule(
-                name="Old Rule - HR Announcements",
-                enabled=True,
-                broken=False,
-                senders=["hr@company.com"],
-                subject_terms=["[HR]"],
-                target_folder_hint="Mail_2026_01/03_HR_Admin",
-                suggested_folder_path="03_HR_Admin",
-            ),
-        ]
 
     def get_status(self) -> dict[str, Any]:
         return {
@@ -639,10 +606,3 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
 
     def reset_demo_inbox(self) -> None:
         self._mails = {m.entry_id: m for m in _default_demo_mails()}
-
-    def inspect_existing_native_rules(self) -> tuple[bool, str, list[RescuedOutlookRule]]:
-        return (
-            True,
-            "Sandbox detected 3 legacy Outlook rules (2 broken due to rotated/missing old PST files).",
-            [r.model_copy(deep=True) for r in self._legacy_rules],
-        )

@@ -610,49 +610,6 @@ def get_capabilities() -> dict[str, Any]:
 # Connector side, shared by real Outlook and the sandbox
 # ---------------------------------------------------------------------------
 
-def sync_via_managed_rules(
-    conn: Any, doc: RulesDocument, target_store_name: str, root_subfolder: str, dry_run: bool, me_email: str
-) -> dict[str, Any]:
-    """Old `/api/stores/native-sync` response, produced by the managed-rule code."""
-    plan = compile_native_rules_plan(doc, me_email=me_email, prefix=MRS_PREFIX)
-    total, skipped = len(plan["compiled_rules"]), len(plan["runner_only_rules"])
-    response = {
-        "supported": True,
-        "dry_run": dry_run,
-        "target_store": target_store_name,
-        "synced_count": 0,
-        "consolidated_conditions": plan["consolidated_conditions"],
-        "skipped_runner_only": skipped,
-        "compiled_rules": plan["compiled_rules"],
-        "runner_only_rules": plan["runner_only_rules"],
-        "errors": [],
-    }
-    source = f"{plan['consolidated_conditions']} condition(s)"
-    try:
-        if dry_run:
-            conn.read_managed_rules()
-            response["synced_count"] = total
-            response["message"] = (
-                f"[Preview] Consolidates {source} into {total} Outlook rule(s) targeting '{target_store_name}'; "
-                f"{skipped} rule(s) cannot be created in Outlook. {plan['precedence_warning']}"
-            ).strip()
-            return response
-        outcome = conn.apply_managed_rules(plan["compiled_rules"], target_store_name, root_subfolder)
-    except RulesNotSupportedError as exc:
-        response.update(
-            supported=False, skipped_runner_only=plan["consolidated_conditions"] + skipped, message=str(exc)
-        )
-        return response
-    response.update(synced_count=outcome["applied"], errors=outcome["errors"])
-    response["message"] = (
-        f"Rebuilt {total} Outlook rule(s) (from {source}) targeting '{target_store_name}'. "
-        f"{plan['precedence_warning']}".strip()
-        if outcome["ok"]
-        else outcome["message"]
-    )
-    return response
-
-
 def rule_matches_mail(rule: dict[str, Any], mail: MailMessage) -> bool:
     """Evaluate a normalised rule the way Outlook does: OR inside a condition, AND across, any exception blocks."""
     headers = "\n".join(f"{k}: {v}" for k, v in mail.headers.items())
@@ -742,16 +699,6 @@ class SandboxRulesMixin:
                     stored.categories = list(dict.fromkeys([*stored.categories, *actions["categories"]]))
             executed.append(rule["name"])
         return {"executed": executed, "errors": errors}
-
-    def sync_native_rules(
-        self,
-        doc: RulesDocument,
-        target_store_name: str,
-        root_subfolder: str = "",
-        dry_run: bool = False,
-        me_email: str = "",
-    ) -> dict[str, Any]:
-        return sync_via_managed_rules(self, doc, target_store_name, root_subfolder, dry_run, me_email)
 
 
 def failed_apply(errors: list[str], rules: list[dict[str, Any]], saved: bool = False) -> dict[str, Any]:

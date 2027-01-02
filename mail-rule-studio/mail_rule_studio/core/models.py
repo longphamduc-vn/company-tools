@@ -163,7 +163,6 @@ class StorageLocalConfig(BaseModel):
     connector: Literal["sandbox", "outlook_com"] = "sandbox"
     me: str = ""
     inbox_limit: int = 100
-    run_scan_limit: int = 1000
     source_folders: list[SourceFolderConfig] = Field(default_factory=list)
     store_policy: StorePolicy = Field(default_factory=StorePolicy)
     archive_stores: list[StoreRef] = Field(default_factory=list)
@@ -250,7 +249,6 @@ class StoreHealthInfo(BaseModel):
     status: Literal["ok", "warning_size", "over_limit", "error", "unmounted"] = "ok"
     is_active: bool = False
     is_default: bool = False
-    native_rules_supported: bool = False
     error_message: Optional[str] = None
     scanpst_hint: Optional[str] = None
 
@@ -380,14 +378,3 @@ class CompiledNativeRule(BaseModel):
     source_rule_ids: list[str] = Field(default_factory=list)
     source_labels: list[str] = Field(default_factory=list)
     actions: ActionConfig = Field(default_factory=ActionConfig)
-
-
-class RescuedOutlookRule(BaseModel):
-    name: str
-    enabled: bool = True
-    broken: bool = False
-    broken_reason: str = ""
-    senders: list[str] = Field(default_factory=list)
-    subject_terms: list[str] = Field(default_factory=list)
-    target_folder_hint: str = ""
-    suggested_folder_path: str = ""

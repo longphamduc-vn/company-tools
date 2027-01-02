@@ -17,7 +17,7 @@ from mail_rule_studio.connectors.sandbox import SandboxConnector
 from mail_rule_studio.core.audit_log import AuditLogStore
 from mail_rule_studio.core.conflict_detector import compile_native_rules_plan
 from mail_rule_studio.core.models import ActionConfig, MailMessage, StoreHealthInfo, StoreRef, TeamSource
-from mail_rule_studio.core.workspace import WorkspaceManager
+from mail_rule_studio.core.workspace import MoveJob, WorkspaceManager
 from mail_rule_studio.core.yaml_store import find_node, parse_rules_yaml
 
 INBOX = StoreHealthInfo(name="me@c.com", file_path="C:\\me.ost", store_type="imap", is_default=True)
@@ -81,6 +81,16 @@ def _real(tmp_path: Path, yaml_text: str = RULE_A, mails=None, stores=(INBOX, PS
 
 def _mail(eid: str, sender: str = "x@c.com", **kw: Any) -> MailMessage:
     return MailMessage(entry_id=eid, sender_email=sender, subject=f"s{eid}", **kw)
+
+
+def _move(ws: WorkspaceManager, fake: FakeOutlook, actions: ActionConfig | None = None):
+    """Move every fake mail to "A" through the code that year split uses."""
+    jobs = [
+        MoveJob(m, "A", actions or ActionConfig(), matched_folder="A", rule_label="r", summary="Move")
+        for m in fake.mails
+    ]
+    with ws._exclusive_run():
+        return ws._run_moves(jobs, run_prefix="t", source_folder="Inbox", total_scanned=len(jobs))
 
 
 # --- 1. Native rules -------------------------------------------------------
@@ -148,30 +158,23 @@ def test_body_and_attachment_rules_use_full_mail(tmp_path: Path) -> None:
     ws, fake = _real(tmp_path, DETAIL_RULES, [_mail("1", details_loaded=False)])
     long_body = "x" * 1000 + " secret"
     fake.details["1"] = _mail("1", body_text=long_body, attachments=["a.pdf"], has_attachment=True)
-    assert [r.matched_folder for r in ws.execute_rules().records] == ["B"]
     row = ws.get_full_state()["mails"][0]
     assert row["match_preview"]["primary_hit"]["folder_path"] == "B"
     assert "body_text" not in row
 
 
-def test_mail_is_skipped_when_details_cannot_be_read(tmp_path: Path) -> None:
-    ws, fake = _real(tmp_path, DETAIL_RULES, [_mail("1", details_loaded=False)])
-    summary = ws.execute_rules()
-    assert fake.moved == [] and summary.total_errors == 1
-
-
 # --- 3. Active PST ---------------------------------------------------------
 
 
-def test_unmounted_active_pst_is_kept_and_blocks_runs(tmp_path: Path) -> None:
+def test_unmounted_active_pst_is_kept_and_not_replaced(tmp_path: Path) -> None:
     other = StoreHealthInfo(name="Zzz", file_path="D:\\none\\Zzz.pst", store_type="pst")
     ws, fake = _real(tmp_path, mails=[_mail("1")], stores=(INBOX, other))
     state = ws.get_full_state()
     assert ws.active_store_name() == "Work"
     assert any("not open in Outlook" in w for w in state["warnings"])
     with pytest.raises(ValueError):
-        ws.execute_rules()
-    assert fake.moved == []
+        ws.provision_active_store_folders()
+    assert [s.name for s in fake.stores] == ["me@c.com", "Zzz"]
 
 
 def test_unmounted_active_pst_is_reattached_when_file_exists(tmp_path: Path) -> None:
@@ -183,23 +186,16 @@ def test_unmounted_active_pst_is_reattached_when_file_exists(tmp_path: Path) -> 
     assert ws.active_store_name() == "Work"
 
 
-# --- 4 & 10. What a run is allowed to touch --------------------------------
+# --- 4. Preview never moves mail -------------------------------------------
 
 
-def test_grabbed_and_dropped_mails_are_shown_but_never_executed(tmp_path: Path) -> None:
-    ws, fake = _real(tmp_path)
+def test_previewing_matches_moves_nothing(tmp_path: Path) -> None:
+    ws, fake = _real(tmp_path, mails=[_mail("1")])
     ws._dropped_mail_cache["G"] = _mail("G", folder_path="Archive")
     ws.ingest_uploaded_mail("a.eml", b"From: x@c.com\nSubject: s\n\nhi")
-    assert len(ws.get_full_state()["mails"]) == 2
-    summary = ws.execute_rules()
-    assert fake.moved == [] and summary.errors == []
-
-
-def test_run_scans_everything_regardless_of_ui_cache(tmp_path: Path) -> None:
-    ws, _ = _real(tmp_path, mails=[_mail(str(i)) for i in range(300)])
-    ws.get_full_state()
-    assert ws.execute_dry_run()["dry_run"]["matched_count"] == 300
-    assert ws.execute_rules().total_moved == 300
+    state = ws.get_full_state()
+    assert len(state["mails"]) == 3 and state["dry_run"]["matched_count"] >= 1
+    assert fake.moved == [] and ws.audit.list_runs() == []
 
 
 # --- 5. Undo log -----------------------------------------------------------
@@ -214,7 +210,7 @@ def test_moves_are_logged_even_if_the_run_crashes(tmp_path: Path) -> None:
 
     fake.on_move = crash
     with pytest.raises(KeyboardInterrupt):
-        ws.execute_rules()
+        _move(ws, fake)
     run = ws.audit.list_runs()[0]
     assert run.total_moved == 1
     assert [r.old_entry_id for r in ws.audit.get_run(run.run_id).records] == ["1"]
@@ -228,7 +224,7 @@ def test_move_finishing_after_timeout_is_still_logged(tmp_path: Path) -> None:
         raise OperationPendingError(pending)
 
     fake.on_move = hang
-    summary = ws.execute_rules()
+    summary = _move(ws, fake)
     assert summary.total_moved == 0 and summary.total_errors == 1  # stopped at the first stuck mail
     pending.set_result(("late", "sid", "A"))
     records = ws.audit.get_run(summary.run_id).records
@@ -278,15 +274,12 @@ def test_failed_post_action_does_not_lose_the_move() -> None:
 # --- 6 & 7. Copies and folder paths ----------------------------------------
 
 
-def test_copy_rule_runs_once_and_undo_deletes_the_copy(tmp_path: Path) -> None:
-    yaml_text = 'tree:\n  A:\n    _actions: {copy_instead: true}\n    _rule: ["x@c.com"]\n'
-    ws, fake = _real(tmp_path, yaml_text, [_mail("1")])
-    first = ws.execute_rules()
-    assert first.total_moved == 1
-    assert ws.execute_rules().total_moved == 0
-    assert ws.undo_run(first.run_id)["restored"] == 1
+def test_undo_of_a_copy_deletes_the_copy(tmp_path: Path) -> None:
+    ws, fake = _real(tmp_path, mails=[_mail("1")])
+    run = _move(ws, fake, ActionConfig(copy_instead=True))
+    assert run.total_moved == 1
+    assert ws.undo_run(run.run_id)["restored"] == 1
     assert fake.deleted == ["new_1"]
-    assert ws.execute_rules().total_moved == 1
 
 
 def test_old_audit_db_is_migrated(tmp_path: Path) -> None:
@@ -300,7 +293,10 @@ def test_old_audit_db_is_migrated(tmp_path: Path) -> None:
                 " matched_folder, action_summary) VALUES ('r', ?, 'Inbox', 'n', 'A', 'A', ?)",
                 (eid, action),
             )
-    assert AuditLogStore(db).copied_keys() == {("1", "a")}
+    AuditLogStore(db)
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute("SELECT old_entry_id, operation FROM move_records ORDER BY old_entry_id").fetchall()
+    assert rows == [("1", "copy"), ("2", "move")]
 
 
 def test_nested_folder_path_is_kept() -> None:

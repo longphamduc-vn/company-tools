@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import email.utils
 import functools
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -22,14 +21,12 @@ from .inference import suggest_rules_for_mails
 from .models import (
     ActionConfig,
     BranchOverride,
-    DryRunReport,
     ExecutionMoveRecord,
     ExecutionRunSummary,
     ImportDiffReport,
     MailAttachmentInfo,
     MailDetail,
     MailMessage,
-    RescuedOutlookRule,
     RuleEntry,
     RulesDocument,
     SourceFolderConfig,
@@ -39,10 +36,9 @@ from .models import (
     StoreRef,
     SuggestedRuleOption,
     TeamSource,
-    TreeMetadata,
     TreeNode,
 )
-from .rule_engine import entry_needs_details, evaluate_rule_entry, mail_needs_details, match_mail, run_dry_run
+from .rule_engine import mail_needs_details, run_dry_run
 from .store_manager import (
     default_pst_base_dir,
     detect_year_rollover_needed,
@@ -73,7 +69,6 @@ from .yaml_store import (
     parse_rules_yaml,
     preview_import_yaml,
     rename_folder,
-    rule_display_label,
     save_rules_document,
     save_storage_config,
 )
@@ -1019,23 +1014,6 @@ class WorkspaceManager:
 
         raise ValueError(f"Không tìm thấy rule '{rule_id}' trong '{folder_path}'.")
 
-    @staticmethod
-    def _parse_mail_date(received_at: str) -> Optional[date]:
-        text = (received_at or "").strip()
-        if not text:
-            return None
-        # Try ISO prefix YYYY-MM-DD first
-        if len(text) >= 10 and text[4] == "-" and text[7] == "-":
-            try:
-                return date.fromisoformat(text[:10])
-            except ValueError:
-                pass
-        try:
-            dt = email.utils.parsedate_to_datetime(text)
-            return dt.date()
-        except Exception:
-            return None
-
     def _find_effective_rule(self, folder_path: str, rule_id: str) -> tuple[RulesDocument, Any, RuleEntry]:
         eff, _ = self.effective_doc()
         src_norm = normalize_folder_path(folder_path)
@@ -1047,187 +1025,32 @@ class WorkspaceManager:
             raise ValueError(f"Không tìm thấy rule '{rule_id}' trong '{folder_path}'.")
         return eff, src_node, rule
 
-    def _collect_migration_candidates(
-        self,
-        eff: RulesDocument,
-        source_node: Any,
-        source_path: str,
-        rule: RuleEntry,
-        since_date: Optional[str] = None,
-        include_inbox: bool = False,
-        limit: int = 500,
-    ) -> tuple[str, list[MailMessage], list[MailMessage]]:
-        """Scan Active Store's old folder (and optionally Inbox) for existing emails matching `rule`."""
-        cfg = self.storage_config
-        conn = self.get_connector()
-        active_store = self.active_store_name()
-        root_sub = self.active_root_subfolder()
-
-        src_rel = normalize_folder_path(source_node.remapped_folder or source_path)
-        old_store_folder = normalize_folder_path(f"{root_sub}/{src_rel}" if root_sub else src_rel)
-
-        cutoff: Optional[date] = None
-        if since_date and since_date.strip():
-            cutoff = date.fromisoformat(since_date.strip()[:10])
-
-        def _filter_matches(raw_mails: list[MailMessage]) -> list[MailMessage]:
-            raw_mails = self._hydrate(raw_mails, lambda m: entry_needs_details(rule, m, eff.variables, cfg.me))
-            matched: list[MailMessage] = []
-            for m in raw_mails:
-                if not evaluate_rule_entry(rule, m, eff.variables, me_email=cfg.me):
-                    continue
-                if cutoff is not None:
-                    m_date = self._parse_mail_date(m.received_at)
-                    if m_date is not None and m_date < cutoff:
-                        continue
-                matched.append(m)
-            return matched
-
-        # Missing folder on active store simply means 0 historical emails there
-        try:
-            old_folder_raw = conn.fetch_mails(
-                source_store=active_store,
-                source_path=old_store_folder,
-                limit=limit,
-                fallback_to_default_inbox=False,
-            )
-        except Exception:
-            old_folder_raw = []
-        old_matches = _filter_matches(old_folder_raw)
-
-        inbox_matches: list[MailMessage] = []
-        if include_inbox:
-            try:
-                inbox_raw = self.fetch_inbox_mails(limit=limit)
-                inbox_matches = _filter_matches(inbox_raw)
-            except Exception:
-                inbox_matches = []
-
-        return old_store_folder, old_matches, inbox_matches
-
-    def preview_move_rule(
-        self,
-        source_path: str,
-        rule_id: str,
-        target_path: str,
-        since_date: Optional[str] = None,
-        include_inbox: bool = False,
-    ) -> dict[str, Any]:
-        """Dry-run preview before moving a rule/address to another folder."""
-        src_norm = normalize_folder_path(source_path)
-        dst_norm = normalize_folder_path(target_path)
-        eff, src_node, rule = self._find_effective_rule(src_norm, rule_id)
-        if find_node(eff.tree, dst_norm) is None:
-            raise ValueError(f"Không tìm thấy thư mục đích '{target_path}'.")
-
-        old_store_folder, old_matches, inbox_matches = self._collect_migration_candidates(
-            eff=eff,
-            source_node=src_node,
-            source_path=src_norm,
-            rule=rule,
-            since_date=since_date,
-            include_inbox=include_inbox,
-        )
-        all_candidates = [*old_matches, *inbox_matches]
-        return {
-            "source_path": src_norm,
-            "target_path": dst_norm,
-            "rule_id": rule.id,
-            "rule_label": rule_display_label(rule),
-            "active_store": self.active_store_name(),
-            "old_store_folder": old_store_folder,
-            "since_date": since_date or "",
-            "include_inbox": include_inbox,
-            "old_folder_match_count": len(old_matches),
-            "inbox_match_count": len(inbox_matches),
-            "total_match_count": len(all_candidates),
-            "sample_mails": [
-                {
-                    "entry_id": m.entry_id,
-                    "subject": m.subject,
-                    "sender_email": m.sender_email,
-                    "sender_name": m.sender_name,
-                    "received_at": m.received_at,
-                    "source_location": f"{m.store_name}/{m.folder_path}",
-                }
-                for m in all_candidates[:50]
-            ],
-        }
-
     @_locked
-    def move_rule(
-        self,
-        source_path: str,
-        rule_id: str,
-        target_path: str,
-        migrate_existing: bool = False,
-        since_date: Optional[str] = None,
-        include_inbox: bool = False,
-    ) -> tuple[RulesDocument, Optional[ExecutionRunSummary]]:
+    def move_rule(self, source_path: str, rule_id: str, target_path: str) -> RulesDocument:
+        """Move a rule to another folder in the YAML. Mail that is already filed stays where it is."""
         src_norm = normalize_folder_path(source_path)
         dst_norm = normalize_folder_path(target_path)
         if src_norm.lower() == dst_norm.lower():
-            return self.personal_doc, None
+            return self.personal_doc
 
-        if migrate_existing and self._run_lock.locked():
-            raise RunBusyError()
-
-        # Resolve rule & optional migration candidates BEFORE mutating YAML
-        eff, src_node, rule_snapshot = self._find_effective_rule(src_norm, rule_id)
-        dst_eff_node = find_node(eff.tree, dst_norm)
-        if dst_eff_node is None:
+        eff, _, rule_snapshot = self._find_effective_rule(src_norm, rule_id)
+        if find_node(eff.tree, dst_norm) is None:
             raise ValueError(f"Không tìm thấy thư mục đích '{target_path}'.")
 
-        migration_mails: list[MailMessage] = []
-        old_store_folder = src_norm
-        if migrate_existing:
-            old_store_folder, old_matches, inbox_matches = self._collect_migration_candidates(
-                eff=eff,
-                source_node=src_node,
-                source_path=src_norm,
-                rule=rule_snapshot,
-                since_date=since_date,
-                include_inbox=include_inbox,
-            )
-            migration_mails = [*old_matches, *inbox_matches]
-
-        # 1. Move rule inside YAML (same-layer or cross-layer override)
         doc = self.personal_doc
-        src_node_p = find_node(doc.tree, src_norm)
-        dst_node_p = find_node(doc.tree, dst_norm)
-        if src_node_p is not None and dst_node_p is not None and any(r.id == rule_id for r in src_node_p.rules):
+        src_node = find_node(doc.tree, src_norm)
+        if (
+            src_node is not None
+            and find_node(doc.tree, dst_norm) is not None
+            and any(r.id == rule_id for r in src_node.rules)
+        ):
             move_rule_between_folders(doc.tree, src_norm, rule_id, dst_norm)
             self.save_personal_doc(doc)
-            updated_doc = doc
-        else:
-            self.delete_rule_from_folder(src_norm, rule_id)
-            updated_doc, _ = self.add_rules_to_folder(dst_norm, [rule_snapshot.model_copy(deep=True)])
-
-        if not migrate_existing:
-            return updated_doc, None
-
-        # 2. Retroactively move matched old emails on Active Store (+ optional Inbox) & record in SQLite Undo Log
-        target_rel = normalize_folder_path(dst_eff_node.remapped_folder or dst_norm)
-        rlabel = rule_display_label(rule_snapshot)
-        jobs = [
-            MoveJob(
-                mail=mail,
-                target_folder_path=target_rel,
-                actions=ActionConfig(move_to_folder=True, copy_instead=False, stop_processing=True),
-                matched_folder=dst_norm,
-                rule_label=f"Di trú rule: {rlabel}",
-                summary=f"Migrate {old_store_folder} -> {target_rel}",
-            )
-            for mail in migration_mails
-        ]
-        with self._exclusive_run():
-            summary = self._run_moves(
-                jobs,
-                run_prefix="mig",
-                source_folder=f"Migrate ({rlabel}): {src_norm} -> {dst_norm}",
-                total_scanned=len(migration_mails),
-            )
-        return updated_doc, summary
+            return doc
+        # The rule or the target comes from a team file, so this needs an override in the personal layer
+        self.delete_rule_from_folder(src_norm, rule_id)
+        updated_doc, _ = self.add_rules_to_folder(dst_norm, [rule_snapshot.model_copy(deep=True)])
+        return updated_doc
 
     @_locked
     def save_raw_personal_yaml(self, yaml_text: str) -> RulesDocument:
@@ -1302,25 +1125,8 @@ class WorkspaceManager:
         }
 
     # -----------------------------------------------------------------------
-    # Execution (Dry-Run, Local Rule Runner, 1-Click Undo)
+    # Moving mail (split by year) & 1-Click Undo
     # -----------------------------------------------------------------------
-
-    def execute_dry_run(self, source_store: str = "", source_path: str = "") -> dict[str, Any]:
-        eff_doc, warnings = self.effective_doc()
-        limit = self.storage_config.run_scan_limit
-        mails = self.fetch_inbox_mails(
-            source_store=source_store, source_path=source_path, limit=limit, force_refresh=True
-        )
-        if len(mails) >= limit:
-            warnings.append(f"Only the newest {limit} emails are scanned per run (run_scan_limit).")
-        mails = self.hydrate_for_rules(eff_doc, mails)
-        report = run_dry_run(eff_doc, mails, active_store_name=self.active_store_name(), me_email=self.storage_config.me)
-        conflicts = detect_conflicts(eff_doc, dry_run=report)
-        return {
-            "dry_run": report.model_dump(),
-            "conflicts": [c.model_dump() for c in conflicts],
-            "warnings": warnings,
-        }
 
     @contextmanager
     def _exclusive_run(self) -> Iterator[None]:
@@ -1432,74 +1238,6 @@ class WorkspaceManager:
         self.invalidate_inbox_cache()
         return summary
 
-    def execute_rules(
-        self,
-        source_store: str = "",
-        source_path: str = "",
-        only_entry_ids: Optional[list[str]] = None,
-    ) -> ExecutionRunSummary:
-        with self._exclusive_run():
-            self.ensure_active_store_attached()
-            active_store = self.active_store_name()
-            if not self._active_store_is_mounted(self.get_connector().list_stores()):
-                raise ValueError(f"Store đích '{active_store or '(chưa chọn)'}' chưa được mở trong Outlook.")
-            eff_doc, _ = self.effective_doc()
-            me = self.storage_config.me
-            s_store, s_path = self.active_source_folder()
-            use_store = source_store or s_store
-            use_path = source_path or s_path
-
-            mails = self.fetch_inbox_mails(
-                source_store=use_store,
-                source_path=use_path,
-                limit=self.storage_config.run_scan_limit,
-                force_refresh=True,
-            )
-            if only_entry_ids:
-                want = set(only_entry_ids)
-                mails = [m for m in mails if m.entry_id in want]
-            mails = self.hydrate_for_rules(eff_doc, mails)
-
-            already_copied = self.audit.copied_keys()
-            jobs: list[MoveJob] = []
-            errors: list[str] = []
-            for mail in mails:
-                if mail_needs_details(eff_doc, mail, me_email=me):
-                    errors.append(f"'{mail.subject}': could not read the full email, skipped.")
-                    continue
-                hits = match_mail(eff_doc, mail, me_email=me)
-                if not hits:
-                    continue
-                primary = hits[0]
-                actions = primary.actions
-                if actions.copy_instead and (mail.entry_id, primary.folder_path.lower()) in already_copied:
-                    continue
-                act_parts = ["Copy" if actions.copy_instead else "Move"]
-                if actions.mark_read:
-                    act_parts.append("MarkRead")
-                if actions.flag:
-                    act_parts.append("Flag")
-                if actions.category:
-                    act_parts.append(f"Cat:{actions.category}")
-                jobs.append(
-                    MoveJob(
-                        mail=mail,
-                        target_folder_path=primary.target_folder_path,
-                        actions=actions,
-                        matched_folder=primary.folder_path,
-                        rule_label=primary.rule_label,
-                        summary=" + ".join(act_parts),
-                    )
-                )
-
-            return self._run_moves(
-                jobs,
-                run_prefix="run",
-                source_folder=f"{use_store}/{use_path}".strip("/"),
-                total_scanned=len(mails),
-                errors=errors,
-            )
-
     def undo_run(self, run_id: str) -> dict[str, Any]:
         with self._exclusive_run():
             run = self.audit.get_run(run_id)
@@ -1576,7 +1314,6 @@ class WorkspaceManager:
         new_store_path: Optional[str] = None,
         reason: str = "yearly_or_size_rotation",
         mark_old_corrupted: bool = False,
-        rebuild_native_rules: bool = False,
     ) -> dict[str, Any]:
         cfg = self.storage_config
         conn = self.get_connector()
@@ -1606,22 +1343,9 @@ class WorkspaceManager:
         # 3. Provision 100% of YAML folder tree in the new PST store
         provisioned = self.provision_active_store_folders(store_name=mounted.name)
 
-        # 4. Optionally rebuild Native Outlook Rules pointing to the new store
-        native_result = None
-        if rebuild_native_rules:
-            eff_doc, _ = self.effective_doc()
-            native_result = conn.sync_native_rules(
-                eff_doc,
-                target_store_name=mounted.name,
-                root_subfolder=self.active_root_subfolder(),
-                dry_run=False,
-                me_email=cfg.me,
-            )
-
         return {
             "new_store": mounted.model_dump(),
             "provisioned_folders": provisioned,
-            "native_sync": native_result,
             "message": (
                 f"Created and activated new store '{mounted.name}' ({mounted.file_path}), "
                 f"and provisioned {len(provisioned)} folder(s) from YAML."
@@ -1645,54 +1369,6 @@ class WorkspaceManager:
             "folder_paths": paths,
             "added_to_yaml": added,
         }
-
-    def rescue_inspect_native_rules(self) -> dict[str, Any]:
-        conn = self.get_connector()
-        supported, msg, rules = conn.inspect_existing_native_rules()
-        return {
-            "supported": supported,
-            "message": msg,
-            "rules": [r.model_dump() for r in rules],
-        }
-
-    @_locked
-    def rescue_import_native_rules(self, selected_rules: list[RescuedOutlookRule]) -> dict[str, Any]:
-        doc = self.personal_doc
-        imported_count = 0
-        for r in selected_rules:
-            folder_path = normalize_folder_path(r.suggested_folder_path or r.name)
-            if not folder_path:
-                continue
-            node = ensure_tree_path(doc.tree, folder_path)
-            existing_keys = {canonical_rule_key(x) for x in node.rules}
-            for sender in r.senders:
-                entry = parse_rule_entry(sender)
-                if canonical_rule_key(entry) not in existing_keys:
-                    node.rules.append(entry)
-                    existing_keys.add(canonical_rule_key(entry))
-                    imported_count += 1
-            for term in r.subject_terms:
-                entry = parse_rule_entry({"label": f"{r.name}: {term}", "subject": term})
-                if canonical_rule_key(entry) not in existing_keys:
-                    node.rules.append(entry)
-                    existing_keys.add(canonical_rule_key(entry))
-                    imported_count += 1
-        self.save_personal_doc(doc)
-        return {
-            "imported_rules": imported_count,
-            "message": f"Restored {imported_count} condition(s) from legacy Outlook rules into YAML tree.",
-        }
-
-    def sync_native_rules(self, dry_run: bool = True) -> dict[str, Any]:
-        eff_doc, _ = self.effective_doc()
-        conn = self.get_connector()
-        return conn.sync_native_rules(
-            eff_doc,
-            target_store_name=self.active_store_name(),
-            root_subfolder=self.active_root_subfolder(),
-            dry_run=dry_run,
-            me_email=self.storage_config.me,
-        )
 
     def ingest_uploaded_mail(self, filename: str, raw_bytes: bytes) -> MailMessage:
         conn = self.get_connector()

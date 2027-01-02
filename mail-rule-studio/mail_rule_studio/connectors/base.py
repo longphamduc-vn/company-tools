@@ -12,8 +12,6 @@ from ..core.models import (
     MailDetail,
     MailHeader,
     MailMessage,
-    RescuedOutlookRule,
-    RulesDocument,
     StoreHealthInfo,
 )
 
@@ -98,24 +96,6 @@ class MailConnector(ABC):
         old_folder_path: str,
     ) -> bool:
         """Move a previously moved email back to its original store & folder."""
-
-    @abstractmethod
-    def inspect_existing_native_rules(self) -> tuple[bool, str, list[RescuedOutlookRule]]:
-        """Inspect native rules (including broken rules pointing to old/missing PSTs).
-
-        Returns (supported, message, rescued_rules).
-        """
-
-    @abstractmethod
-    def sync_native_rules(
-        self,
-        doc: RulesDocument,
-        target_store_name: str,
-        root_subfolder: str = "",
-        dry_run: bool = False,
-        me_email: str = "",
-    ) -> dict[str, Any]:
-        """Create/rebuild compatible [MRS:...] native rules pointing to `target_store_name`."""
 
     @abstractmethod
     def delete_copied_mail(self, entry_id: str, store_id: str) -> bool:

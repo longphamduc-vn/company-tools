@@ -28,7 +28,7 @@ def test_store_naming_and_year_rollover(tmp_path: Path) -> None:
     assert path1.endswith("Mail_2027_02.pst")
 
 
-def test_fastapi_full_workflow_drag_execute_undo_rotate_rescue(tmp_path: Path) -> None:
+def test_fastapi_full_workflow_drag_rotate_rescue_share(tmp_path: Path) -> None:
     project_root = Path(__file__).resolve().parents[1]
     app = create_app(
         data_dir=tmp_path / "data",
@@ -88,22 +88,16 @@ def test_fastapi_full_workflow_drag_execute_undo_rotate_rescue(tmp_path: Path) -
     assert len(up.json()["mails"]) == 1
     assert len(up.json()["suggestions"]) >= 2
 
-    # 5. Execute Local Rule Runner & then 1-Click Undo!
-    before_mails = client.get("/api/mails", headers=headers).json()["total"]
-    exec_res = client.post("/api/execute/run", headers=headers, json={})
-    assert exec_res.status_code == 200
-    summary = exec_res.json()["summary"]
-    assert summary["total_moved"] > 0
-
-    after_mails = client.get("/api/mails", headers=headers).json()["total"]
-    assert after_mails == before_mails - summary["total_moved"]
-
-    undo_res = client.post(f"/api/execute/undo/{summary['run_id']}", headers=headers)
-    assert undo_res.status_code == 200
-    assert undo_res.json()["restored"] == summary["total_moved"]
-
-    restored_mails = client.get("/api/mails", headers=headers).json()["total"]
-    assert restored_mails == before_mails
+    # 5. The app no longer files mail itself or touches the user's own Outlook rules
+    for method, path in (
+        ("POST", "/api/execute/run"),
+        ("POST", "/api/execute/dry-run"),
+        ("POST", "/api/tree/rule/move/preview"),
+        ("GET", "/api/stores/rescue/native-rules"),
+        ("POST", "/api/stores/rescue/import-rules"),
+        ("POST", "/api/stores/native-sync"),
+    ):
+        assert client.request(method, path, headers=headers, json={}).status_code in (404, 405), path
 
     # 6. Simulate corrupted PST -> Emergency Failover Rotation to Mail_2027_02 + auto-provision folders!
     sim = client.post(
@@ -120,20 +114,18 @@ def test_fastapi_full_workflow_drag_execute_undo_rotate_rescue(tmp_path: Path) -
         json={
             "reason": "corrupted_failover",
             "mark_old_corrupted": True,
-            "rebuild_native_rules": True,
         },
     )
     assert rot.status_code == 200
     rot_data = rot.json()
     assert rot_data["new_store"]["name"] == "Mail_2027_02"
     assert "team 1/part 1" in rot_data["provisioned_folders"]
-    assert rot_data["native_sync"]["supported"] is True
     assert any(
         a["name"] == "Mail_2027_01" and a["status"] == "corrupted_replaced"
         for a in rot_data["state"]["storage_config"]["archive_stores"]
     )
 
-    # 7. Rescue old PST folder tree & broken legacy Outlook rules
+    # 7. Rescue old PST folder tree
     scan = client.post(
         "/api/stores/rescue/scan-folders",
         headers=headers,
@@ -141,19 +133,6 @@ def test_fastapi_full_workflow_drag_execute_undo_rotate_rescue(tmp_path: Path) -
     )
     assert scan.status_code == 200
     assert "02_Vendors/Automation" in scan.json()["folder_paths"]
-
-    legacy = client.get("/api/stores/rescue/native-rules", headers=headers)
-    assert legacy.status_code == 200
-    broken_rules = [x for x in legacy.json()["rules"] if x["broken"]]
-    assert len(broken_rules) >= 1
-
-    imp_legacy = client.post(
-        "/api/stores/rescue/import-rules",
-        headers=headers,
-        json={"rules": broken_rules},
-    )
-    assert imp_legacy.status_code == 200
-    assert imp_legacy.json()["imported_rules"] >= 1
 
     # 8. Export branch YAML & Import Diff Preview
     exp = client.post(
@@ -173,96 +152,52 @@ def test_fastapi_full_workflow_drag_execute_undo_rotate_rescue(tmp_path: Path) -
     assert prev.json()["new_folders"]
 
 
-def test_move_rule_with_retroactive_migration_date_filter_and_undo(tmp_path: Path) -> None:
-    from datetime import datetime, timedelta
-
+def test_moving_a_rule_changes_yaml_only(tmp_path: Path) -> None:
     project_root = Path(__file__).resolve().parents[1]
-    app = create_app(
-        data_dir=tmp_path / "data",
-        web_dir=project_root / "web",
-        samples_dir=project_root / "samples",
-        mode="demo",
-    )
+    app = create_app(data_dir=tmp_path / "data", web_dir=project_root / "web", mode="demo")
     client = TestClient(app)
-
-    # Locate nguoi_1@company.com rule inside `team 1/part 1`
-    st = client.get("/api/state").json()
-    team1 = next(n for n in st["effective_doc"]["tree"] if n["name"] == "team 1")
-    part1 = next(n for n in team1["children"] if n["name"] == "part 1")
-    nguoi1_rule = next(r for r in part1["rules"] if (r.get("raw_shorthand") or "") == "nguoi_1@company.com")
-
-    # 1. Dry-run preview finds 2 historical emails of nguoi_1 inside Mail_2027_01/team 1/part 1 (leaves nguoi_2 out!)
-    p1 = client.post(
-        "/api/tree/rule/move/preview",
-        json={
-            "source_path": "team 1/part 1",
-            "rule_id": nguoi1_rule["id"],
-            "target_path": "team 1/part 2",
-            "include_inbox": False,
-        },
-    )
-    assert p1.status_code == 200
-    d1 = p1.json()
-    assert d1["old_folder_match_count"] == 2
-    assert d1["inbox_match_count"] == 0
-    assert all(m["sender_email"] == "nguoi_1@company.com" for m in d1["sample_mails"])
-
-    # 2. Preview with `since_date` (5 days ago) filters out the 10-day-old email -> only 1 old mail + 1 inbox mail!
-    five_days_ago = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
-    p2 = client.post(
-        "/api/tree/rule/move/preview",
-        json={
-            "source_path": "team 1/part 1",
-            "rule_id": nguoi1_rule["id"],
-            "target_path": "team 1/part 2",
-            "since_date": five_days_ago,
-            "include_inbox": True,
-        },
-    )
-    assert p2.status_code == 200
-    d2 = p2.json()
-    assert d2["old_folder_match_count"] == 1
-    assert d2["inbox_match_count"] == 1
-    assert d2["total_match_count"] == 2
-
-    # 3. Execute rule move WITH migrate_existing=True (all old mails in Active PST, without inbox)
-    mv = client.post(
-        "/api/tree/rule/move",
-        json={
-            "source_path": "team 1/part 1",
-            "rule_id": nguoi1_rule["id"],
-            "target_path": "team 1/part 2",
-            "migrate_existing": True,
-            "include_inbox": False,
-        },
-    )
-    assert mv.status_code == 200
-    mig = mv.json()["migration_summary"]
-    assert mig is not None
-    assert mig["total_moved"] == 2
-
-    # Verify YAML updated: nguoi_1 is now under team 1/part 2 and removed from team 1/part 1
-    new_tree = mv.json()["state"]["effective_doc"]["tree"]
-    new_team1 = next(n for n in new_tree if n["name"] == "team 1")
-    new_part1 = next(n for n in new_team1["children"] if n["name"] == "part 1")
-    new_part2 = next(n for n in new_team1["children"] if n["name"] == "part 2")
-    assert all((r.get("raw_shorthand") or "") != "nguoi_1@company.com" for r in new_part1["rules"])
-    assert any((r.get("raw_shorthand") or "") == "nguoi_1@company.com" for r in new_part2["rules"])
-
-    # Verify Sandbox Active PST state: nguoi_2's old mail stayed in part 1, while nguoi_1's 2 old mails moved to part 2!
     conn = app.state.workspace.get_connector("sandbox")
-    p1_mails = conn.fetch_mails(source_store="Mail_2027_01", source_path="team 1/part 1")
-    p2_mails = conn.fetch_mails(source_store="Mail_2027_01", source_path="team 1/part 2")
-    assert len(p1_mails) == 1 and p1_mails[0].sender_email == "nguoi_2@company.com"
-    assert sum(1 for m in p2_mails if m.sender_email == "nguoi_1@company.com") == 2
 
-    # 4. 1-Click Undo moves nguoi_1's 2 old emails right back to Mail_2027_01/team 1/part 1!
-    undo = client.post(f"/api/execute/undo/{mig['run_id']}")
-    assert undo.status_code == 200
-    assert undo.json()["restored"] == 2
+    def rules_of(state: dict, name: str) -> dict[str, str]:
+        team1 = next(n for n in state["effective_doc"]["tree"] if n["name"] == "team 1")
+        part = next(n for n in team1["children"] if n["name"] == name)
+        return {r.get("raw_shorthand") or "": r["id"] for r in part["rules"]}
 
-    p1_after_undo = conn.fetch_mails(source_store="Mail_2027_01", source_path="team 1/part 1")
-    assert sum(1 for m in p1_after_undo if m.sender_email == "nguoi_1@company.com") == 2
+    def filed_mail() -> list[str]:
+        return [m.entry_id for m in conn.fetch_mails(source_store="Mail_2027_01", source_path="team 1/part 1")]
+
+    before = filed_mail()
+    assert before
+    rule_id = rules_of(client.get("/api/state").json(), "part 1")["nguoi_1@company.com"]
+    body = {"source_path": "team 1/part 1", "rule_id": rule_id, "target_path": "team 1/part 2"}
+    moved = client.post("/api/tree/rule/move", json=body)
+    assert moved.status_code == 200
+    state = moved.json()["state"]
+    assert "nguoi_1@company.com" not in rules_of(state, "part 1")
+    assert "nguoi_1@company.com" in rules_of(state, "part 2")
+    assert filed_mail() == before and state["recent_runs"] == []
+
+    assert client.post("/api/tree/rule/move", json={**body, "target_path": "nope"}).status_code == 400
+
+
+def test_rules_outlook_cannot_run_are_kept_and_listed(tmp_path: Path) -> None:
+    client = TestClient(create_app(data_dir=tmp_path / "data", web_dir=tmp_path, mode="demo"))
+    text = """tree:
+  A:
+    _rule:
+      - {label: "rx", regex: "AL[0-9]+"}
+      - {label: "pdf", attachment_ext: [".pdf"]}
+      - "ok@b.c"
+  B:
+    _actions: {mark_read: true}
+    _rule: ["read@b.c"]
+"""
+    assert client.put("/api/yaml", json={"yaml_text": text}).status_code == 200
+    listed = client.get("/api/state").json()["native_plan"]["runner_only_rules"]
+    assert [(r["folder_path"], r["rule_label"]) for r in listed] == [("A", "rx"), ("A", "pdf"), ("B", "read@b.c")]
+    assert all(r["reason"] for r in listed)
+    saved = client.get("/api/yaml").json()["personal_yaml"]
+    assert all(part in saved for part in ("AL[0-9]+", ".pdf", "mark_read"))
 
 
 def test_fast_nested_folder_add_and_inline_rename(tmp_path: Path) -> None:
@@ -334,8 +269,8 @@ def test_real_mode_starts_clean_and_isolated_from_demo(tmp_path: Path) -> None:
         assert clr.json()["state"]["effective_doc"]["tree"] == []
 
 
-def test_outlook_default_store_priority_getrules_only_default_and_fallback(tmp_path: Path) -> None:
-    """Verify Default Store is prioritized first, GetRules() only probed on Default Store,
+def test_outlook_default_store_priority_no_getrules_probe_and_fallback(tmp_path: Path) -> None:
+    """Verify Default Store is prioritized first, GetRules() never called while listing stores,
     missing source store falls back to Default Inbox, and stale storage.local.yaml self-heals."""
     from mail_rule_studio.connectors.outlook_com import OutlookCOMConnector
     from mail_rule_studio.core.yaml_store import load_storage_config, save_storage_config
@@ -465,7 +400,7 @@ def test_outlook_default_store_priority_getrules_only_default_and_fallback(tmp_p
     stores = conn.list_stores()
     assert stores[0].name == "phamduclong04@lgdisplay.com"
     assert stores[0].is_default is True
-    assert default_ost.get_rules_calls == 1
+    assert default_ost.get_rules_calls == 0
     assert pst_archive.get_rules_calls == 0
     assert pst_draft.get_rules_calls == 0
     assert pst_store.get_rules_calls == 0

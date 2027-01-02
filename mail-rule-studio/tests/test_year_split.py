@@ -265,7 +265,7 @@ def test_cancel_then_resume_moves_only_the_rest(tmp_path: Path) -> None:
     with pytest.raises(RunBusyError):
         ws.year_split.start_scan("me@c.com")
     with pytest.raises(RunBusyError):
-        ws.execute_rules()
+        ws.undo_run("any")
     ready.set()
     job = _wait(ws, job_id)
     assert job["status"] == "cancelled"
@@ -452,7 +452,7 @@ def test_missing_active_pst_is_never_created_automatically(tmp_path: Path) -> No
 
     state = ws.get_full_state()
     assert any("not open in Outlook" in w for w in state["warnings"])
-    for call in (ws.ensure_active_store_attached, ws.provision_active_store_folders, ws.execute_rules):
+    for call in (ws.ensure_active_store_attached, ws.provision_active_store_folders):
         with pytest.raises(MissingStoreFileError, match="Gone"):
             call()
     imported = ws.apply_import('tree:\n  N:\n    _rule: ["n@b.c"]\n')

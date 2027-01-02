@@ -8,14 +8,12 @@ from __future__ import annotations
 from typing import Any
 
 from ..core.conflict_detector import OUTLOOK_CONDITIONS
-from ..core.models import RescuedOutlookRule, RulesDocument
 from ..core.outlook_rules import (
     MRS_PREFIX,
     RulesNotSupportedError,
     desired_rule,
     empty_conditions,
     failed_apply,
-    sync_via_managed_rules,
     verify_rule,
 )
 from .base import OperationPendingError
@@ -340,95 +338,3 @@ class OutlookRulesMixin:
             except Exception as exc:
                 errors.append(f"{name}: {exc}")
         return {"executed": executed, "errors": errors}
-
-    def sync_native_rules(
-        self,
-        doc: RulesDocument,
-        target_store_name: str,
-        root_subfolder: str = "",
-        dry_run: bool = False,
-        me_email: str = "",
-    ) -> dict[str, Any]:
-        return sync_via_managed_rules(self, doc, target_store_name, root_subfolder, dry_run, me_email)
-
-    def inspect_existing_native_rules(self) -> tuple[bool, str, list[RescuedOutlookRule]]:
-        def _run(app: Any, ns: Any) -> tuple[bool, str, list[RescuedOutlookRule]]:
-            try:
-                rules = ns.DefaultStore.GetRules()
-            except Exception as exc:
-                return (
-                    False,
-                    f"Default store (often IMAP) does not expose Native Rules via COM ({exc}). "
-                    "Use Local Rule Runner or scan folder trees from an old PST file instead.",
-                    [],
-                )
-
-            rescued: list[RescuedOutlookRule] = []
-            for idx in range(1, int(rules.Count) + 1):
-                try:
-                    rule = rules.Item(idx)
-                    rname = str(getattr(rule, "Name", f"Rule {idx}"))
-                    if rname.startswith(MRS_PREFIX):
-                        continue
-                    enabled = bool(getattr(rule, "Enabled", True))
-                    senders: list[str] = []
-                    subject_terms: list[str] = []
-                    broken = False
-                    broken_reason = ""
-                    target_hint = ""
-
-                    try:
-                        from_cond = rule.Conditions.From
-                        if from_cond.Enabled:
-                            for rec in from_cond.Recipients:
-                                senders.append(str(getattr(rec, "Address", "") or getattr(rec, "Name", "")).lower())
-                    except Exception:
-                        pass
-                    try:
-                        addr_cond = rule.Conditions.SenderAddress
-                        if addr_cond.Enabled and addr_cond.Address:
-                            senders.extend([str(a).lower() for a in addr_cond.Address])
-                    except Exception:
-                        pass
-                    try:
-                        subj_cond = rule.Conditions.Subject
-                        if subj_cond.Enabled and subj_cond.Text:
-                            subject_terms.extend([str(t) for t in subj_cond.Text])
-                    except Exception:
-                        pass
-                    try:
-                        move_act = rule.Actions.MoveToFolder
-                        if move_act.Enabled:
-                            fld = move_act.Folder
-                            if fld is None:
-                                broken = True
-                                broken_reason = "Thư mục đích không còn tồn tại (PST cũ đã tháo/hỏng)."
-                            else:
-                                target_hint = str(getattr(fld, "FolderPath", fld.Name)).lstrip("\\").replace("\\", "/")
-                    except Exception as exc:
-                        broken = True
-                        broken_reason = f"Lỗi truy cập thư mục đích: {exc}"
-
-                    suggested = target_hint
-                    if "/" in target_hint:
-                        # Strip leading store name segment so it becomes a clean YAML tree path
-                        suggested = target_hint.split("/", 1)[1]
-
-                    rescued.append(
-                        RescuedOutlookRule(
-                            name=rname,
-                            enabled=enabled,
-                            broken=broken,
-                            broken_reason=broken_reason,
-                            senders=sorted(set(s for s in senders if s)),
-                            subject_terms=subject_terms,
-                            target_folder_hint=target_hint,
-                            suggested_folder_path=suggested or rname,
-                        )
-                    )
-                except Exception:
-                    continue
-
-            return True, f"Found {len(rescued)} existing Outlook rule(s).", rescued
-
-        return self._worker.submit(_run, timeout=30.0)

@@ -637,15 +637,6 @@ def test_run_now_uses_only_managed_rules(tmp_path: Path) -> None:
     assert outlook_rules.run_rules_now(ws, ["[MRS:gone]"])["errors"]
 
 
-def test_old_sync_path_uses_the_managed_rules(tmp_path: Path) -> None:
-    ws, ns = make_ws(tmp_path, AB)
-    assert ws.sync_native_rules(dry_run=True)["synced_count"] == 2 and ns.server.saves == 0
-    assert ws.sync_native_rules(dry_run=False)["synced_count"] == 2
-    assert states(ws) == {"A": "applied", "B": "applied"}
-    ns.server.unsupported = True
-    assert ws.sync_native_rules(dry_run=False)["supported"] is False
-
-
 def _undo(old_store_id: str, old_path: str) -> tuple[bool, Any, Namespace]:
     conn, ns = make_connector()
     moved: list[Any] = []

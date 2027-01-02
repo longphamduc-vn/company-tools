@@ -366,7 +366,6 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                 error_msg = None
                 scanpst = None
                 is_default = bool(default_id and store_id == default_id)
-                native_ok = False
                 try:
                     root = store.GetRootFolder()
                     _ = root.Folders.Count
@@ -374,14 +373,6 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                     status = "error"
                     error_msg = f"Cannot open store root folder: {exc}"
                     scanpst = find_scanpst_hint()
-
-                # Only probe GetRules() on the Default Store for speed and stability with multiple PSTs
-                if status == "ok" and is_default:
-                    try:
-                        _ = store.GetRules()
-                        native_ok = True
-                    except Exception:
-                        native_ok = False
 
                 results.append(
                     StoreHealthInfo(
@@ -393,7 +384,6 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                         size_gb=round(size_bytes / (1024**3), 2) if size_bytes else 0.0,
                         status=status,  # type: ignore[arg-type]
                         is_default=is_default,
-                        native_rules_supported=native_ok,
                         error_message=error_msg,
                         scanpst_hint=scanpst,
                     )
