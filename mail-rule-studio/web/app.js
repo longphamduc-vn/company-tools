@@ -2098,7 +2098,7 @@
       storeOptions += `<optgroup label="Mail Account (.ost — Server Synced)">${ostCandidates.map(buildOpt).join("")}</optgroup>`;
     }
 
-    const activeIsOst = ostCandidates.some((s) => s.is_active) && pstCandidates.length > 0;
+    const activeIsOst = ostCandidates.some((s) => s.is_active);
 
     const warnPct = Math.round((info.policy.warn_ratio ?? 0.85) * 100);
     const inboxLimit = cfg.inbox_limit || 100;
@@ -2124,7 +2124,7 @@
             <label>Active Target Store (.pst receiving routed emails)
               <select id="setActiveStore">${storeOptions || `<option value="">-- No mounted store detected --</option>`}</select>
             </label>
-            ${activeIsOst ? `<div class="conflict-item warning" style="margin:0;">⚠ Currently targeting your IMAP/Exchange <code>.ost</code> account instead of a local <code>.pst</code> file. Select a <code>.pst</code> store above (e.g. <code>store-2026</code>) to archive locally.</div>` : ""}
+            ${activeIsOst ? `<div class="conflict-item warning" style="margin:0;">⚠ Currently targeting your IMAP/Exchange <code>.ost</code> account instead of a local <code>.pst</code> file. Click <strong>Create &amp; Attach PST in this folder</strong>, or select an existing <code>.pst</code> store above and save.</div>` : ""}
             <div class="form-row-2">
               <label>Root Subfolder inside PST (optional, blank = PST root)
                 <input id="setRootSubfolder" type="text" value="${esc(info.policy.active_store?.root_subfolder || "")}" placeholder="e.g. Inbox (leave blank for PST root)" />
@@ -2146,11 +2146,15 @@
             </div>
             <label class="checkbox-row">
               <input id="setRotateYearly" type="checkbox" ${info.policy.rotate_yearly ? "checked" : ""} />
-              Remind me when a new year starts (a new PST is created only when you ask)
+              Remind me when a new year starts (a PST for the new year is created only when you ask)
             </label>
             <label class="checkbox-row">
               <input id="setAutoAttachPst" type="checkbox" ${info.policy.auto_attach_pst !== false ? "checked" : ""} />
               Re-attach the target <code>.pst</code> to Outlook if the file exists but is not open
+            </label>
+            <label class="checkbox-row">
+              <input id="setAutoCreatePst" type="checkbox" ${info.policy.auto_create_pst !== false ? "checked" : ""} />
+              Create this year's <code>.pst</code> automatically when no PST is the target yet (untick to file into a mailbox)
             </label>
           </div>
         </div>
@@ -2256,6 +2260,7 @@
       display_pattern: document.getElementById("setDisplayPattern").value.trim(),
       rotate_yearly: document.getElementById("setRotateYearly").checked,
       auto_attach_pst: document.getElementById("setAutoAttachPst").checked,
+      auto_create_pst: document.getElementById("setAutoCreatePst").checked,
       max_size_gb: parseFloat(document.getElementById("setMaxSizeGb").value || "15"),
       warn_ratio: Math.max(0.5, Math.min(0.99, warnPct / 100.0)),
       root_subfolder: document.getElementById("setRootSubfolder").value.trim(),

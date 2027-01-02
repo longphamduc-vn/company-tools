@@ -18,6 +18,7 @@
    - Theo dõi dung lượng thực tế và sức khỏe từng file `.pst` đang gắn trong Outlook.
    - Thiết lập **mỗi năm 1 file `.pst`** (`Mail_2027_01.pst`) — tự động gợi ý & **1-Click tách thêm file mới** (`Mail_2027_02.pst`) khi file gần đầy dung lượng hoặc gặp lỗi (Emergency Failover), tự tạo/mount `.pst` Unicode, tự dựng lại 100% cây thư mục từ YAML và đổi PST đích. Sau đó bấm **Apply to Outlook** để rule trong Outlook trỏ sang file mới.
    - **Quét & Cứu từ các Store cũ**: quét cây thư mục từ file `.pst` cũ ra YAML; dùng lại làm cây thư mục rule.
+   - **Tự tạo PST khi chưa có:** nếu chưa có PST đích (hoặc đích đang là hộp thư), app mở PST của năm nay nếu file đã có, còn không thì tạo mới. Thư mục mặc định là `D:\MailArchive`. Đổi thư mục hoặc tắt được trong Settings. PST đã chọn mà mất file, hoặc sang năm mới, thì app chỉ nhắc.
 4. **Quản lý rule của Outlook (Apply to Outlook)**:
    - YAML là bản gốc; app ghi **một chiều** sang Outlook khi bấm **Apply to Outlook**. Outlook tự chạy rule khi có mail mới.
    - App chỉ đọc và sửa rule có tiền tố `[MRS:`. Rule bạn tự tạo trong Outlook không hiển thị và không bị sửa; rule của app được xếp phía trên.

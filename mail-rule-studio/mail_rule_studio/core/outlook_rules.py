@@ -133,7 +133,8 @@ def rule_differences(wanted: dict[str, Any], found: dict[str, Any]) -> list[str]
         if wanted["actions"][key] != found["actions"][key]:
             details.append(f"{'+' if wanted['actions'][key] else '-'} {label}")
     if sorted(wanted["other"]) != sorted(found["other"]):
-        details.append("Remove conditions or actions that were added in Outlook")
+        extra = [x for x in found["other"] if x not in wanted["other"]]
+        details.append(f"Remove what was added in Outlook: {', '.join(extra)}")
     return details
 
 
@@ -549,6 +550,9 @@ def apply_rules(ws: "WorkspaceManager", token: str) -> dict[str, Any]:
             message = f"Applied {outcome['applied']} rule(s) to Outlook." + (
                 f" {skipped} YAML rule(s) cannot be created in Outlook." if skipped else ""
             )
+            added = sorted({x for rule in outcome["rules"] for x in rule["other"]})
+            if added:
+                message += f" Outlook added to the rules by itself: {', '.join(added)}."
         else:
             message = outcome["message"]
         return result(outcome["ok"], message, outcome["errors"], backup, outcome["applied"], outcome["removed"])

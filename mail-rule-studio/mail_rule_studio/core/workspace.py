@@ -43,6 +43,7 @@ from .store_manager import (
     default_pst_base_dir,
     detect_year_rollover_needed,
     evaluate_store_health,
+    find_year_store_file,
     record_rotation_in_config,
     scan_disk_pst_files,
     suggest_next_store,
@@ -210,6 +211,8 @@ class WorkspaceManager:
         self._dropped_mail_cache: dict[str, MailMessage] = {}
         self._inbox_cache: Optional[tuple[float, str, str, int, list[MailMessage]]] = None
         self._inbox_cache_ttl_s: float = 15.0
+        # (path, error) of the last automatic PST creation, so a blocked folder is not retried on every refresh
+        self._auto_create_failure: Optional[tuple[str, str]] = None
 
         self.year_split = YearSplitManager(self)
 
@@ -620,6 +623,54 @@ class WorkspaceManager:
             ),
         }
 
+    @_locked
+    def ensure_target_pst(self, stores: list[StoreHealthInfo]) -> Optional[str]:
+        """When no PST is the target yet, open this year's PST or create it. Returns what was done.
+
+        A chosen PST whose file is missing is left alone: its drive may only be disconnected, and a second file
+        would split the mail.
+        """
+        cfg = self.storage_config
+        policy = cfg.store_policy
+        active = policy.active_store
+        if self._active_mode != "real" or not policy.auto_create_pst:
+            return None
+        if active is not None:
+            name, path = active.name.strip().lower(), active.path.strip().lower()
+            if path.endswith(".pst") or not any(
+                s.store_type != "pst" and (s.name.strip().lower() == name or (path and s.file_path.lower() == path))
+                for s in stores
+            ):
+                return None
+
+        existing = find_year_store_file(policy)
+        name, path = suggest_next_store(
+            policy,
+            existing_names=[s.name for s in stores] + [a.name for a in cfg.archive_stores],
+            existing_paths=[s.file_path for s in stores] + [a.path for a in cfg.archive_stores],
+        )
+        if existing:
+            name, path = Path(existing).stem, existing
+        if self._auto_create_failure and self._auto_create_failure[0] == path:
+            raise ValueError(self._auto_create_failure[1])
+        try:
+            result = self.attach_pst_store(path, name, set_active=True, provision_folders=False)
+        except Exception as exc:
+            message = (
+                f"Could not create the PST '{path}' automatically: {exc} "
+                "Choose another folder in Settings, or restart the app to try again."
+            )
+            self._auto_create_failure = (path, message)
+            raise ValueError(message) from exc
+        self._auto_create_failure = None
+        store_name = result["store"]["name"]
+        done = f"{'Opened' if existing else 'Created'} '{path}' and set it as the target for your mail."
+        try:
+            self.provision_active_store_folders(store_name=store_name)
+        except Exception as exc:
+            done += f" Its folders could not be created yet: {exc}"
+        return done
+
     def fetch_inbox_mails(
         self,
         source_store: str = "",
@@ -702,6 +753,13 @@ class WorkspaceManager:
                         live_stores=raw_stores,
                         live_sources=source_folders,
                     )
+                    try:
+                        done = self.ensure_target_pst(raw_stores)
+                        if done:
+                            warnings.append(done)
+                            raw_stores = conn.list_stores()
+                    except Exception as exc:
+                        warnings.append(str(exc))
                 limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
                 active_ref = self.storage_config.store_policy.active_store
                 if active_ref is None:

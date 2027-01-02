@@ -133,6 +133,7 @@ class StorePolicyUpdateReq(BaseModel):
     display_pattern: Optional[str] = None
     rotate_yearly: Optional[bool] = None
     auto_attach_pst: Optional[bool] = None
+    auto_create_pst: Optional[bool] = None
     max_size_gb: Optional[float] = None
     warn_ratio: Optional[float] = None
     active_store_name: Optional[str] = None
@@ -564,6 +565,8 @@ def create_app(
                 cfg.store_policy.rotate_yearly = req.rotate_yearly
             if req.auto_attach_pst is not None:
                 cfg.store_policy.auto_attach_pst = req.auto_attach_pst
+            if req.auto_create_pst is not None:
+                cfg.store_policy.auto_create_pst = req.auto_create_pst
             if req.max_size_gb is not None:
                 cfg.store_policy.max_size_gb = max(0.5, float(req.max_size_gb))
             if req.warn_ratio is not None:

@@ -18,15 +18,8 @@ SCANPST_COMMON_PATHS = [
 
 
 def default_pst_base_dir() -> str:
-    """Prefer drive D: on Windows so large PST stores never fill up drive C:.
-
-    Checks D:\\outlook (if already present), then D:\\OutlookArchives, else D:\\MailArchive
-    whenever drive D:\\ exists; falls back to ~/Documents/MailRuleStudio/Stores otherwise.
-    """
+    """D:\\MailArchive, so large PST files never fill up drive C:; the user's Documents when there is no drive D:."""
     if os.name == "nt" and os.path.exists("D:\\"):
-        for candidate in (r"D:\outlook", r"D:\OutlookArchives"):
-            if os.path.isdir(candidate):
-                return candidate
         return r"D:\MailArchive"
     return str(Path.home() / "Documents" / "MailRuleStudio" / "Stores")
 
@@ -74,6 +67,19 @@ def suggest_next_store(
     # Fallback timestamp suffix
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return f"Mail_{target_year}_{stamp}", str(base_dir / f"Mail_{target_year}_{stamp}.pst")
+
+
+def find_year_store_file(policy: StorePolicy, year: Optional[int] = None) -> str:
+    """Newest existing PST of the year that follows the naming pattern, or "" when there is none."""
+    base_dir = Path(policy.base_dir) if policy.base_dir else Path(default_pst_base_dir())
+    for seq in range(99, 0, -1):
+        try:
+            candidate = base_dir / policy.naming_pattern.format(year=year or datetime.now().year, seq=seq)
+        except Exception:
+            return ""
+        if candidate.suffix.lower() == ".pst" and candidate.is_file():
+            return str(candidate)
+    return ""
 
 
 def evaluate_store_health(

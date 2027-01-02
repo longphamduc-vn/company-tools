@@ -453,7 +453,7 @@ def test_default_pst_dir_prefers_drive_d_and_settings_policy_update(tmp_path: Pa
     from mail_rule_studio.core.store_manager import default_pst_base_dir
 
     if os.name == "nt" and os.path.exists("D:\\"):
-        assert default_pst_base_dir().upper().startswith("D:\\")
+        assert default_pst_base_dir() == r"D:\MailArchive"
 
     project_root = Path(__file__).resolve().parents[1]
     app = create_app(data_dir=tmp_path / "data", web_dir=project_root / "web", mode="demo")

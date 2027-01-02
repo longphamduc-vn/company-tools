@@ -34,6 +34,23 @@ KNOWN_CONDITION_TYPES = {1, 2, 13, 15, 16, 17, 20, 27, 28}
 # olRuleActionType values this app writes: MoveToFolder, AssignToCategory, CopyToFolder, Stop, MarkAsTask
 KNOWN_ACTION_TYPES = {1, 2, 5, 21, 41}
 
+# Names for messages, from olRuleConditionType and olRuleActionType
+CONDITION_NAMES = {
+    0: "unknown", 3: "account", 4: "only to me", 5: "to", 6: "importance", 7: "sensitivity", 8: "flagged", 9: "cc",
+    10: "to or cc", 11: "not to me", 12: "sent to", 14: "body or subject", 18: "category", 19: "out of office",
+    21: "size", 22: "date range", 23: "form", 24: "property", 25: "sender in address book", 26: "meeting invitation",
+    29: "any category", 30: "RSS feed", 31: "any RSS feed",
+}
+ACTION_NAMES = {
+    0: "unknown", 3: "delete", 4: "delete permanently", 6: "forward", 7: "forward as attachment", 8: "redirect",
+    9: "server reply", 10: "reply with template", 11: "flag for action", 12: "flag color", 13: "clear flag",
+    14: "importance", 15: "sensitivity", 16: "print", 17: "play sound", 18: "start application", 19: "mark as read",
+    20: "run script", 22: "custom action", 23: "new item alert", 24: "desktop alert", 25: "notify when read",
+    26: "notify when delivered", 27: "cc message", 28: "defer", 30: "clear categories",
+}
+# Never acceptable in a rule of this app, whoever added them
+_RISKY_LABELS = {f"action {t} ({ACTION_NAMES[t]})" for t in (3, 4, 6, 7, 8, 9, 10, 16, 18, 20, 22)}
+
 
 def _as_list(value: Any) -> list[str]:
     if not value:
@@ -94,7 +111,7 @@ def _read_conditions(block: Any) -> tuple[dict[str, Any], list[str]]:
             values[key] = _as_list(cond.Address if key in ("sender_address", "recipient_address") else cond.Text)
     values["has_attachment"] = bool(block.HasAttachment.Enabled)
     other = _unknown_types(block, "ConditionType", KNOWN_CONDITION_TYPES)
-    return values, [f"condition {t}" for t in other]
+    return values, [f"condition {t} ({CONDITION_NAMES.get(t, 'unnamed')})" for t in other]
 
 
 def _unknown_types(block: Any, type_member: str, known: set[int]) -> list[int]:
@@ -137,7 +154,7 @@ def _read_rule(rule: Any, order: int) -> dict[str, Any]:
         result["other"] = [
             *other,
             *(f"exception {o}" for o in other_exceptions),
-            *(f"action {t}" for t in _unknown_types(actions, "ActionType", KNOWN_ACTION_TYPES)),
+            *(f"action {t} ({ACTION_NAMES.get(t, 'unnamed')})" for t in _unknown_types(actions, "ActionType", KNOWN_ACTION_TYPES)),
         ]
     except Exception as exc:
         # One damaged rule must not hide the others
@@ -261,7 +278,16 @@ def _read_managed(rules: Any) -> list[dict[str, Any]]:
 def _verify(wanted: list[dict[str, Any]], found: list[dict[str, Any]]) -> list[str]:
     if [w["name"] for w in wanted] != [f["name"] for f in found]:
         return [f"Expected {len(wanted)} rule(s) in order, Outlook has {len(found)} or another order."]
-    return [f"{w['name']}: {'; '.join(diff)}" for w, f in zip(wanted, found) if (diff := verify_rule(w, f))]
+    errors: list[str] = []
+    for want, have in zip(wanted, found):
+        # Nobody else has touched a rule created moments ago, so extra parts come from Outlook itself
+        risky = [o for o in have["other"] if o in _RISKY_LABELS]
+        diff = verify_rule({**want, "other": have["other"]}, have)
+        if risky:
+            diff.append(f"Outlook added {', '.join(risky)}")
+        if diff:
+            errors.append(f"{want['name']}: {'; '.join(diff)}")
+    return errors
 
 
 class OutlookRulesMixin:

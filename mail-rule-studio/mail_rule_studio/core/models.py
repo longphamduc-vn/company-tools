@@ -153,6 +153,8 @@ class StorePolicy(BaseModel):
     display_pattern: str = "Mail_{year}_{seq:02d}"
     rotate_yearly: bool = True
     auto_attach_pst: bool = True
+    # Create this year's PST when no PST is the target yet
+    auto_create_pst: bool = True
     max_size_gb: float = 15.0
     warn_ratio: float = 0.85
     active_store: Optional[StoreRef] = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import Future
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -462,6 +462,59 @@ def test_missing_active_pst_is_never_created_automatically(tmp_path: Path) -> No
     # Explicit user action
     ws.attach_pst_store(str(missing), "Gone")
     assert fake.created == [str(missing)]
+
+
+def _without_target(tmp_path: Path, active: StoreRef | None) -> tuple[WorkspaceManager, FakeStores]:
+    ws, fake = _ws(tmp_path)
+    fake._stores.pop("Work")
+    ws.save_raw_personal_yaml('tree:\n  A:\n    _rule: ["a@b.c"]\n')
+    cfg = ws.storage_config
+    cfg.store_policy.active_store = active
+    ws.save_storage(cfg)
+    return ws, fake
+
+
+@pytest.mark.parametrize("active", [None, StoreRef(name="me@c.com", path="D:\\none\\me@c.com.ost")])
+def test_pst_is_created_once_when_there_is_no_target(tmp_path: Path, active: StoreRef | None) -> None:
+    ws, fake = _without_target(tmp_path, active)
+    path = str(tmp_path / f"Mail_{date.today().year}_01.pst")
+    state = ws.get_full_state()
+    assert any("Created" in w and path in w for w in state["warnings"])
+    assert fake.created == [path] and ws.storage_config.store_policy.active_store.path == path
+    assert not any("Created" in w for w in ws.get_full_state()["warnings"])
+    assert fake.created == [path]
+
+
+def test_existing_pst_of_this_year_is_opened_instead_of_creating_another(tmp_path: Path) -> None:
+    ws, fake = _without_target(tmp_path, None)
+    pst = tmp_path / f"Mail_{date.today().year}_02.pst"
+    pst.write_bytes(b"x")
+    assert any("Opened" in w for w in ws.get_full_state()["warnings"])
+    assert fake.created == [] and ws.storage_config.store_policy.active_store.path == str(pst)
+
+
+def test_automatic_pst_can_be_turned_off_and_a_failure_is_not_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws, fake = _without_target(tmp_path, None)
+    cfg = ws.storage_config
+    cfg.store_policy.auto_create_pst = False
+    ws.save_storage(cfg)
+    assert any("No PST file is selected" in w for w in ws.get_full_state()["warnings"])
+    assert fake.created == []
+
+    calls: list[str] = []
+
+    def blocked(name: str, path: str) -> StoreHealthInfo:
+        calls.append(path)
+        raise RuntimeError("blocked by policy")
+
+    monkeypatch.setattr(fake, "create_and_mount_store", blocked)
+    cfg.store_policy.auto_create_pst = True
+    ws.save_storage(cfg)
+    for _ in range(2):
+        assert any("blocked by policy" in w for w in ws.get_full_state()["warnings"])
+    assert len(calls) == 1
 
 
 def test_existing_pst_keeps_its_own_name_when_reattached(tmp_path: Path) -> None:

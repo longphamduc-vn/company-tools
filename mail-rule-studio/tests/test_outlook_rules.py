@@ -215,6 +215,9 @@ class Rules:
             raise RuntimeError("boom")
         rule = Rule(name)
         rule._owner = self
+        if self._server.auto_part:
+            block, member = self._server.auto_part
+            getattr(getattr(rule, block), member).Enabled = True
         self._items.insert(0, rule)
         return rule
 
@@ -233,6 +236,8 @@ class Server:
         self.saves = 0
         self.executed: list[tuple[str, str]] = []
         self.fail_create = ""
+        # What Outlook switches on by itself in every new rule
+        self.auto_part: tuple[str, str] | None = None
         self.fail_save = self.lose_rule = self.unsupported = False
 
     def GetRules(self) -> Rules:
@@ -506,6 +511,27 @@ def test_rejected_rule_names_the_step_and_shows_outlooks_own_text(tmp_path: Path
     monkeypatch.setattr(Rule, "Enabled", property(lambda self: False, refuse))
     res = apply(ws)
     assert res["errors"] == ["[MRS:A]: turn the rule on: Invalid conditions."]
+    assert ns.server.saves == 0
+
+
+def test_parts_outlook_adds_by_itself_are_accepted_and_named(tmp_path: Path) -> None:
+    ws, ns = make_ws(tmp_path, AB)
+    ns.server.auto_part = ("Conditions", "Importance")
+    res = apply(ws)
+    assert res["ok"] and "by itself: condition 6 (importance)" in res["message"]
+    assert states(ws) == {"A": "applied", "B": "applied"}
+    assert outlook_rules.get_preview(ws)["changes"] == []
+    # A later change by hand is still noticed
+    ns.server.rule("[MRS:A]").Actions.Delete.Enabled = True
+    assert states(ws)["A"] == "modified"
+    details = outlook_rules.get_preview(ws)["changes"][0]["details"]
+    assert any("action 3 (delete)" in d for d in details)
+
+
+def test_risky_action_is_never_accepted(tmp_path: Path) -> None:
+    ws, ns = make_ws(tmp_path, rules_yaml(A='"a@b.c"'))
+    ns.server.auto_part = ("Actions", "Delete")
+    assert apply(ws)["errors"] == ["[MRS:A]: Outlook added action 3 (delete)"]
     assert ns.server.saves == 0
 
 
