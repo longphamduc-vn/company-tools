@@ -282,6 +282,24 @@
   const SOURCE_POLL_MS = 1200;
   const sourceFolderCache = new Map(); // store id -> { folders } | { loading } | { error }
 
+  // Outlook gives every new PST the same name, in the language of Outlook
+  const DEFAULT_PST_NAMES = ["outlook data file", "personal folders", "outlook 데이터 파일", "tệp dữ liệu outlook"];
+
+  /** Name to show for a store (object or name). Names that do not tell files apart are shown with the file name. */
+  function shownStoreName(store) {
+    const all = state.full?.stores_info.stores || [];
+    const s = typeof store === "string"
+      ? all.find((x) => [x.name, x.file_path].some((v) => v && v.toLowerCase() === store.toLowerCase())) || { name: store }
+      : store;
+    const file = (s.file_path || "").split(/[\\/]/).pop();
+    const name = s.name.toLowerCase();
+    const unclear = DEFAULT_PST_NAMES.includes(name) || all.filter((x) => x.name.toLowerCase() === name).length > 1;
+    return file && unclear ? `${file} (${s.name})` : s.name;
+  }
+
+  const shownSourceLabel = (sf) =>
+    (sf.label || "").startsWith(sf.store) ? shownStoreName(sf.store) + sf.label.slice(sf.store.length) : sf.label;
+
   function currentSource() {
     if (state.switchingSource) return state.switchingSource; // the choice being loaded
     const fp = state.full.file_paths || {};
@@ -304,7 +322,7 @@
     const list = [...(state.full.source_folders || [])];
     if (cur.store && !list.some(same)) list.push({ ...cur, label: `${cur.store} / ${sourceLabel(cur.path)}` });
     return list.map((sf) =>
-      `<option value="${esc(sf.store)}||${esc(sf.path)}" ${same(sf) ? "selected" : ""}>${esc(sf.label)}</option>`
+      `<option value="${esc(sf.store)}||${esc(sf.path)}" ${same(sf) ? "selected" : ""}>${esc(shownSourceLabel(sf))}</option>`
     ).join("");
   }
 
@@ -318,8 +336,8 @@
     const choices = open.map((s) => {
       const twin = s.file_path && open.some((o) => o !== s && o.name.toLowerCase() === s.name.toLowerCase());
       return twin
-        ? { id: s.file_path, label: `${s.name} (${s.file_path.split(/[\\/]/).pop()})` }
-        : { id: s.name, label: s.name, path: s.file_path };
+        ? { id: s.file_path, label: shownStoreName(s) }
+        : { id: s.name, label: shownStoreName(s), path: s.file_path };
     });
     const isCur = (c) => [c.id, c.path].some((v) => v && v.toLowerCase() === cur.store.toLowerCase());
     if (cur.store && !choices.some(isCur)) choices.unshift({ id: cur.store, label: cur.store });
@@ -545,7 +563,7 @@
     renderMails();
     const problem = (state.full.warnings || []).find((w) => w.startsWith("Connector read warning"));
     if (problem) toast(problem, "error");
-    else if (saved && !sourceIsLoading()) toast(`${(state.full.mails || []).length} email(s) from ${store} / ${sourceLabel(path)}`, "success");
+    else if (saved && !sourceIsLoading()) toast(`${(state.full.mails || []).length} email(s) from ${shownStoreName(store)} / ${sourceLabel(path)}`, "success");
   }
 
   function sourceIsLoading() {
@@ -614,12 +632,12 @@
       || { name: "No Store Selected", file_path: "", size_gb: 0, max_size_gb: 15, usage_pct: 0, status: "ok" };
 
     const activePath = activeStore.file_path || fp.active_store_file_path || "";
-    document.getElementById("activeStoreName").textContent = activeStore.name || "No Store Selected";
+    document.getElementById("activeStoreName").textContent = (activeStore.name && shownStoreName(activeStore)) || "No Store Selected";
     const pathEl = document.getElementById("activeStorePath");
     pathEl.textContent = activePath || (status.connector === "outlook_com" ? "Click to choose target .pst" : "");
     pathEl.title = activePath || "";
     document.getElementById("btnStorePill").title = activePath
-      ? `Target Store: ${activeStore.name}\nFile: ${activePath}\nClick to manage PST stores & rotation`
+      ? `Target Store: ${shownStoreName(activeStore)}\nFile: ${activePath}\nClick to manage PST stores & rotation`
       : "Manage PST Stores, monitor size, and rotate yearly or on error";
 
     // Column 1: where the emails come from (any open store and folder) + exact .ost/.pst source file path
@@ -1878,7 +1896,7 @@
         <div class="store-card ${s.is_active ? "active" : ""} ${s.status === "error" ? "error" : ""}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div>
-              <strong>${s.store_type === "pst" ? "📦" : "📬"} ${esc(s.name)}</strong>
+              <strong>${s.store_type === "pst" ? "📦" : "📬"} ${esc(shownStoreName(s))}</strong>
               <span class="badge badge-muted">${esc(s.store_type.toUpperCase())}</span>
               ${s.is_active ? `<span class="badge badge-primary">Active</span>` : ""}
               ${s.status === "warning_size" ? `<span class="badge badge-warn">Near Limit (${s.usage_pct}%)</span>` : ""}
@@ -2119,7 +2137,7 @@
   function renderStoreRescueTab() {
     const el = document.getElementById("subtab-store-rescue");
     const stores = state.full.stores_info.stores || [];
-    const storeOpts = stores.map((s) => `<option value="${esc(s.name)}">${esc(s.name)} (${esc(s.store_type.toUpperCase())})</option>`).join("");
+    const storeOpts = stores.map((s) => `<option value="${esc(s.name)}">${esc(shownStoreName(s))} (${esc(s.store_type.toUpperCase())})</option>`).join("");
 
     el.innerHTML = `
       <div class="card">
@@ -2528,7 +2546,7 @@
       const selected = (curActivePath && s.file_path && s.file_path.toLowerCase() === curActivePath.toLowerCase())
         || (!curActivePath && s.name.toLowerCase() === curActiveName.toLowerCase());
       const loc = s.file_path ? ` — ${s.file_path}` : "";
-      return `<option value="${esc(s.name)}||${esc(s.file_path || "")}" ${selected ? "selected" : ""}>${esc(s.name)} [${esc(s.store_type.toUpperCase())}]${esc(loc)}</option>`;
+      return `<option value="${esc(s.name)}||${esc(s.file_path || "")}" ${selected ? "selected" : ""}>${esc(shownStoreName(s))} [${esc(s.store_type.toUpperCase())}]${esc(loc)}</option>`;
     };
 
     let storeOptions = "";
@@ -2924,7 +2942,7 @@
     const modified = status?.supported === false ? [] : outlookFoldersIn("modified");
     slot.innerHTML = outlookSummaryHtml()
       + (status?.target_store_changed
-        ? noteHtml("warning", `⚠ The rules in Outlook still point to the previous PST. Applying points them to <strong>${esc(status.target_store)}</strong>.`) : "")
+        ? noteHtml("warning", `⚠ The rules in Outlook still point to the previous PST. Applying points them to <strong>${esc(shownStoreName(status.target_store))}</strong>.`) : "")
       + (modified.length && phase !== "result"
         ? noteHtml("warning", `⚠ <strong>Applying overwrites the edits made in Outlook</strong> for:${listHtml(modified.map((f) => f.folder_path))}`) : "");
   }
@@ -3092,12 +3110,12 @@
 
     let inner = "";
     if (run.phase === "running") {
-      inner = `<div role="status">⏳ Outlook is running ${plural(run.ruleNames.length, "rule")} on <strong>${esc(run.source.label)}</strong>. This can take several minutes, and Outlook itself may not respond meanwhile. You can close this window and keep working here.<div id="outlookProgress" class="muted"></div></div>
+      inner = `<div role="status">⏳ Outlook is running ${plural(run.ruleNames.length, "rule")} on <strong>${esc(shownSourceLabel(run.source))}</strong>. This can take several minutes, and Outlook itself may not respond meanwhile. You can close this window and keep working here.<div id="outlookProgress" class="muted"></div></div>
         <div style="margin-top:6px;"><button type="button" id="btnRunNowStop" class="btn btn-sm btn-secondary" ${run.stopping ? "disabled" : ""}>${run.stopping ? "Stopping after this rule..." : "Stop after this rule"}</button></div>`;
     } else if (run.phase === "confirm") {
       inner = noteHtml("warning", `
         <strong>⚠ This cannot be undone in this app.</strong>
-        Outlook itself will run ${plural(run.ruleNames.length, "rule")} on the mail already in <strong>${esc(run.source.label)}</strong>
+        Outlook itself will run ${plural(run.ruleNames.length, "rule")} on the mail already in <strong>${esc(shownSourceLabel(run.source))}</strong>
         and file every match. This app keeps no record of it, so History has no Undo for it.`, "alert") + `
         <div class="action-row">
           <button type="button" id="btnRunNowConfirm" class="btn btn-sm btn-danger">Run in Outlook, no undo</button>
@@ -3123,7 +3141,7 @@
             </label>
             <label>Mail folder to go through
               <select id="selRunNowSource">
-                ${sources.map((s, i) => `<option value="${i}" ${s.store === state.full.file_paths?.source_store_name ? "selected" : ""}>${esc(s.label)}</option>`).join("")}
+                ${sources.map((s, i) => `<option value="${i}" ${s.store === state.full.file_paths?.source_store_name ? "selected" : ""}>${esc(shownSourceLabel(s))}</option>`).join("")}
               </select>
             </label>
           </div>
@@ -3348,6 +3366,21 @@
     await finishYearJob(job, res);
   }
 
+  const NEW_PST = "*new*"; // target value; "*" cannot be part of a name made here
+
+  /** The PST named after each year, or a new one. Nothing is created or moved before the user confirms. */
+  function chooseYearTargets() {
+    const yr = state.year;
+    const names = new Map(yearPstStores().map((s) => [s.name.toLowerCase(), s.name]));
+    const source = (state.full.stores_info.stores || []).find((s) => s.name.toLowerCase() === yr.scan.store.toLowerCase());
+    yr.targets = {};
+    for (const y of yr.scan.years || []) {
+      // This year's mail stays in the mailbox, where it is still needed on other devices
+      if (y.already_in_place || (y.is_current_year && source?.store_type !== "pst")) continue;
+      yr.targets[y.year] = names.get((y.suggested_store || "").toLowerCase()) || NEW_PST;
+    }
+  }
+
   async function finishYearJob(job, res) {
     const yr = state.year;
     yr.job = null;
@@ -3357,11 +3390,7 @@
         yr.scanJobId = job.id;
         yr.store = res.result.store || yr.store;
         yr.targets = {};
-        const names = new Map(yearPstStores().map((s) => [s.name.toLowerCase(), s.name]));
-        for (const y of res.result.years || []) {
-          const match = !y.is_current_year && y.suggested_store ? names.get(y.suggested_store.toLowerCase()) : null;
-          if (match) yr.targets[y.year] = match;
-        }
+        chooseYearTargets();
         yr.phase = "review";
       } else {
         yr.phase = "setup";
@@ -3432,13 +3461,25 @@
     yr.error = "";
     renderYearSplit();
     try {
+      for (const y of yr.scan.years.filter((x) => yr.targets[x.year] === NEW_PST)) {
+        yr.step = `Creating ${y.suggested_new.name}...`;
+        renderYearSplit();
+        const made = await api("/api/year-split/create-store", {
+          method: "POST",
+          body: JSON.stringify({ year: y.year, name: y.suggested_new.name, path: y.suggested_new.path }),
+        });
+        addYearStore(made.store);
+        yr.targets[y.year] = made.store.name; // kept when a later step fails, so it is not created twice
+      }
+      yr.step = "";
       const res = await api("/api/year-split/move", {
         method: "POST",
         body: JSON.stringify({ scan_job_id: yr.scanJobId, targets: yr.targets }),
       });
       startYearJob(res.job_id, "move");
     } catch (err) {
-      yr.error = `The move could not start: ${err.message}`;
+      yr.step = "";
+      yr.error = `The move could not start: ${err.message} No mail was moved.`;
       if (err.status === 404) {
         Object.assign(yr, { phase: "setup", scan: null, scanJobId: "", targets: {} });
         saveYearSession();
@@ -3446,6 +3487,14 @@
         yr.phase = "confirm";
       }
       renderYearSplit();
+    }
+  }
+
+  /** The new store must be selectable even if Outlook lists it a moment later. */
+  function addYearStore(store) {
+    const stores = state.full.stores_info.stores;
+    if (!stores.some((s) => s.name.toLowerCase() === store.name.toLowerCase())) {
+      stores.push({ store_type: "pst", status: "ok", size_gb: 0, ...store });
     }
   }
 
@@ -3469,11 +3518,7 @@
         body: JSON.stringify({ year: form.year, name: form.name, path: form.path }),
       });
       await loadAll(true);
-      // The new store must be selectable even if Outlook lists it a moment later
-      const stores = state.full.stores_info.stores;
-      if (!stores.some((s) => s.name.toLowerCase() === res.store.name.toLowerCase())) {
-        stores.push({ store_type: "pst", status: "ok", size_gb: 0, ...res.store });
-      }
+      addYearStore(res.store);
       yr.targets[form.year] = res.store.name;
       if (yr.create === form) yr.create = null;
       toast(`Created '${res.store.name}'. Your active store did not change.`, "success");
@@ -3492,11 +3537,15 @@
     for (const y of yr.scan?.years || []) {
       const store = yr.targets[y.year];
       if (!store) continue;
-      const row = byStore.get(store) || { store, years: [], count: 0, bytes: 0 };
+      const isNew = store === NEW_PST;
+      const key = isNew ? `${NEW_PST}${y.year}` : store;
+      const row = byStore.get(key) || {
+        store: isNew ? y.suggested_new.name : store, newPath: isNew ? y.suggested_new.path : "", years: [], count: 0, bytes: 0,
+      };
       row.years.push(y.year);
       row.count += y.count;
       row.bytes += y.size_bytes;
-      byStore.set(store, row);
+      byStore.set(key, row);
     }
     const rows = [...byStore.values()];
     return { rows, count: rows.reduce((n, r) => n + r.count, 0), bytes: rows.reduce((n, r) => n + r.bytes, 0) };
@@ -3507,7 +3556,7 @@
   const yearSize = (bytes) => formatBytes(bytes) || "0 B";
   const yearPlace = () => {
     const src = state.year.scan || { store: state.year.store, folder_path: state.year.folder };
-    return `${esc(src.store)} / ${esc(src.folder_path || "whole store")}`;
+    return `${esc(shownStoreName(src.store))} / ${esc(src.folder_path || "whole store")}`;
   };
 
   function yearSetupHtml() {
@@ -3518,7 +3567,7 @@
       <div class="form-grid">
         <label for="selYearStore">Store
           <select id="selYearStore">${stores.map((s) =>
-            `<option value="${esc(s.name)}" ${s.name === yr.store ? "selected" : ""}>${esc(s.name)} (${esc((s.store_type || "").toUpperCase())})</option>`).join("")}</select>
+            `<option value="${esc(s.name)}" ${s.name === yr.store ? "selected" : ""}>${esc(shownStoreName(s))} (${esc((s.store_type || "").toUpperCase())})</option>`).join("")}</select>
         </label>
         <label for="selYearFolder">Folder
           <select id="selYearFolder">
@@ -3538,7 +3587,7 @@
 
   function yearJobHtml() {
     const job = state.year.job;
-    if (!job) return `<div role="status">⏳ Starting...</div>`;
+    if (!job) return `<div role="status">⏳ ${esc(state.year.step || "Starting...")}</div>`;
     if (job.stalled) {
       return noteHtml("error", `Lost contact with the app: ${esc(job.stalled)} The ${job.kind === "move" ? "move" : "scan"} may still be running.`, "alert");
     }
@@ -3591,8 +3640,9 @@
           <td class="num">${Number(y.count).toLocaleString("en-US")}</td>
           <td class="num">${yearSize(y.size_bytes)}</td>
           <td><select id="selYearTarget${esc(y.year)}" data-year-target="${esc(y.year)}" aria-label="Where to put mail sent in ${esc(y.year)}">
-            <option value="">Keep in place</option>
-            ${stores.map((s) => `<option value="${esc(s.name)}" ${yr.targets[y.year] === s.name ? "selected" : ""}>${esc(s.name)}${s.status === "over_limit" ? " (over its size limit)" : ""}</option>`).join("")}
+            <option value="">Keep in place${y.already_in_place ? " (this file is for this year)" : ""}</option>
+            ${y.suggested_new?.name ? `<option value="${NEW_PST}" ${yr.targets[y.year] === NEW_PST ? "selected" : ""}>➕ New file: ${esc(y.suggested_new.name)}</option>` : ""}
+            ${stores.map((s) => `<option value="${esc(s.name)}" title="${esc(s.file_path || "")}" ${yr.targets[y.year] === s.name ? "selected" : ""}>${esc(shownStoreName(s))}${s.status === "over_limit" ? " (over its size limit)" : ""}</option>`).join("")}
           </select></td>
           <td><button type="button" class="btn btn-xs btn-secondary" data-year-create="${esc(y.year)}" aria-label="Create new PST for ${esc(y.year)}" aria-expanded="${Boolean(form)}">Create new PST...</button></td>
         </tr>
@@ -3616,7 +3666,11 @@
 
     return `
       ${warnings}
-      <div>Found <strong>${plural(scan.total, "email")}</strong> in <strong>${yearPlace()}</strong>. Choose where each year goes.</div>
+      <div>Found <strong>${plural(scan.total, "email")}</strong> in <strong>${yearPlace()}</strong>. Each year is set to the PST named after it, or to a new file. Nothing is created or moved until you confirm.</div>
+      <div class="action-row">
+        <button type="button" id="btnYearAuto" class="btn btn-sm btn-secondary">Choose by year</button>
+        <button type="button" id="btnYearKeepAll" class="btn btn-sm btn-secondary">Keep all in place</button>
+      </div>
       <table class="data-table">
         <thead><tr><th scope="col">Sent in</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th><th scope="col">Move to</th><th scope="col">New file</th></tr></thead>
         <tbody>${rows}</tbody>
@@ -3629,7 +3683,7 @@
     const stores = state.full.stores_info.stores || [];
     const sourceType = stores.find((s) => s.name.toLowerCase() === (state.year.scan.store || "").toLowerCase())?.store_type;
     const full = plan.rows.map((r) => {
-      const s = stores.find((x) => x.name === r.store);
+      const s = r.newPath ? { max_size_gb: state.full.stores_info.policy.max_size_gb } : stores.find((x) => x.name === r.store);
       const after = (s?.size_gb || 0) + r.bytes / 1024 ** 3;
       return s?.max_size_gb && after > s.max_size_gb
         ? `${r.store} would grow to about ${after.toFixed(1)} GB, over your limit of ${s.max_size_gb} GB.` : "";
@@ -3639,7 +3693,7 @@
       <table class="data-table">
         <thead><tr><th scope="col">To PST</th><th scope="col">Years</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th></tr></thead>
         <tbody>${plan.rows.map((r) => `
-          <tr><th scope="row" class="wrap-anywhere">${esc(r.store)}</th><td>${esc(r.years.join(", "))}</td><td class="num">${r.count.toLocaleString("en-US")}</td><td class="num">${yearSize(r.bytes)}</td></tr>`).join("")}
+          <tr><th scope="row" class="wrap-anywhere">${esc(shownStoreName(r.store))}${r.newPath ? ` <span class="badge badge-primary">New file</span><br/><span class="muted">${esc(r.newPath)}</span>` : ""}</th><td>${esc(r.years.join(", "))}</td><td class="num">${r.count.toLocaleString("en-US")}</td><td class="num">${yearSize(r.bytes)}</td></tr>`).join("")}
           <tr><th scope="row">Total</th><td></td><td class="num"><strong>${plan.count.toLocaleString("en-US")}</strong></td><td class="num"><strong>${yearSize(plan.bytes)}</strong></td></tr>
         </tbody>
       </table>
@@ -3715,6 +3769,8 @@
     on("btnYearScan", startYearScan);
     on("btnYearStop", cancelYearJob);
     on("btnYearRetry", () => { yr.job.stalled = ""; yr.job.failures = 0; renderYearSplit(); scheduleYearPoll(0); });
+    on("btnYearAuto", () => { chooseYearTargets(); renderYearSplit(); document.getElementById("btnYearAuto").focus(); });
+    on("btnYearKeepAll", () => { yr.targets = {}; renderYearSplit(); document.getElementById("btnYearKeepAll").focus(); });
     on("btnYearBack", toSetup);
     on("btnYearReview", () => { yr.create = null; go("confirm"); });
     on("btnYearToReview", () => go("review"));

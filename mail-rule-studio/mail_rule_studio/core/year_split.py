@@ -75,6 +75,10 @@ def mail_year(header: MailHeader) -> Optional[int]:
     return int(text[:4]) if text[:4].isdigit() else None
 
 
+def name_has_year(name: str, year: int) -> bool:
+    return bool(re.search(rf"(?<!\d){year}(?!\d)", name))
+
+
 def pick_store_for_year(stores: list[StoreHealthInfo], year: int, policy: StorePolicy) -> Optional[str]:
     """Latest mounted PST whose name contains `year` and that is below the size limit."""
     pattern_names = set()
@@ -94,7 +98,7 @@ def pick_store_for_year(stores: list[StoreHealthInfo], year: int, policy: StoreP
         for s in stores
         if s.store_type == "pst"
         and s.status in ("ok", "warning_size")
-        and re.search(rf"(?<!\d){year}(?!\d)", s.name)
+        and name_has_year(s.name, year)
     ]
     return max(fits, key=rank).name if fits else None
 
@@ -289,6 +293,8 @@ class YearSplitManager:
 
     def _scan_result(self, job: YearSplitJob, folder: str, warnings: list[str]) -> dict[str, Any]:
         stores = self._stores(job.connector)
+        source = next((s for s in stores if s.name.strip().casefold() == job.store.strip().casefold()), None)
+        others = [s for s in stores if s is not source]
         policy = self._ws.storage_config.store_policy
         current_year = datetime.now().year
         counts: dict[int, list[int]] = {}
@@ -310,7 +316,11 @@ class YearSplitManager:
                     "count": count,
                     "size_bytes": size_bytes,
                     "is_current_year": year == current_year,
-                    "suggested_store": pick_store_for_year(stores, year, policy),
+                    # Mail of 2026 in a PST called "store-2026" is already where it belongs
+                    "already_in_place": bool(
+                        source and source.store_type == "pst" and name_has_year(source.name, year)
+                    ),
+                    "suggested_store": pick_store_for_year(others, year, policy),
                     "suggested_new": {"name": new_name, "path": new_path},
                 }
             )

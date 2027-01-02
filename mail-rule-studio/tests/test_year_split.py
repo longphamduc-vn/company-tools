@@ -1208,3 +1208,16 @@ def test_move_target_is_looked_up_again_after_a_failure() -> None:
     ns.GetItemFromID = good
     conn.move_mail(MailMessage(entry_id="d"), "New", "T", ActionConfig())
     assert [i.EntryID for i in store.root.Folders[0].items] == ["d"]
+
+
+def test_scan_keeps_the_year_of_the_source_file_and_never_suggests_the_source(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("store-2025")
+    fake.add_store("Mail_2024_01")
+    for year in (2024, 2025):
+        fake.add_mail(str(year), f"{year}-05-01", folder="T", store="store-2025")
+    job_id = ws.year_split.start_scan("store-2025")
+    _wait(ws, job_id)
+    years = {y["year"]: y for y in ws.year_split.get_job(job_id).public()["result"]["years"]}
+    assert years[2025]["already_in_place"] is True and years[2025]["suggested_store"] is None
+    assert years[2024]["already_in_place"] is False and years[2024]["suggested_store"] == "Mail_2024_01"

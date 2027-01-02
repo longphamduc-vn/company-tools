@@ -33,7 +33,8 @@
    - **Run on existing mail** nhờ Outlook chạy rule trên mail cũ; thao tác này **không hoàn tác được** trong app.
 5. **Tách mail theo năm gửi (Split by Year)**:
    - Chỉ chạy khi bạn yêu cầu: quét, xem số mail từng năm, chọn PST đích rồi xác nhận. Có tiến độ, nút dừng và Undo.
-   - Chỉ tạo file PST mới khi bạn bấm tạo; việc này không làm đổi PST đang dùng.
+   - Sau khi quét, app tự chọn PST có năm trong tên cho từng năm, hoặc đề xuất file mới. Năm trùng với tên file nguồn được giữ nguyên. Bạn vẫn đổi được từng năm.
+   - Chỉ tạo file PST mới khi bạn xác nhận chuyển hoặc bấm tạo; việc này không làm đổi PST đang dùng.
    - **Mail chuyển vào PST sẽ rời máy chủ** và chỉ còn trên máy này. Hãy sao lưu các file PST.
 6. **Chế độ Sandbox Offline**: thử các tính năng mà không cần Outlook.
 
