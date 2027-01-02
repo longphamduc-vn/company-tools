@@ -696,9 +696,10 @@ def move_folder(nodes: list[TreeNode], source_path: str, target_parent_path: str
     node = find_node(nodes, src)
     if node is None:
         raise ValueError(f"Folder not found: {src}")
-    target_list = nodes if not dst else find_node(nodes, dst).children  # type: ignore[union-attr]
-    if dst and find_node(nodes, dst) is None:
-        raise ValueError(f"Target folder not found: {dst}")
+    parent = find_node(nodes, dst) if dst else None
+    if dst and parent is None:
+        raise ValueError(f"Target folder not found in your own rules: {dst}")
+    target_list = parent.children if parent is not None else nodes
     if any(n is not node and n.name.lower() == node.name.lower() for n in target_list):
         raise ValueError(f"Target folder already contains '{node.name}'.")
     detached = _detach_node(nodes, src)

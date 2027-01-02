@@ -366,3 +366,63 @@ def test_parallel_edits_are_not_lost(tmp_path: Path) -> None:
         t.join()
     assert len(ws.personal_doc.tree) == 13
     assert not list(ws.data_dir.glob("*.tmp"))
+
+
+# --- Tree edits must not wait for Outlook ----------------------------------
+
+TREE = 'tree:\n  B:\n    _rule: ["x@c.com"]\n  A: {}\n'
+
+
+def _count_outlook_reads(fake: FakeOutlook, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    for name in ("get_status", "list_stores", "list_source_folders", "fetch_mails", "load_mail_details"):
+        real = getattr(fake, name)
+        monkeypatch.setattr(fake, name, lambda *a, _n=name, _r=real, **k: (calls.append(_n), _r(*a, **k))[1])
+    return calls
+
+
+def test_tree_edit_reuses_the_last_outlook_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, fake = _real(tmp_path, TREE, [_mail("1", details_loaded=False)])
+    full = ws.get_full_state()
+    calls = _count_outlook_reads(fake, monkeypatch)
+
+    ws.move_folder_node("B", "A")
+    state = ws.get_edit_state()
+
+    assert calls == []
+    assert state["dry_run"]["folder_counts"] == {"A/B": 1}
+    for key in ("status", "stores_info", "source_folders", "warnings"):
+        assert state[key] == full[key]
+
+    # A rule that needs the full mail still gets it
+    fake.details["1"] = _mail("1", body_text="hello", details_loaded=True)
+    ws.add_rules_to_folder("A", [{"body": "hello"}])
+    ws.get_edit_state()
+    assert calls == ["load_mail_details"]
+
+
+def test_edit_state_reads_outlook_again_when_the_last_read_is_outdated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws, fake = _real(tmp_path, TREE, [_mail("1")])
+    ws.get_full_state()
+    calls = _count_outlook_reads(fake, monkeypatch)
+
+    fake.mails = []
+    ws.invalidate_inbox_cache()  # what every mail move does
+    assert ws.get_edit_state()["mails"] == []
+    assert "fetch_mails" in calls
+
+    calls.clear()
+    cfg = ws.storage_config
+    cfg.store_policy.active_store = StoreRef(name="Other", path="D:\\none\\Other.pst")
+    ws.save_storage(cfg)
+    ws.get_edit_state()
+    assert "list_stores" in calls
+
+
+def test_moving_a_folder_to_a_missing_parent_is_a_clear_error(tmp_path: Path) -> None:
+    ws, _ = _real(tmp_path, TREE)
+    with pytest.raises(ValueError, match="Target folder not found"):
+        ws.move_folder_node("B", "Nowhere")
+    assert find_node(ws.personal_doc.tree, "B") is not None

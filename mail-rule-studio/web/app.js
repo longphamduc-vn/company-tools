@@ -74,6 +74,8 @@
     renamingFolderPath: null,      // inline rename state (no browser prompt!)
     addingSubfolderUnder: null,    // inline subfolder add state (rapid Enter entry!)
     dragPayload: null,
+    sortTree: localStorage.getItem("mrs_sort_tree") !== "0",
+    yamlTree: [],
     pendingDrop: null,
     pendingMoveRule: null,
     advRuleTargetFolder: null,
@@ -147,35 +149,62 @@
   // -------------------------------------------------------------------------
   async function loadAll(preserveSelection = true, forceRefresh = false) {
     try {
-      const fullState = await api(`/api/state${forceRefresh ? "?refresh=true" : ""}`);
-      state.full = fullState;
-      const allMails = fullState.mails || [];
-      state.mails = filterLocalMails(allMails);
-
-      if (!preserveSelection || !state.selectedFolderPath || !findTreeNode(fullState.effective_doc.tree, state.selectedFolderPath)) {
-        const flat = flattenTree(fullState.effective_doc.tree);
-        const preferred = flat.find((x) => x.path.toLowerCase() === "team 1/part 1") || flat[0];
-        state.selectedFolderPath = preferred ? preferred.path : null;
-      }
-
-      const mailMeta = {
-        total: allMails.length,
-        filtered: state.mails.length,
-        matched_count: fullState.dry_run.matched_count,
-        unmatched_count: fullState.dry_run.unmatched_count,
-      };
-
-      renderTopbar();
-      renderWarnings();
-      renderMails(mailMeta);
-      renderTree();
-      renderInspector();
-      renderDryRunTab();
-      renderHistoryTab();
-      loadOutlookStatus();
+      let fullState;
+      let seq;
+      do { // an edit finished while this was loading: what came back may be older than the edit
+        seq = editSeq;
+        fullState = await api(`/api/state${forceRefresh ? "?refresh=true" : ""}`);
+      } while (seq !== editSeq);
+      applyState(fullState, preserveSelection);
     } catch (err) {
       toast(`Failed to load workspace: ${err.message}`, "error");
     }
+  }
+
+  const naturalOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+  function sortTree(nodes) {
+    return (nodes || [])
+      .map((n) => ({ ...n, children: sortTree(n.children) }))
+      .sort((a, b) => naturalOrder.compare(a.name, b.name));
+  }
+
+  // Display only: the YAML order also decides which folder wins a tie, so sorting must not rewrite it
+  function applyTreeOrder() {
+    state.full.effective_doc.tree = state.sortTree ? sortTree(state.yamlTree) : state.yamlTree;
+    const btn = document.getElementById("btnSortTree");
+    btn.setAttribute("aria-pressed", String(state.sortTree));
+    btn.textContent = state.sortTree ? "A→Z ✓" : "A→Z";
+  }
+
+  function applyState(fullState, preserveSelection = true) {
+    state.full = fullState;
+    state.yamlTree = fullState.effective_doc.tree || [];
+    applyTreeOrder();
+    const allMails = fullState.mails || [];
+    state.mails = filterLocalMails(allMails);
+
+    if (!preserveSelection || !state.selectedFolderPath || !findTreeNode(fullState.effective_doc.tree, state.selectedFolderPath)) {
+      const flat = flattenTree(fullState.effective_doc.tree);
+      const preferred = flat.find((x) => x.path.toLowerCase() === "team 1/part 1") || flat[0];
+      state.selectedFolderPath = preferred ? preferred.path : null;
+    }
+
+    const mailMeta = {
+      total: allMails.length,
+      filtered: state.mails.length,
+      matched_count: fullState.dry_run.matched_count,
+      unmatched_count: fullState.dry_run.unmatched_count,
+    };
+
+    renderTopbar();
+    renderWarnings();
+    renderMails(mailMeta);
+    renderTree();
+    renderInspector();
+    renderDryRunTab();
+    renderHistoryTab();
+    loadOutlookStatus();
   }
 
   async function reloadMailsOnly() {
@@ -728,10 +757,7 @@
         openMoveRuleModal(payload.sourcePath, payload.ruleId, path);
       } else if (payload.type === "folder") {
         if (payload.folderPath.toLowerCase() === path.toLowerCase()) return;
-        await mutateAndReload(() => api("/api/tree/folder/move", {
-          method: "POST",
-          body: JSON.stringify({ source_path: payload.folderPath, target_parent_path: path }),
-        }), `Moved folder into '${path}'`);
+        await moveFolder(payload.folderPath, path);
       }
     });
 
@@ -2039,22 +2065,14 @@
     pm.targetPath = document.getElementById("selMoveRuleTarget").value;
     closeModal("moveRuleModal");
 
-    try {
-      await api("/api/tree/rule/move", {
-        method: "POST",
-        body: JSON.stringify({
-          source_path: pm.sourcePath,
-          rule_id: pm.ruleId,
-          target_path: pm.targetPath,
-        }),
-      });
-      state.selectedFolderPath = pm.targetPath;
-      expandAncestors(pm.targetPath);
-      await loadAll(true);
-      toast(`Moved rule to '${pm.targetPath}'. Click Apply to Outlook to use it for new mail.`, "success");
-    } catch (err) {
-      toast(`Failed to move rule: ${err.message}`, "error");
-    }
+    await mutateAndReload(() => api("/api/tree/rule/move", {
+      method: "POST",
+      body: JSON.stringify({
+        source_path: pm.sourcePath,
+        rule_id: pm.ruleId,
+        target_path: pm.targetPath,
+      }),
+    }), `Moved rule to '${pm.targetPath}'. Click Apply to Outlook to use it for new mail.`, pm.targetPath);
   }
 
   // -------------------------------------------------------------------------
@@ -3403,18 +3421,47 @@
     }
   }
 
-  async function mutateAndReload(fn, okMsg = "", selectPath = null) {
-    try {
-      await fn();
-      if (selectPath) {
-        state.selectedFolderPath = selectPath;
-        expandAncestors(selectPath);
+  let editSeq = 0;
+  let editsPending = 0;
+  let editQueue = Promise.resolve();
+
+  /** Edits run one after another, and use the state the server returns instead of loading it again. */
+  function mutateAndReload(fn, okMsg = "", selectPath = null) {
+    const treeEl = document.getElementById("folderTree");
+    const run = async () => {
+      try {
+        const res = await fn();
+        editSeq += 1;
+        if (selectPath) {
+          state.selectedFolderPath = selectPath;
+          expandAncestors(selectPath);
+        }
+        if (res?.state?.effective_doc) applyState(res.state);
+        else await loadAll(true);
+        if (okMsg) toast(okMsg, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        editsPending -= 1;
+        if (!editsPending) treeEl.removeAttribute("aria-busy");
       }
-      await loadAll(true);
-      if (okMsg) toast(okMsg, "success");
-    } catch (err) {
-      toast(err.message, "error");
-    }
+    };
+    editsPending += 1;
+    treeEl.setAttribute("aria-busy", "true");
+    editQueue = editQueue.then(run);
+    return editQueue;
+  }
+
+  async function moveFolder(sourcePath, targetParent) {
+    const cut = sourcePath.lastIndexOf("/");
+    const parent = cut < 0 ? "" : sourcePath.slice(0, cut);
+    if (parent.toLowerCase() === targetParent.toLowerCase()) return; // already there
+    const name = sourcePath.slice(cut + 1);
+    await mutateAndReload(() => api("/api/tree/folder/move", {
+      method: "POST",
+      body: JSON.stringify({ source_path: sourcePath, target_parent_path: targetParent }),
+    }), targetParent ? `Moved folder into '${targetParent}'` : "Moved folder to root level",
+    targetParent ? `${targetParent}/${name}` : name);
   }
 
   const modalOpeners = new Map();
@@ -3549,6 +3596,14 @@
       renderTree();
     };
 
+    document.getElementById("btnSortTree").onclick = () => {
+      state.sortTree = !state.sortTree;
+      localStorage.setItem("mrs_sort_tree", state.sortTree ? "1" : "0");
+      if (!state.full) return;
+      applyTreeOrder();
+      renderTree();
+    };
+
     // Connector toggle
     document.getElementById("btnConnectorToggle").onclick = async () => {
       const next = state.full.status.connector === "sandbox" ? "outlook_com" : "sandbox";
@@ -3619,10 +3674,7 @@
         try { payload = JSON.parse(e.dataTransfer.getData("text/plain")); } catch { return; }
       }
       if (payload && payload.type === "folder") {
-        await mutateAndReload(() => api("/api/tree/folder/move", {
-          method: "POST",
-          body: JSON.stringify({ source_path: payload.folderPath, target_parent_path: "" }),
-        }), "Moved folder to root level");
+        await moveFolder(payload.folderPath, "");
       }
     });
 

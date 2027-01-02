@@ -534,6 +534,9 @@ code {
 
 .tree-folder-row.disabled { opacity: 0.55; }
 
+#folderTree { transition: opacity 0.15s; }
+#folderTree[aria-busy="true"] { opacity: 0.55; cursor: progress; transition-delay: 0.2s; }
+
 .tree-folder-row.drop-target {
   background: #dbeafe !important;
   border-color: var(--primary) !important;

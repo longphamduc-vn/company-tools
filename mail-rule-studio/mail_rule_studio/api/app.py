@@ -384,7 +384,7 @@ def create_app(
     def api_create_folder(req: CreateFolderReq) -> dict[str, Any]:
         try:
             _, created_path = ws.create_folder_node(req.parent_path, req.name)
-            return {"ok": True, "folder_path": created_path, "state": ws.get_full_state()}
+            return {"ok": True, "folder_path": created_path, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -401,7 +401,7 @@ def create_app(
                 actions=req.actions,
                 remap_folder=req.remap_folder,
             )
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -409,7 +409,7 @@ def create_app(
     def api_move_folder(req: MoveFolderReq) -> dict[str, Any]:
         try:
             ws.move_folder_node(req.source_path, req.target_parent_path)
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -417,7 +417,7 @@ def create_app(
     def api_delete_folder(req: DeleteFolderReq) -> dict[str, Any]:
         try:
             ws.remove_folder_node(req.folder_path)
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -430,7 +430,7 @@ def create_app(
                 create_subfolder=req.create_subfolder,
                 inherit_parent=req.inherit_parent,
             )
-            return {"ok": True, "target_folder_path": target_path, "state": ws.get_full_state()}
+            return {"ok": True, "target_folder_path": target_path, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -438,7 +438,7 @@ def create_app(
     def api_update_rule(req: UpdateRuleReq) -> dict[str, Any]:
         try:
             ws.update_rule_in_folder(req.folder_path, req.rule_id, req.rule)
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -446,7 +446,7 @@ def create_app(
     def api_delete_rule(req: DeleteRuleReq) -> dict[str, Any]:
         try:
             ws.delete_rule_from_folder(req.folder_path, req.rule_id)
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -454,7 +454,7 @@ def create_app(
     def api_move_rule(req: MoveRuleReq) -> dict[str, Any]:
         try:
             ws.move_rule(source_path=req.source_path, rule_id=req.rule_id, target_path=req.target_path)
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -474,7 +474,7 @@ def create_app(
     def api_save_yaml(req: SaveYamlReq) -> dict[str, Any]:
         try:
             ws.save_raw_personal_yaml(req.yaml_text)
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid YAML: {exc}") from exc
 
@@ -486,7 +486,7 @@ def create_app(
     def api_update_team_sources(req: TeamSourcesReq) -> dict[str, Any]:
         try:
             ws.update_team_sources(req.team_sources)
-            return {"ok": True, "state": ws.get_full_state()}
+            return {"ok": True, "state": ws.get_edit_state()}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

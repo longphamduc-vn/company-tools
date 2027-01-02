@@ -213,6 +213,9 @@ class WorkspaceManager:
         self._dropped_mail_cache: dict[str, MailMessage] = {}
         self._inbox_cache: Optional[tuple[float, str, str, int, list[MailMessage]]] = None
         self._inbox_cache_ttl_s: float = 15.0
+        # What the last full refresh read from Outlook, reused after edits that only touch the YAML
+        self._outlook_snapshot: Optional[dict[str, Any]] = None
+        self._outlook_generation = 0
         # (path, error) of the last automatic PST creation, so a blocked folder is not retried on every refresh
         self._auto_create_failure: Optional[tuple[str, str]] = None
 
@@ -223,6 +226,8 @@ class WorkspaceManager:
 
     def invalidate_inbox_cache(self) -> None:
         self._inbox_cache = None
+        self._outlook_snapshot = None
+        self._outlook_generation += 1
 
     def _bind_profile_dir(self) -> None:
         self.data_dir = self.sandbox_data_dir if self._active_mode == "demo" else self.real_data_dir
@@ -726,12 +731,26 @@ class WorkspaceManager:
         else:
             mails = self._fetch_inbox_live(use_store, use_path, limit)
 
-        if include_dropped and self.storage_config.connector == "outlook_com" and self._dropped_mail_cache:
-            existing_ids = {m.entry_id for m in mails}
-            for dm in self._dropped_mail_cache.values():
-                if dm.entry_id not in existing_ids:
-                    mails.insert(0, dm)
-        return mails
+        return self._with_dropped(mails) if include_dropped else mails
+
+    def _with_dropped(self, mails: list[MailMessage]) -> list[MailMessage]:
+        if self.storage_config.connector != "outlook_com":
+            return mails
+        existing_ids = {m.entry_id for m in mails}
+        out = list(mails)
+        for dm in list(self._dropped_mail_cache.values()):
+            if dm.entry_id not in existing_ids:
+                out.insert(0, dm)
+        return out
+
+    def _snapshot_key(self) -> tuple[Any, ...]:
+        active = self.storage_config.store_policy.active_store
+        return (
+            self._active_mode,
+            str(self.data_dir),
+            self.active_source_folder(),
+            (active.name, active.path) if active else None,
+        )
 
     def _fetch_inbox_live(self, use_store: str, use_path: str, limit: int) -> list[MailMessage]:
         conn = self.get_connector()
@@ -745,16 +764,30 @@ class WorkspaceManager:
             self._inbox_cache = (time.monotonic(), use_store, use_path, limit, [m.model_copy(deep=True) for m in mails])
         return mails
 
-    def get_full_state(self, force_refresh_mails: bool = False) -> dict[str, Any]:
+    def get_edit_state(self) -> dict[str, Any]:
+        """Full state after a YAML-only edit: reuses what was last read from Outlook, so the UI never waits for it."""
+        return self.get_full_state(reuse_outlook=True)
+
+    def get_full_state(self, force_refresh_mails: bool = False, reuse_outlook: bool = False) -> dict[str, Any]:
+        snap = self._outlook_snapshot if reuse_outlook else None
+        if snap is not None and snap["key"] != self._snapshot_key():
+            snap = None
         conn = self.get_connector()
-        status = conn.get_status()
+        status = snap["status"] if snap else conn.get_status()
         eff_doc, warnings = self.effective_doc()
+        doc_warnings = len(warnings)
         personal = self.personal_doc
 
         mails: list[MailMessage] = []
         source_folders: list[dict[str, str]] = []
         raw_stores: list[Any] = []
-        if status.get("connected"):
+        if snap:
+            raw_stores = snap["stores"]
+            source_folders = snap["sources"]
+            warnings.extend(snap["warnings"])
+            # Only opens mails in Outlook when the edit added a rule that needs more than the list shows
+            mails = self.hydrate_for_rules(eff_doc, self._with_dropped(snap["mails"]))
+        elif status.get("connected"):
             try:
                 raw_stores = conn.list_stores()
                 if self._active_mode == "real":
@@ -795,8 +828,18 @@ class WorkspaceManager:
                         f"Active store '{active_ref.name}' is not open in Outlook ({active_ref.path}). "
                         "Attach it or choose another store; rules will not run until then."
                     )
+                generation = self._outlook_generation  # the steps above may invalidate what was read before
                 mails = self.fetch_inbox_mails(limit=limit, force_refresh=force_refresh_mails, include_dropped=True)
                 mails = self.hydrate_for_rules(eff_doc, mails)
+                if self._active_mode == "real" and generation == self._outlook_generation:
+                    self._outlook_snapshot = {
+                        "key": self._snapshot_key(),
+                        "status": status,
+                        "stores": raw_stores,
+                        "sources": source_folders,
+                        "mails": mails,
+                        "warnings": warnings[doc_warnings:],
+                    }
             except Exception as exc:
                 warnings.append(f"Connector read warning: {exc}")
 

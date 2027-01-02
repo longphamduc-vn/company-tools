@@ -8,7 +8,8 @@
    - Cấu trúc trực quan theo đúng tổ chức công việc (`team 1 → part 1 → _rule: [nguoi_1, nguoi_2]` và `part 2`).
    - Hỗ trợ linh hoạt cả **gom chung vào thư mục** (Kiểu 1) lẫn **tách thư mục con theo từng người** (Kiểu 2) trong cùng một cây.
    - Kéo-thả 1 hoặc nhiều email (hoặc file `.eml` / `.msg`) vào thư mục → tự phân tích và gợi ý điều kiện kèm số lượng mail Inbox sẽ khớp.
-   - Kéo chip rule giữa các thư mục để chuyển phân công trong 1 giây; kéo thư mục để tái cấu trúc cây.
+   - Kéo chip rule giữa các thư mục để chuyển phân công trong 1 giây; kéo thư mục để tái cấu trúc cây. Sửa cây không phải chờ Outlook: app dùng lại dữ liệu đọc gần nhất, bấm Refresh để đọc mail mới.
+   - Nút **A→Z** hiển thị thư mục theo tên (1, 2, 10...). Chỉ đổi cách hiển thị; thứ tự trong YAML giữ nguyên vì nó quyết định thư mục nào thắng khi cùng mức ưu tiên.
 2. **Lưu & Chia sẻ cấu hình bằng YAML 2 lớp**:
    - File YAML gọn gàng, hỗ trợ cú pháp ngắn (`- nguoi_1@company.com`, `- "@vendor.com"`) lẫn điều kiện kết hợp (`all`, `any`, `except`, `$variables`, `{{ME}}`).
    - **Export toàn bộ hoặc từng nhánh** (tự động ẩn email cá nhân thành `{{ME}}`).
