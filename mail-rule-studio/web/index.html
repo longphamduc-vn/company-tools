@@ -157,10 +157,10 @@
 
   <!-- MODAL 1: QUICK RULE BUILDER ON DROP -->
   <div id="dropRuleModal" class="modal-backdrop hidden">
-    <div class="modal modal-md">
+    <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="dropRuleTitle" tabindex="-1">
       <div class="modal-header">
         <div>
-          <h3>Create Rule from Dropped Email</h3>
+          <h3 id="dropRuleTitle">Create Rule from Dropped Email</h3>
           <div id="dropModalSubtitle" class="modal-sub"></div>
         </div>
         <button class="modal-close" data-close="dropRuleModal">×</button>
@@ -178,10 +178,10 @@
 
   <!-- MODAL 2: STORE LIFECYCLE, ROTATION & RESCUE -->
   <div id="storeModal" class="modal-backdrop hidden">
-    <div class="modal modal-lg">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="storeTitle" tabindex="-1">
       <div class="modal-header">
         <div>
-          <h3>PST Store Lifecycle, Rotation &amp; Rescue</h3>
+          <h3 id="storeTitle">PST Store Lifecycle, Rotation &amp; Rescue</h3>
           <div class="modal-sub">Configure yearly PST stores, split on size/error failover, auto-provision folders, and import the folder tree of an old PST</div>
         </div>
         <button class="modal-close" data-close="storeModal">×</button>
@@ -204,10 +204,10 @@
 
   <!-- MODAL 3: YAML & SHARING -->
   <div id="yamlModal" class="modal-backdrop hidden">
-    <div class="modal modal-lg">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="yamlTitle" tabindex="-1">
       <div class="modal-header">
         <div>
-          <h3>YAML Configuration &amp; Team Sharing</h3>
+          <h3 id="yamlTitle">YAML Configuration &amp; Team Sharing</h3>
           <div class="modal-sub">Export full tree or single branch · Import with Diff Preview · 2-Layer Team + Personal sync</div>
         </div>
         <button class="modal-close" data-close="yamlModal">×</button>
@@ -232,10 +232,10 @@
 
   <!-- MODAL 4: ADVANCED RULE FORM -->
   <div id="advancedRuleModal" class="modal-backdrop hidden">
-    <div class="modal modal-md">
+    <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="advancedRuleTitle" tabindex="-1">
       <div class="modal-header">
         <div>
-          <h3>Add Advanced Condition</h3>
+          <h3 id="advancedRuleTitle">Add Advanced Condition</h3>
           <div id="advRuleFolderLabel" class="modal-sub"></div>
         </div>
         <button class="modal-close" data-close="advancedRuleModal">×</button>
@@ -268,10 +268,10 @@
 
   <!-- MODAL 5: MOVE RULE -->
   <div id="moveRuleModal" class="modal-backdrop hidden">
-    <div class="modal modal-md">
+    <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="moveRuleTitle" tabindex="-1">
       <div class="modal-header">
         <div>
-          <h3>Move Address / Rule to Another Folder</h3>
+          <h3 id="moveRuleTitle">Move Address / Rule to Another Folder</h3>
           <div id="moveRuleSubtitle" class="modal-sub"></div>
         </div>
         <button class="modal-close" data-close="moveRuleModal">×</button>
@@ -297,10 +297,10 @@
 
   <!-- MODAL 6: DEDICATED SETTINGS -->
   <div id="settingsModal" class="modal-backdrop hidden">
-    <div class="modal modal-lg">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" tabindex="-1">
       <div class="modal-header">
         <div>
-          <h3>Settings</h3>
+          <h3 id="settingsTitle">Settings</h3>
           <div class="modal-sub">Configure default D:\ PST directory, active target store, source Outlook Inbox, and local workspace preferences</div>
         </div>
         <button class="modal-close" data-close="settingsModal">×</button>

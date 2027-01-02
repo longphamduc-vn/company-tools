@@ -3437,14 +3437,15 @@
     if (wasOpen && opener && opener.isConnected) opener.focus();
   }
 
-  // Keyboard handling for the dialogs that declare themselves as such
   function handleDialogKeys(e) {
+    // Escape also cancels a half-typed character in an input method editor
+    if (e.isComposing) return;
     const dialog = [...document.querySelectorAll('.modal-backdrop:not(.hidden) [role="dialog"]')].pop();
     if (!dialog) return;
     if (e.key === "Escape") {
       closeModal(dialog.parentElement.id);
     } else if (e.key === "Tab") {
-      const items = [...dialog.querySelectorAll("button, select, input, a[href]")].filter((x) => !x.disabled && x.offsetParent);
+      const items = [...dialog.querySelectorAll("button, select, input, textarea, a[href]")].filter((x) => !x.disabled && x.offsetParent);
       if (!items.length) return;
       const first = items[0];
       const last = items[items.length - 1];
@@ -3475,7 +3476,10 @@
       btn.onclick = () => closeModal(btn.dataset.close);
     });
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
-      bd.addEventListener("click", (e) => { if (e.target === bd) closeModal(bd.id); });
+      // Selecting text and releasing the mouse outside also ends in a click on the backdrop; only a press there closes
+      let pressedOnBackdrop = false;
+      bd.addEventListener("mousedown", (e) => { pressedOnBackdrop = e.target === bd; });
+      bd.addEventListener("click", (e) => { if (e.target === bd && pressedOnBackdrop) closeModal(bd.id); });
     });
 
     document.querySelectorAll(".tab-btn").forEach((b) => {
