@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Optional
 
 from ..core.models import MailHeader, StoreHealthInfo
@@ -41,6 +42,7 @@ PR_MESSAGE_FLAGS = "http://schemas.microsoft.com/mapi/proptag/0x0E070003"
 MSGFLAG_UNSENT = 0x00000008
 
 WALK_BATCH_SIZE = 40
+WALK_STEP_S = 0.25
 SKIP_BATCH_SIZE = 1000
 
 
@@ -190,8 +192,10 @@ class OutlookYearSplitMixin:
                     pass
                 excluded_ids.discard("")
                 _push_children(store.GetRootFolder(), "", 0)
+            # Slow files get small steps: whatever else the user does waits for one step at most
+            until = time.monotonic() + WALK_STEP_S
             for _ in range(WALK_BATCH_SIZE):
-                if not stack:
+                if not stack or time.monotonic() > until:
                     break
                 folder, parent, depth = stack.pop()
                 name = str(folder.Name).strip()

@@ -18,7 +18,7 @@ from ..connectors.sandbox import SandboxConnector
 from .audit_log import AuditLogStore
 from .conflict_detector import analyze_native_compatibility, compile_native_rules_plan, detect_conflicts
 from .inference import suggest_rules_for_mails
-from .source_reader import FolderReader, is_multi_folder
+from .source_reader import DetailsLoader, FolderReader, SingleFolderReader, is_multi_folder
 from .models import (
     ActionConfig,
     BranchOverride,
@@ -220,7 +220,8 @@ class WorkspaceManager:
         self._reader_lock = threading.Lock()
         self._reader: Optional[FolderReader] = None
         self._folder_lists: dict[str, list[str]] = {}
-        self._folder_list_lock = threading.Lock()
+        self._folder_list_locks: dict[str, threading.Lock] = {}
+        self._details_loader = DetailsLoader(self._load_details)
         # (path, error) of the last automatic PST creation, so a blocked folder is not retried on every refresh
         self._auto_create_failure: Optional[tuple[str, str]] = None
 
@@ -553,12 +554,29 @@ class WorkspaceManager:
         name, path = active.name.strip().lower(), active.path.strip().lower()
         return any(s.name.strip().lower() == name or (path and s.file_path.strip().lower() == path) for s in stores)
 
+    def _load_details(self, mails: list[MailMessage]) -> None:
+        fetched = self.get_connector().load_mail_details(mails)
+        if len(self._details_cache) + len(fetched) > DETAILS_CACHE_MAX:
+            self._details_cache.clear()
+        self._details_cache.update(fetched)
+
+    def _hydrate_shown(self, doc: RulesDocument, mails: list[MailMessage]) -> list[MailMessage]:
+        """Like hydrate_for_rules, but only waits a moment: the rest is loaded in the background."""
+        if self._active_mode != "real":
+            return self.hydrate_for_rules(doc, mails)
+        me = self.storage_config.me
+        wanted = [m for m in mails if mail_needs_details(doc, m, me_email=me)]
+        self._details_loader.want([m for m in wanted if m.entry_id not in self._details_cache])
+        ready = {m.entry_id for m in wanted if m.entry_id in self._details_cache}
+        return self._hydrate(mails, lambda m: m.entry_id in ready) if ready else mails
+
     def _hydrate(self, mails: list[MailMessage], needs: Callable[[MailMessage], bool]) -> list[MailMessage]:
         """Load full content for the mails whose rules depend on it (the fast reader skips it)."""
         wanted = [m for m in mails if needs(m)]
         if not wanted:
             return mails
-        details = {m.entry_id: self._details_cache[m.entry_id] for m in wanted if m.entry_id in self._details_cache}
+        cache = self._details_cache
+        details = {m.entry_id: full for m in wanted if (full := cache.get(m.entry_id)) is not None}
         missing = [m for m in wanted if m.entry_id not in details]
         if missing:
             try:
@@ -731,7 +749,7 @@ class WorkspaceManager:
         if use_store and is_multi_folder(use_path):
             mails = self._read_many(use_store, use_path, restart=force_refresh)
             return self._with_dropped(mails) if include_dropped else mails
-        if not is_multi_folder(s_path):
+        if not is_multi_folder(s_path) and not isinstance(self._reader, SingleFolderReader):
             self._stop_reader()  # the user left a large source; its remaining folders would only slow Outlook down
 
         # Use short TTL cache in Real Outlook mode so searches/filters/edits never stall COM
@@ -758,7 +776,8 @@ class WorkspaceManager:
     def list_source_mail_folders(self, store: str, refresh: bool = False) -> list[str]:
         """Folders of a store, remembered because walking a large PST takes long."""
         key = f"{self._active_mode}:{store.casefold()}"
-        with self._folder_list_lock:  # the folder picker and the reader often ask at the same time
+        # The folder picker and the reader often ask at the same time; other stores do not wait for this one
+        with self._folder_list_locks.setdefault(key, threading.Lock()):
             if refresh or key not in self._folder_lists:
                 self._folder_lists[key] = self.get_connector().list_mail_folders(store)
             return self._folder_lists[key]
@@ -781,9 +800,43 @@ class WorkspaceManager:
             reader.start()
         return reader.mails()
 
+    def _source_mails(self, limit: int, force: bool = False, follow: bool = False) -> list[MailMessage]:
+        """Mails to show. In real mode Outlook is read in the background; `follow` only collects its result."""
+        store, path = self.active_source_folder()
+        if self._active_mode != "real" or is_multi_folder(path):
+            return self.fetch_inbox_mails(limit=limit, force_refresh=force)
+        with self._reader_lock:
+            reader = self._reader
+            same = isinstance(reader, SingleFolderReader) and reader.key == (store.casefold(), path.casefold(), limit)
+            fresh = same and (
+                not reader.finished.is_set()
+                or follow
+                or (not force and time.monotonic() - reader.finished_at < self._inbox_cache_ttl_s)
+            )
+            if not fresh:
+                if reader is not None:
+                    reader.cancel()
+                reader = self._reader = SingleFolderReader(
+                    store,
+                    path,
+                    limit,
+                    lambda: self._fetch_inbox_live(store, path, limit),
+                    shown=reader.mails() if same else [],
+                )
+        if not fresh:
+            reader.start()
+        if reader.failure is not None:
+            raise reader.failure
+        return reader.mails()
+
     def _source_progress(self) -> Optional[dict[str, Any]]:
         reader = self._reader
-        return reader.progress() if reader and is_multi_folder(self.active_source_folder()[1]) else None
+        progress = None
+        if reader is not None and (is_multi_folder(self.active_source_folder()[1]) or not reader.finished.is_set()):
+            progress = reader.progress()
+        if self._details_loader.busy and (progress is None or progress["finished"]):
+            return {"done": 0, "total": 0, "finished": False, "error": "", "step": "details"}
+        return progress
 
     def _with_dropped(self, mails: list[MailMessage]) -> list[MailMessage]:
         if self.storage_config.connector != "outlook_com":
@@ -836,14 +889,11 @@ class WorkspaceManager:
             raw_stores = snap["stores"]
             source_folders = snap["sources"]
             warnings.extend(snap["warnings"])
-            source = self.active_source_folder()
             try:
-                if snap["source"] != source or is_multi_folder(source[1]):
-                    limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
-                    snap["mails"] = self.fetch_inbox_mails(limit=limit)
-                    snap["source"] = source
+                limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
+                mails = self._with_dropped(self._source_mails(limit, follow=True))
                 # Only opens mails in Outlook when the edit added a rule that needs more than the list shows
-                mails = self.hydrate_for_rules(eff_doc, self._with_dropped(snap["mails"]))
+                mails = self._hydrate_shown(eff_doc, mails)
             except Exception as exc:
                 warnings.append(f"Connector read warning: {exc}")
         elif status.get("connected"):
@@ -888,18 +938,19 @@ class WorkspaceManager:
                         "Attach it or choose another store; rules will not run until then."
                     )
                 generation = self._outlook_generation  # the steps above may invalidate what was read before
-                mails = self.fetch_inbox_mails(limit=limit, force_refresh=force_refresh_mails, include_dropped=True)
-                mails = self.hydrate_for_rules(eff_doc, mails)
+                outlook_warnings = warnings[doc_warnings:]
                 if self._active_mode == "real" and generation == self._outlook_generation:
                     self._outlook_snapshot = {
                         "key": self._snapshot_key(),
                         "status": status,
                         "stores": raw_stores,
                         "sources": source_folders,
-                        "source": self.active_source_folder(),
-                        "mails": mails,
-                        "warnings": warnings[doc_warnings:],
+                        "warnings": outlook_warnings,
                     }
+                if force_refresh_mails:
+                    self._details_loader.retry_failed()
+                mails = self._with_dropped(self._source_mails(limit, force=force_refresh_mails))
+                mails = self._hydrate_shown(eff_doc, mails)
             except Exception as exc:
                 warnings.append(f"Connector read warning: {exc}")
 

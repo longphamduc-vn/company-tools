@@ -10,6 +10,23 @@
   }
   const getToken = () => sessionStorage.getItem("mrs_token") || "";
 
+  const SLOW_REQUEST_MS = 2500;
+  let slowRequests = 0;
+
+  /** Says that the app is working when an answer takes long, so waiting does not look like a hang. */
+  function showWhenSlow() {
+    let shown = false;
+    const update = (by) => {
+      slowRequests += by;
+      document.getElementById("busyNote").classList.toggle("hidden", !slowRequests);
+    };
+    const timer = setTimeout(() => { shown = true; update(1); }, SLOW_REQUEST_MS);
+    return () => {
+      clearTimeout(timer);
+      if (shown) update(-1);
+    };
+  }
+
   async function api(path, options = {}) {
     const headers = Object.assign({}, options.headers || {});
     const token = getToken();
@@ -17,8 +34,15 @@
     if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
-    const resp = await fetch(path, { ...options, headers });
-    const data = await resp.json().catch(() => ({}));
+    const endWait = showWhenSlow();
+    let resp;
+    let data;
+    try {
+      resp = await fetch(path, { ...options, headers });
+      data = await resp.json().catch(() => ({}));
+    } finally {
+      endWait();
+    }
     if (!resp.ok) {
       const detail = typeof data.detail === "string" ? data.detail : (data.detail ? JSON.stringify(data.detail) : "");
       const err = new Error(detail || `HTTP Error ${resp.status}`);
@@ -535,6 +559,8 @@
     if (!pr) return;
     bar.textContent = pr.finished
       ? `⚠ ${pr.error}`
+      : pr.step === "details" ? "Opening mails to check rules on their content..."
+      : pr.total === 1 ? "Reading mail from Outlook... You can keep working."
       : (pr.total ? `Reading folders: ${pr.done} of ${pr.total}. Newest mail so far is shown.` : "Looking up folders...");
   }
 
@@ -548,7 +574,8 @@
         const full = await api("/api/state?reuse=true");
         // An edit or a new source brings its own, newer state
         if (seq === editSeq && !editsPending && !state.switchingSource) {
-          for (const key of ["mails", "dry_run", "source_progress"]) state.full[key] = full[key];
+          for (const key of ["mails", "dry_run", "source_progress", "warnings"]) state.full[key] = full[key];
+          renderWarnings();
           state.mails = filterLocalMails(state.full.mails);
           renderMails(mailStats());
           // Redrawing would interrupt typing or dragging in the tree

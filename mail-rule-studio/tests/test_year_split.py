@@ -1064,3 +1064,80 @@ def test_leaving_a_large_source_stops_reading_it(tmp_path: Path, monkeypatch: py
     gate.set()
     assert reader.finished.wait(5)
     assert len(reads) == 1
+
+
+def _use_source(ws: Any, store: str, path: str) -> None:
+    cfg = ws.storage_config
+    cfg.source_folders = [SourceFolderConfig(store=store, path=path)]
+    ws.save_storage(cfg)
+
+
+def test_slow_single_folder_does_not_block_edits_or_leaving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source_reader, "FIRST_RESULT_WAIT_S", 0.05)
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("main", "", "2026-01-01 10:00")
+    for name in ("Big", "Skipped"):
+        fake.add_mail(name, "", "2026-01-01 10:00", folder=name, store="Work")
+    ws.get_full_state()
+    gate, reads, real = threading.Event(), [], fake.fetch_mails
+
+    def fetch(**kw: Any) -> Any:
+        reads.append(kw["source_path"])
+        if kw["source_path"] == "Big":
+            assert gate.wait(5)
+        return real(**kw)
+
+    monkeypatch.setattr(fake, "fetch_mails", fetch)
+    _use_source(ws, "Work", "Big")
+    state = ws.get_edit_state()  # returns although Outlook is still reading
+    assert state["mails"] == [] and state["source_progress"]["finished"] is False
+    _use_source(ws, "Work", "Skipped")
+    ws.get_edit_state()
+    _use_source(ws, "me@c.com", "Inbox")
+    ws.get_edit_state()
+    reader = ws._reader
+    gate.set()
+    assert reader is not None and reader.finished.wait(5)
+    state = ws.get_edit_state()
+    assert [m["entry_id"] for m in state["mails"]] == ["main"]
+    assert state["source_progress"] is None
+    assert reads == ["Big", "Inbox"]  # the folder left before its turn was never read
+
+
+def test_unreadable_folder_is_reported_and_edits_stay_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, fake = _ws(tmp_path)
+
+    def fetch(**kw: Any) -> Any:
+        raise RuntimeError("PST is damaged")
+
+    monkeypatch.setattr(fake, "fetch_mails", fetch)
+    assert any("PST is damaged" in w for w in ws.get_full_state()["warnings"])
+    calls: list[str] = []
+    monkeypatch.setattr(fake, "list_stores", lambda: calls.append("stores"))
+    state = ws.get_edit_state()
+    assert sum("PST is damaged" in w for w in state["warnings"]) == 1
+    assert calls == []
+
+
+def test_mail_bodies_are_loaded_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source_reader, "FIRST_RESULT_WAIT_S", 0.05)
+    gate, loaded = threading.Event(), []
+
+    def load(batch: list[Any]) -> None:
+        loaded.extend(m.entry_id for m in batch)
+        assert gate.wait(5)
+        raise RuntimeError("Outlook is busy")
+
+    mails = [type("M", (), {"entry_id": str(i)})() for i in range(12)]
+    loader = source_reader.DetailsLoader(load)
+    loader.want(mails)
+    assert loader.busy and loaded == ["0", "1", "2", "3", "4"]
+    loader.want(mails[10:])  # another source: the other waiting mails are not opened
+    gate.set()
+    assert loader._idle.wait(5)
+    assert loaded[5:] == ["10", "11"]
+    loader.want(mails[10:])
+    assert not loader.busy  # failed ones are only tried again on refresh
+    loader.retry_failed()
+    loader.want(mails[10:])
+    assert loader._idle.wait(5) and loaded[7:] == ["10", "11"]

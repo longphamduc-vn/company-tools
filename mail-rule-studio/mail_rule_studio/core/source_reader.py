@@ -1,9 +1,10 @@
-"""Reads the newest mails of many folders in the background, so a large PST never blocks the app."""
+"""Reads mail in the background, so a large folder or PST never blocks the app."""
 
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Optional
 
 from ..connectors.base import ALL_FOLDERS, SUBFOLDERS_SUFFIX, MailConnector, OperationPendingError
 from .models import MailMessage
@@ -12,6 +13,7 @@ from .models import MailMessage
 READ_FOLDERS_BATCH = 1
 # Small sources are usually complete within this time and then need no progress display
 FIRST_RESULT_WAIT_S = 1.0
+DETAILS_BATCH = 5
 SENT_FOLDER_NAMES = ("sent items", "sent", "sent mail", "thư đã gửi", "mục đã gửi")
 
 
@@ -44,6 +46,8 @@ class FolderReader:
         threading.Thread(target=self._run, name="mrs-source-reader", daemon=True).start()
         self.finished.wait(FIRST_RESULT_WAIT_S)
 
+    finished_at = 0.0
+
     def cancel(self) -> None:
         self._cancelled = True
 
@@ -61,6 +65,13 @@ class FolderReader:
             }
 
     def _run(self) -> None:
+        try:
+            self._read()
+        finally:
+            self.finished_at = time.monotonic()
+            self.finished.set()
+
+    def _read(self) -> None:
         errors: list[str] = []
         try:
             todo = folders_to_read(self._path, self._list_folders(self._store))
@@ -89,4 +100,80 @@ class FolderReader:
             with self._lock:
                 if errors:
                     self._error = f"{len(errors)} folder(s) of '{self._store}' could not be read. {errors[0]}"
-            self.finished.set()
+
+
+class SingleFolderReader(FolderReader):
+    """One folder is one Outlook call: it cannot be split, so the app shows `shown` until the answer comes."""
+
+    # Outlook answers one call at a time; a folder the user has already left is skipped instead of queued
+    _turn = threading.Lock()
+
+    def __init__(
+        self, store: str, path: str, limit: int, read: Callable[[], list[MailMessage]], shown: list[MailMessage]
+    ) -> None:
+        self.key = (store.casefold(), path.casefold(), limit)
+        self._read_folder = read
+        self._lock = threading.Lock()
+        self._mails = shown
+        self._cancelled = False
+        self._done, self._total = 0, 1
+        self._error = ""
+        self.failure: Optional[Exception] = None
+        self.finished = threading.Event()
+
+    def _read(self) -> None:
+        with self._turn:
+            if self._cancelled:
+                return
+            try:
+                mails = self._read_folder()
+            except Exception as exc:
+                self.failure = exc
+                mails = []
+        with self._lock:
+            self._mails = mails
+            self._done = 1
+
+
+class DetailsLoader:
+    """Opens mails in Outlook for rules on body, headers or attachments, a few at a time."""
+
+    def __init__(self, load: Callable[[list[MailMessage]], None]) -> None:
+        self._load = load
+        self._lock = threading.Lock()
+        self._wanted: list[MailMessage] = []
+        self._tried: set[str] = set()
+        self._idle = threading.Event()
+        self._idle.set()
+
+    @property
+    def busy(self) -> bool:
+        return not self._idle.is_set()
+
+    def retry_failed(self) -> None:
+        with self._lock:
+            self._tried.clear()
+
+    def want(self, mails: list[MailMessage]) -> None:
+        """Replaces what is still waiting, so mails of a source the user left are not opened."""
+        with self._lock:
+            self._wanted = [m for m in mails if m.entry_id not in self._tried]
+            start = bool(self._wanted) and self._idle.is_set()
+            if start:
+                self._idle.clear()
+        if start:
+            threading.Thread(target=self._run, name="mrs-details", daemon=True).start()
+            self._idle.wait(FIRST_RESULT_WAIT_S)
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                batch, self._wanted = self._wanted[:DETAILS_BATCH], self._wanted[DETAILS_BATCH:]
+                if not batch:
+                    self._idle.set()
+                    return
+                self._tried.update(m.entry_id for m in batch)
+            try:
+                self._load(batch)
+            except Exception:
+                pass  # these mails stay undecided; ↻ tries again
