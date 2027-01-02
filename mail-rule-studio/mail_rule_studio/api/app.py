@@ -658,12 +658,18 @@ def create_app(
             ]
         ws.save_storage(cfg)
         auto_attached = None
+        auto_attach_error = None
         try:
             auto_attached = ws.ensure_active_store_attached()
-        except Exception:
-            auto_attached = None
+        except Exception as exc:
+            auto_attach_error = str(exc)
         ws.invalidate_inbox_cache()
-        return {"ok": True, "auto_attached": auto_attached, "state": ws.get_full_state(force_refresh_mails=True)}
+        return {
+            "ok": True,
+            "auto_attached": auto_attached,
+            "auto_attach_error": auto_attach_error,
+            "state": ws.get_full_state(force_refresh_mails=True),
+        }
 
     @app.post("/api/stores/attach")
     def api_attach_pst(req: AttachPstReq) -> dict[str, Any]:

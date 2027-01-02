@@ -2315,11 +2315,14 @@
             <label>Default PST Directory (new rotated .pst files are created here)
               <input id="setBaseDir" type="text" value="${esc(info.policy.base_dir || "D:\\MailArchive")}" placeholder="D:\\MailArchive" />
             </label>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <span class="muted" style="font-size:11.5px;">Quick presets:</span>
-              <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\outlook">D:\\outlook</button>
-              <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\OutlookArchives">D:\\OutlookArchives</button>
-              <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\MailArchive">D:\\MailArchive</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <span class="muted" style="font-size:11.5px;">Quick presets:</span>
+                <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\outlook">D:\\outlook</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\OutlookArchives">D:\\OutlookArchives</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-preset-dir="D:\\MailArchive">D:\\MailArchive</button>
+              </div>
+              <button type="button" id="btnSettingsCreateAttachPst" class="btn btn-xs btn-primary">⚡ Create &amp; Attach PST in this folder</button>
             </div>
             <label>Active Target Store (.pst receiving routed emails)
               <select id="setActiveStore">${storeOptions || `<option value="">-- No mounted store detected --</option>`}</select>
@@ -2392,6 +2395,42 @@
       };
     });
 
+    document.getElementById("btnSettingsCreateAttachPst").onclick = async () => {
+      const baseDir = document.getElementById("setBaseDir").value.trim() || "D:\\MailArchive";
+      const naming = document.getElementById("setNamingPattern").value.trim() || "Mail_{year}_{seq:02d}.pst";
+      const displayPat = document.getElementById("setDisplayPattern").value.trim() || "Mail_{year}_{seq:02d}";
+      try {
+        // Persist base_dir first so next_suggested computes inside the requested folder (e.g. D:\MailArchive)
+        const polRes = await api("/api/stores/policy", {
+          method: "PUT",
+          body: JSON.stringify({
+            base_dir: baseDir,
+            naming_pattern: naming,
+            display_pattern: displayPat,
+            auto_attach_pst: true,
+          }),
+        });
+        const nextSug = polRes.state?.stores_info?.next_suggested || {};
+        const targetPath = nextSug.path || `${baseDir.replace(/\\+$/, "")}\\Mail_${new Date().getFullYear()}_01.pst`;
+        const targetName = nextSug.name || `Mail_${new Date().getFullYear()}_01`;
+
+        const attRes = await api("/api/stores/attach", {
+          method: "POST",
+          body: JSON.stringify({
+            file_path: targetPath,
+            display_name: targetName,
+            set_active: true,
+            provision_folders: true,
+          }),
+        });
+        await loadAll(true, true);
+        renderSettingsModal();
+        toast(attRes.message, "success");
+      } catch (err) {
+        toast(`Could not create/attach PST: ${err.message}`, "error");
+      }
+    };
+
     document.getElementById("btnSettingsClearTree").onclick = async () => {
       if (!confirm("Clear all folders and rules in the current profile and start with a blank tree?")) return;
       try {
@@ -2434,10 +2473,16 @@
     }
 
     try {
-      await api("/api/stores/policy", { method: "PUT", body: JSON.stringify(payload) });
+      const saveRes = await api("/api/stores/policy", { method: "PUT", body: JSON.stringify(payload) });
       closeModal("settingsModal");
       await loadAll(true, true);
-      toast("Settings saved.", "success");
+      if (saveRes.auto_attach_error) {
+        toast(`Settings saved, but auto-attach PST failed: ${saveRes.auto_attach_error}`, "warning");
+      } else if (saveRes.auto_attached) {
+        toast(`Settings saved & auto-attached '${saveRes.auto_attached.name}' into Outlook.`, "success");
+      } else {
+        toast("Settings saved.", "success");
+      }
     } catch (err) {
       toast(`Failed to save settings: ${err.message}`, "error");
     }

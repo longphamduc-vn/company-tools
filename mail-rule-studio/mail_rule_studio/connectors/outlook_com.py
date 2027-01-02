@@ -750,21 +750,31 @@ class OutlookCOMConnector(MailConnector):
                     if fp and os.path.normcase(os.path.abspath(fp)) == norm_abs:
                         target_store = store
                         break
+                # Fallback: match by basename if Outlook normalized the path differently
+                if target_store is None:
+                    base_low = os.path.basename(abs_path).lower()
+                    for store in ns.Stores:
+                        fp = str(getattr(store, "FilePath", "") or "")
+                        if fp and os.path.basename(fp).lower() == base_low:
+                            target_store = store
+                            break
 
             if target_store is None:
-                raise RuntimeError(f"Đã gọi AddStoreEx nhưng không tìm thấy Store vừa gắn: {abs_path}")
+                raise RuntimeError(f"AddStoreEx was called, but the mounted PST could not be located: {abs_path}")
 
             # Set user-friendly display name on PST root folder
+            resolved_name = display_name
             try:
                 root = target_store.GetRootFolder()
                 if str(root.Name).strip() != display_name:
                     root.Name = display_name
+                resolved_name = str(getattr(target_store, "DisplayName", "") or display_name)
             except Exception:
-                pass
+                resolved_name = str(getattr(target_store, "DisplayName", "") or display_name)
 
             size_bytes = os.path.getsize(abs_path) if os.path.exists(abs_path) else 0
             return StoreHealthInfo(
-                name=str(target_store.DisplayName),
+                name=resolved_name,
                 store_id=str(target_store.StoreID),
                 file_path=abs_path,
                 store_type="pst",
