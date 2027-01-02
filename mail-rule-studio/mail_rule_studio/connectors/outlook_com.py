@@ -18,23 +18,27 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..core.conflict_detector import compile_native_rules_plan
 from ..core.models import (
     ActionConfig,
     MailAttachmentInfo,
     MailDetail,
     MailMessage,
-    RescuedOutlookRule,
-    RulesDocument,
     StoreHealthInfo,
 )
 from ..core.store_manager import find_scanpst_hint
-from ..core.yaml_store import iter_tree, normalize_folder_path, rule_display_label
+from ..core.yaml_store import normalize_folder_path
 from .base import MailConnector, OperationPendingError
+from .outlook_rules import OutlookRulesMixin
+from .outlook_year_split import (
+    INBOX_NAMES,
+    OutlookYearSplitMixin,
+    _child_by_name,
+    _unescape_folder_name,
+    escape_folder_name,
+)
 
 OL_FOLDER_INBOX = 6
 OL_STORE_UNICODE = 2
-OL_RULE_RECEIVE = 0
 OL_MSG_UNICODE = 9
 PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
 PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
@@ -44,7 +48,6 @@ PR_MESSAGE_FLAGS = "http://schemas.microsoft.com/mapi/proptag/0x0E070003"
 PR_TRANSPORT_HEADERS = "http://schemas.microsoft.com/mapi/proptag/0x007D001F"
 MSGFLAG_UNSENT = 0x00000008
 DETAIL_BATCH_SIZE = 25
-MRS_PREFIX = "[MRS:"
 
 
 def _resolve_smtp_address(item: Any) -> str:
@@ -191,7 +194,7 @@ class _OutlookSTAWorker:
             pythoncom.CoUninitialize()
 
 
-class OutlookCOMConnector(MailConnector):
+class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnector):
     """Connects locally to Microsoft Outlook Classic via COM (pywin32)."""
 
     name = "outlook_com"
@@ -267,18 +270,28 @@ class OutlookCOMConnector(MailConnector):
             return root_folder
         current = root_folder
         for part in norm.split("/"):
-            matched = None
-            for sub in current.Folders:
-                if str(sub.Name).strip().lower() == part.lower():
-                    matched = sub
-                    break
+            # Folder names may contain slashes, written as %2F / %5C inside a path
+            matched = _child_by_name(current, part)
             if matched is None:
                 if create_missing:
-                    matched = current.Folders.Add(part)
+                    matched = current.Folders.Add(_unescape_folder_name(part))
                 else:
                     raise ValueError(f"Folder '{part}' not found in path '{norm}'.")
             current = matched
         return current
+
+    @classmethod
+    def _open_folder(cls, store: Any, folder_path: str, create_missing: bool = False) -> Any:
+        """Open a folder by path; any name of the Inbox leads to the store's real Inbox."""
+        norm = normalize_folder_path(folder_path)
+        try:
+            inbox = store.GetDefaultFolder(OL_FOLDER_INBOX)
+            if inbox is not None and norm.lower() in ("", *INBOX_NAMES, escape_folder_name(str(inbox.Name)).lower()):
+                return inbox
+        except Exception:
+            # Most PST files have no default Inbox
+            pass
+        return cls._find_folder(store.GetRootFolder(), norm, create_missing=create_missing)
 
     @staticmethod
     def _mail_item_to_model(item: Any, store_name: str, store_id: str, folder_path: str) -> Optional[MailMessage]:
@@ -773,7 +786,7 @@ class OutlookCOMConnector(MailConnector):
                 name = str(sub.Name).strip()
                 if depth == 1 and name.lower() in skip_system:
                     continue
-                path = f"{prefix}/{name}" if prefix else name
+                path = f"{prefix}/{escape_folder_name(name)}" if prefix else escape_folder_name(name)
                 acc.append(path)
                 _walk(sub, path, depth + 1, acc)
 
@@ -791,43 +804,44 @@ class OutlookCOMConnector(MailConnector):
         Path(abs_path).parent.mkdir(parents=True, exist_ok=True)
 
         def _run(app: Any, ns: Any) -> StoreHealthInfo:
-            # Check if already mounted
             norm_abs = os.path.normcase(abs_path)
-            target_store = None
-            for store in ns.Stores:
-                fp = str(getattr(store, "FilePath", "") or "")
-                if fp and os.path.normcase(os.path.abspath(fp)) == norm_abs:
-                    target_store = store
-                    break
 
-            if target_store is None:
-                ns.AddStoreEx(abs_path, OL_STORE_UNICODE)
+            def _find_mounted() -> Any:
                 for store in ns.Stores:
                     fp = str(getattr(store, "FilePath", "") or "")
                     if fp and os.path.normcase(os.path.abspath(fp)) == norm_abs:
-                        target_store = store
-                        break
-                # Fallback: match by basename if Outlook normalized the path differently
+                        return store
+                return None
+
+            is_new_file = not os.path.exists(abs_path)
+            target_store = _find_mounted()
+            if target_store is not None:
+                is_new_file = False
+            else:
+                open_before = {str(store.StoreID) for store in ns.Stores}
+                ns.AddStoreEx(abs_path, OL_STORE_UNICODE)
+                target_store = _find_mounted()
                 if target_store is None:
+                    # Outlook may report the path differently; only a store that was not open before can be ours
                     base_low = os.path.basename(abs_path).lower()
                     for store in ns.Stores:
                         fp = str(getattr(store, "FilePath", "") or "")
-                        if fp and os.path.basename(fp).lower() == base_low:
+                        if str(store.StoreID) not in open_before and os.path.basename(fp).lower() == base_low:
                             target_store = store
                             break
 
             if target_store is None:
                 raise RuntimeError(f"AddStoreEx was called, but the mounted PST could not be located: {abs_path}")
 
-            # Set user-friendly display name on PST root folder
-            resolved_name = display_name
-            try:
-                root = target_store.GetRootFolder()
-                if str(root.Name).strip() != display_name:
-                    root.Name = display_name
-                resolved_name = str(getattr(target_store, "DisplayName", "") or display_name)
-            except Exception:
-                resolved_name = str(getattr(target_store, "DisplayName", "") or display_name)
+            if is_new_file:
+                # An existing PST keeps the name its owner gave it
+                try:
+                    root = target_store.GetRootFolder()
+                    if str(root.Name).strip() != display_name:
+                        root.Name = display_name
+                except Exception:
+                    pass
+            resolved_name = str(getattr(target_store, "DisplayName", "") or display_name)
 
             size_bytes = os.path.getsize(abs_path) if os.path.exists(abs_path) else 0
             return StoreHealthInfo(
@@ -976,20 +990,14 @@ class OutlookCOMConnector(MailConnector):
                 if new_store_id
                 else ns.GetItemFromID(new_entry_id)
             )
-            orig_store = None
-            for st in ns.Stores:
-                if str(st.StoreID) == old_store_id:
-                    orig_store = st
-                    break
-            if orig_store is None:
-                orig_store = ns.DefaultStore
-            if normalize_folder_path(old_folder_path).lower() == "inbox":
-                try:
-                    dest = orig_store.GetDefaultFolder(OL_FOLDER_INBOX)
-                except Exception:
-                    dest = self._find_folder(orig_store.GetRootFolder(), old_folder_path, create_missing=True)
+            if old_store_id:
+                orig_store = next((st for st in ns.Stores if str(st.StoreID) == old_store_id), None)
+                if orig_store is None:
+                    # Another store would be the wrong place for this mail
+                    return False
             else:
-                dest = self._find_folder(orig_store.GetRootFolder(), old_folder_path, create_missing=True)
+                orig_store = ns.DefaultStore
+            dest = self._open_folder(orig_store, old_folder_path or "Inbox", create_missing=True)
             item.Move(dest)
             return True
 
@@ -997,227 +1005,3 @@ class OutlookCOMConnector(MailConnector):
             return bool(self._worker.submit(_run, timeout=30.0))
         except Exception:
             return False
-
-    def inspect_existing_native_rules(self) -> tuple[bool, str, list[RescuedOutlookRule]]:
-        def _run(app: Any, ns: Any) -> tuple[bool, str, list[RescuedOutlookRule]]:
-            try:
-                rules = ns.DefaultStore.GetRules()
-            except Exception as exc:
-                return (
-                    False,
-                    f"Default store (often IMAP) does not expose Native Rules via COM ({exc}). "
-                    "Use Local Rule Runner or scan folder trees from an old PST file instead.",
-                    [],
-                )
-
-            rescued: list[RescuedOutlookRule] = []
-            for idx in range(1, int(rules.Count) + 1):
-                try:
-                    rule = rules.Item(idx)
-                    rname = str(getattr(rule, "Name", f"Rule {idx}"))
-                    if rname.startswith(MRS_PREFIX):
-                        continue
-                    enabled = bool(getattr(rule, "Enabled", True))
-                    senders: list[str] = []
-                    subject_terms: list[str] = []
-                    broken = False
-                    broken_reason = ""
-                    target_hint = ""
-
-                    try:
-                        from_cond = rule.Conditions.From
-                        if from_cond.Enabled:
-                            for rec in from_cond.Recipients:
-                                senders.append(str(getattr(rec, "Address", "") or getattr(rec, "Name", "")).lower())
-                    except Exception:
-                        pass
-                    try:
-                        addr_cond = rule.Conditions.SenderAddress
-                        if addr_cond.Enabled and addr_cond.Address:
-                            senders.extend([str(a).lower() for a in addr_cond.Address])
-                    except Exception:
-                        pass
-                    try:
-                        subj_cond = rule.Conditions.Subject
-                        if subj_cond.Enabled and subj_cond.Text:
-                            subject_terms.extend([str(t) for t in subj_cond.Text])
-                    except Exception:
-                        pass
-                    try:
-                        move_act = rule.Actions.MoveToFolder
-                        if move_act.Enabled:
-                            fld = move_act.Folder
-                            if fld is None:
-                                broken = True
-                                broken_reason = "Thư mục đích không còn tồn tại (PST cũ đã tháo/hỏng)."
-                            else:
-                                target_hint = str(getattr(fld, "FolderPath", fld.Name)).lstrip("\\").replace("\\", "/")
-                    except Exception as exc:
-                        broken = True
-                        broken_reason = f"Lỗi truy cập thư mục đích: {exc}"
-
-                    suggested = target_hint
-                    if "/" in target_hint:
-                        # Strip leading store name segment so it becomes a clean YAML tree path
-                        suggested = target_hint.split("/", 1)[1]
-
-                    rescued.append(
-                        RescuedOutlookRule(
-                            name=rname,
-                            enabled=enabled,
-                            broken=broken,
-                            broken_reason=broken_reason,
-                            senders=sorted(set(s for s in senders if s)),
-                            subject_terms=subject_terms,
-                            target_folder_hint=target_hint,
-                            suggested_folder_path=suggested or rname,
-                        )
-                    )
-                except Exception:
-                    continue
-
-            return True, f"Found {len(rescued)} existing Outlook rule(s).", rescued
-
-        return self._worker.submit(_run, timeout=30.0)
-
-    def sync_native_rules(
-        self,
-        doc: RulesDocument,
-        target_store_name: str,
-        root_subfolder: str = "",
-        dry_run: bool = False,
-        me_email: str = "",
-    ) -> dict[str, Any]:
-        plan = compile_native_rules_plan(doc, me_email=me_email, prefix=MRS_PREFIX)
-        compiled_rules = plan["compiled_rules"]
-        runner_only = plan["runner_only_rules"]
-
-        def _run(app: Any, ns: Any) -> dict[str, Any]:
-            try:
-                rules = ns.DefaultStore.GetRules()
-            except Exception as exc:
-                return {
-                    "supported": False,
-                    "dry_run": dry_run,
-                    "target_store": target_store_name,
-                    "synced_count": 0,
-                    "consolidated_conditions": plan["consolidated_conditions"],
-                    "skipped_runner_only": plan["consolidated_conditions"] + len(runner_only),
-                    "compiled_rules": compiled_rules,
-                    "runner_only_rules": runner_only,
-                    "message": (
-                        f"Default account (often IMAP) does not support writing Native Outlook Rules ({exc}). "
-                        "You can still use Local Rule Runner to filter mail into PST stores reliably."
-                    ),
-                }
-
-            if dry_run:
-                return {
-                    "supported": True,
-                    "dry_run": True,
-                    "target_store": target_store_name,
-                    "synced_count": len(compiled_rules),
-                    "consolidated_conditions": plan["consolidated_conditions"],
-                    "skipped_runner_only": len(runner_only),
-                    "compiled_rules": compiled_rules,
-                    "runner_only_rules": runner_only,
-                    "message": (
-                        f"[Preview] Consolidates {plan['consolidated_conditions']} condition(s) into "
-                        f"{len(compiled_rules)} Native Outlook Rule(s) targeting '{target_store_name}'; "
-                        f"{len(runner_only)} condition(s) run via Local Runner. {plan['precedence_warning']}"
-                    ).strip(),
-                }
-
-            # Remove previously managed [MRS:...] rules so rebuild is clean & idempotent
-            target_store = self._find_store(ns, target_store_name)
-            to_remove = [
-                str(rules.Item(i).Name)
-                for i in range(1, int(rules.Count) + 1)
-                if str(rules.Item(i).Name).startswith(MRS_PREFIX)
-            ]
-            for rname in to_remove:
-                rules.Remove(rname)
-
-            created: list[Any] = []
-            errors: list[str] = []
-
-            for c in compiled_rules:
-                resolved_path = normalize_folder_path(
-                    f"{root_subfolder}/{c['target_folder_path']}" if root_subfolder else c["target_folder_path"]
-                )
-                rule_name = c["rule_name"][:120]
-                try:
-                    conditions = [
-                        ("SenderAddress", "Address", c["senders"]),
-                        ("Subject", "Text", c["subject_terms"]),
-                        ("Body", "Text", c["body_terms"]),
-                        ("RecipientAddress", "Address", c["recipient_addrs"]),
-                    ]
-                    if not c["has_attachment"] and not any(values for _, _, values in conditions):
-                        raise ValueError("rule has no condition and would match every mail")
-                    target_folder = self._find_folder(target_store.GetRootFolder(), resolved_path, create_missing=True)
-                    ol_rule = rules.Create(rule_name, OL_RULE_RECEIVE)
-                    # Value first, then Enabled: Outlook rejects enabling an empty condition/action
-                    for cond_name, attr, values in conditions:
-                        if values:
-                            cond = getattr(ol_rule.Conditions, cond_name)
-                            setattr(cond, attr, values)
-                            cond.Enabled = True
-                    if c["has_attachment"]:
-                        ol_rule.Conditions.HasAttachment.Enabled = True
-
-                    actions = c["actions"]
-                    if actions.get("move_to_folder", True):
-                        ol_rule.Actions.MoveToFolder.Folder = target_folder
-                        ol_rule.Actions.MoveToFolder.Enabled = True
-                    if actions.get("mark_read"):
-                        ol_rule.Actions.MarkAsRead.Enabled = True
-                    # First match wins, exactly like the Local Rule Runner
-                    ol_rule.Actions.Stop.Enabled = True
-                    ol_rule.Enabled = True
-                    created.append(ol_rule)
-                except Exception as exc:
-                    errors.append(f"{rule_name}: {exc}")
-
-            if not errors:
-                try:
-                    # Rules.Create puts each new rule first, so the order must be set explicitly
-                    for position, ol_rule in enumerate(created, start=1):
-                        ol_rule.ExecutionOrder = position
-                except Exception as exc:
-                    errors.append(f"Could not set rule order: {exc}")
-
-            if errors:
-                # Nothing is saved: the rules already in Outlook stay exactly as they were
-                return {
-                    "supported": True,
-                    "dry_run": False,
-                    "target_store": target_store_name,
-                    "synced_count": 0,
-                    "consolidated_conditions": plan["consolidated_conditions"],
-                    "skipped_runner_only": len(runner_only),
-                    "compiled_rules": compiled_rules,
-                    "runner_only_rules": runner_only,
-                    "errors": errors,
-                    "message": f"Native rules were NOT changed because of {len(errors)} error(s): {'; '.join(errors[:3])}",
-                }
-
-            created_count = len(created)
-            rules.Save()
-            return {
-                "supported": True,
-                "dry_run": False,
-                "target_store": target_store_name,
-                "synced_count": created_count,
-                "consolidated_conditions": plan["consolidated_conditions"],
-                "skipped_runner_only": len(runner_only),
-                "compiled_rules": compiled_rules,
-                "runner_only_rules": runner_only,
-                "errors": errors,
-                "message": (
-                    f"Rebuilt {created_count} consolidated Native Outlook Rule(s) "
-                    f"(from {plan['consolidated_conditions']} condition(s)) targeting '{target_store_name}'. {plan['precedence_warning']}"
-                ).strip(),
-            }
-
-        return self._worker.submit(_run, timeout=45.0)

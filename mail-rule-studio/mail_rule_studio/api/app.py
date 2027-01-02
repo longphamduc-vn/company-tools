@@ -21,6 +21,8 @@ from ..core.models import (
     TeamSource,
 )
 from ..core.workspace import WorkspaceManager
+from .outlook_rules_routes import register_outlook_rules_routes
+from .year_split_routes import register_year_split_routes
 
 
 # ---------------------------------------------------------------------------
@@ -743,6 +745,9 @@ def create_app(
             return ws.sync_native_rules(dry_run=req.dry_run)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    register_year_split_routes(app, ws)
+    register_outlook_rules_routes(app, ws)
 
     # -------------------------------------------------------------------
     # Zero-Build Offline Frontend Static Serving

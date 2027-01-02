@@ -7,16 +7,16 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from ..core.conflict_detector import compile_native_rules_plan
 from ..core.models import (
     ActionConfig,
     MailAttachmentInfo,
     MailDetail,
+    MailHeader,
     MailMessage,
     RescuedOutlookRule,
-    RulesDocument,
     StoreHealthInfo,
 )
+from ..core.outlook_rules import SandboxRulesMixin
 from ..core.yaml_store import normalize_folder_path
 from .base import MailConnector
 
@@ -267,10 +267,37 @@ def _default_demo_mails() -> list[MailMessage]:
             body_preview="Mail cũ của nguoi_3 trong team 1/part 2.",
             is_read=True,
         ),
+        # Mail from several years in one folder, to try "split by sent year"
+        *(
+            MailMessage(
+                entry_id=f"pst_year_{i:03d}",
+                store_id="store_pst_2027_01",
+                store_name="Mail_2027_01",
+                folder_path="02_Vendors/Automation",
+                subject=subject,
+                sender_name="Siemens Sales VN",
+                sender_email="sales.vn@siemens.com",
+                to=["nguyenvana@company.com"],
+                sent_at=sent,
+                received_at=received,
+                body_preview="Older vendor mail.",
+                is_read=True,
+            )
+            for i, (subject, sent, received) in enumerate(
+                [
+                    ("PLC quotation 2025", "2025-03-10 09:00", "2025-03-10 09:01"),
+                    ("HMI delivery plan 2025", "2025-11-02 14:20", "2025-11-02 14:21"),
+                    ("Happy New Year (sent 31 Dec 2025)", "2025-12-31 23:58", "2026-01-01 00:03"),
+                    ("Service contract 2026", "2026-05-18 08:30", "2026-05-18 08:31"),
+                    ("Mail without any date", "", ""),
+                ],
+                start=1,
+            )
+        ),
     ]
 
 
-class SandboxConnector(MailConnector):
+class SandboxConnector(SandboxRulesMixin, MailConnector):
     """In-memory Outlook Classic simulator with virtual IMAP inbox & multiple PST stores."""
 
     name = "sandbox"
@@ -338,6 +365,8 @@ class SandboxConnector(MailConnector):
                 "00_VIP",
             },
             "Mail_2027_01": {
+                "02_Vendors",
+                "02_Vendors/Automation",
                 "team 1",
                 "team 1/part 1",
                 "team 1/part 2",
@@ -347,7 +376,6 @@ class SandboxConnector(MailConnector):
                 "00_VIP",
             },
         }
-        self._native_rules_store: list[dict[str, Any]] = []
         self._legacy_rules: list[RescuedOutlookRule] = [
             RescuedOutlookRule(
                 name="Old Rule - Part 1 Team",
@@ -477,6 +505,34 @@ class SandboxConnector(MailConnector):
             raise ValueError(f"Không tìm thấy Store '{store_name}'.")
         return sorted(p for p in self._store_folders[key] if len(p.split("/")) <= max_depth)
 
+    def list_mail_folders(self, store_name: str) -> list[str]:
+        return [p for p in self.list_store_folder_tree(store_name, max_depth=99) if p != "Drafts"]
+
+    def iter_folder_headers(
+        self, store_name: str, folder_path: str, start: int, count: int
+    ) -> tuple[list[MailHeader], bool]:
+        wanted = (store_name.strip().lower(), normalize_folder_path(folder_path).lower())
+        rows = [
+            m
+            for m in list(self._mails.values())
+            if (m.store_name.strip().lower(), normalize_folder_path(m.folder_path).lower()) == wanted
+        ]
+        headers = [
+            MailHeader(
+                entry_id=m.entry_id,
+                store_id=m.store_id,
+                store_name=m.store_name,
+                folder_path=m.folder_path,
+                subject=m.subject,
+                sender_email=m.sender_email,
+                sent_at=m.sent_at,
+                received_at=m.received_at,
+                size_bytes=24_576,
+            )
+            for m in rows[start : start + count]
+        ]
+        return headers, start + count < len(rows)
+
     def simulate_store_error(self, store_name: str, corrupted: bool = True) -> StoreHealthInfo:
         key = next((k for k in self._stores if k.lower() == store_name.lower()), None)
         if key is None:
@@ -566,6 +622,8 @@ class SandboxConnector(MailConnector):
         if mail is None:
             return False
         orig_store = next((s for s in self._stores.values() if s.store_id == old_store_id), None)
+        if orig_store is None and old_store_id != "dropped_file":
+            return False
         mail.store_id = old_store_id
         mail.store_name = orig_store.name if orig_store else "nguyenvana@company.com (IMAP)"
         mail.folder_path = normalize_folder_path(old_folder_path) or "Inbox"
@@ -588,43 +646,3 @@ class SandboxConnector(MailConnector):
             "Sandbox detected 3 legacy Outlook rules (2 broken due to rotated/missing old PST files).",
             [r.model_copy(deep=True) for r in self._legacy_rules],
         )
-
-    def sync_native_rules(
-        self,
-        doc: RulesDocument,
-        target_store_name: str,
-        root_subfolder: str = "",
-        dry_run: bool = False,
-        me_email: str = "",
-    ) -> dict[str, Any]:
-        plan = compile_native_rules_plan(doc, me_email=me_email)
-        compiled_rules = plan["compiled_rules"]
-        runner_only = plan["runner_only_rules"]
-        if not dry_run:
-            self._native_rules_store = [
-                {
-                    "name": c["rule_name"],
-                    "target_store": target_store_name,
-                    "target_folder": normalize_folder_path(
-                        f"{root_subfolder}/{c['target_folder_path']}" if root_subfolder else c["target_folder_path"]
-                    ),
-                    "senders": c["senders"],
-                    "subject_terms": c["subject_terms"],
-                }
-                for c in compiled_rules
-            ]
-        return {
-            "supported": True,
-            "dry_run": dry_run,
-            "target_store": target_store_name,
-            "synced_count": len(compiled_rules),
-            "consolidated_conditions": plan["consolidated_conditions"],
-            "skipped_runner_only": len(runner_only),
-            "compiled_rules": compiled_rules,
-            "runner_only_rules": runner_only,
-            "message": (
-                f"{'[Preview] ' if dry_run else ''}Consolidated {plan['consolidated_conditions']} condition(s) into "
-                f"{len(compiled_rules)} Native Outlook Rule(s) targeting '{target_store_name}' "
-                f"({len(runner_only)} condition(s) run via Local Runner)."
-            ),
-        }

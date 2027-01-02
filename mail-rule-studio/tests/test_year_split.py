@@ -1,0 +1,799 @@
+"""Split mail by sent year, and "no PST is created unless asked" (fake connector and fake COM objects only)."""
+
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import Future
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from mail_rule_studio.api.app import create_app
+from mail_rule_studio.connectors import outlook_year_split
+from mail_rule_studio.connectors.base import OperationPendingError
+from mail_rule_studio.connectors.outlook_com import OutlookCOMConnector
+from mail_rule_studio.connectors.outlook_year_split import (
+    PR_MESSAGE_FLAGS,
+    PR_MESSAGE_SIZE,
+    PR_SENDER_SMTP_ADDRESS,
+)
+from mail_rule_studio.connectors.sandbox import SandboxConnector
+from mail_rule_studio.core import year_split
+from mail_rule_studio.core.models import (
+    ActionConfig,
+    ExecutionMoveRecord,
+    ExecutionRunSummary,
+    MailMessage,
+    StoreHealthInfo,
+    StorePolicy,
+    StoreRef,
+)
+from mail_rule_studio.core.workspace import MissingStoreFileError, RunBusyError, WorkspaceManager
+from mail_rule_studio.core.year_split import pick_store_for_year
+
+GB = 1024**3
+THIS_YEAR = datetime.now().year
+
+
+# --- Fake connector ---------------------------------------------------------
+
+
+class FakeStores(SandboxConnector):
+    """In-memory Outlook: a mailbox, plus PST stores that exist on disk (so create/attach can be told apart)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._mails, self._stores, self._store_folders = {}, {}, {}
+        self.created: list[str] = []
+        self.batches: list[int] = []
+        self.on_move: Any = None
+        self.on_batch: Any = None
+        self.add_store("me@c.com", "imap", is_default=True)
+
+    def get_status(self) -> dict[str, Any]:
+        return {"connected": True, "primary_smtp": "me@c.com"}
+
+    def list_source_folders(self) -> list[dict[str, str]]:
+        return [{"store": "me@c.com", "path": "Inbox", "file_path": ""}]
+
+    def add_store(self, name: str, store_type: str = "pst", size: int = 0, path: str = "", **kw: Any) -> None:
+        self._stores[name] = StoreHealthInfo(
+            name=name,
+            store_id=f"id:{name}",
+            file_path=path or f"D:\\none\\{name}.pst",
+            store_type=store_type,
+            size_bytes=size,
+            **kw,
+        )
+        self._store_folders.setdefault(name, set())
+
+    def add_mail(self, eid: str, sent: str, received: str = "", folder: str = "Inbox", store: str = "me@c.com") -> None:
+        self._mails[eid] = MailMessage(
+            entry_id=eid,
+            store_id=f"id:{store}",
+            store_name=store,
+            folder_path=folder,
+            subject=eid,
+            sent_at=sent,
+            received_at=received,
+        )
+        self._store_folders[store].add(folder)
+
+    def create_and_mount_store(self, display_name: str, file_path: str) -> StoreHealthInfo:
+        self.created.append(file_path)
+        Path(file_path).write_bytes(b"new")
+        return super().create_and_mount_store(display_name, file_path).model_copy(update={"is_active": True})
+
+    def attach_existing_store(self, file_path: str, fallback_name: str = "") -> StoreHealthInfo:
+        assert Path(file_path).is_file()
+        self.add_store("Name in the file", path=file_path)
+        return self._stores["Name in the file"]
+
+    def iter_folder_headers(self, store_name: str, folder_path: str, start: int, count: int) -> Any:
+        self.batches.append(start)
+        if self.on_batch:
+            self.on_batch(folder_path)
+        return super().iter_folder_headers(store_name, folder_path, start, count)
+
+    def move_mail(self, mail: Any, *args: Any, **kwargs: Any) -> Any:
+        if self.on_move:
+            self.on_move(mail)
+        return super().move_mail(mail, *args, **kwargs)
+
+    def where(self) -> dict[str, tuple[str, str]]:
+        return {m.subject: (m.store_name, m.folder_path) for m in self._mails.values()}
+
+
+def _ws(tmp_path: Path) -> tuple[WorkspaceManager, FakeStores]:
+    ws = WorkspaceManager(tmp_path / "data", mode="real")
+    fake = FakeStores()
+    fake.add_store("Work")
+    ws._outlook = fake  # type: ignore[assignment]
+    cfg = ws.storage_config
+    cfg.store_policy.base_dir = str(tmp_path)
+    cfg.store_policy.active_store = StoreRef(name="Work", path="D:\\none\\Work.pst", root_subfolder="Root")
+    ws.save_storage(cfg)
+    return ws, fake
+
+
+def _wait(ws: WorkspaceManager, job_id: str) -> dict[str, Any]:
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        job = ws.year_split.get_job(job_id).public()
+        if job["status"] != "running":
+            return job
+        time.sleep(0.005)
+    raise AssertionError("job did not finish")
+
+
+def _scan(ws: WorkspaceManager, folder: str = "", store: str = "me@c.com", sub: bool = True) -> dict[str, Any]:
+    job = _wait(ws, ws.year_split.start_scan(store, folder, sub))
+    assert job["status"] == "done", job
+    return job
+
+
+def _move(ws: WorkspaceManager, scan: dict[str, Any], targets: dict[str, str]) -> dict[str, Any]:
+    return _wait(ws, ws.year_split.start_move(scan["job_id"], targets))
+
+
+def _counts(scan: dict[str, Any]) -> dict[int, int]:
+    return {y["year"]: y["count"] for y in scan["result"]["years"]}
+
+
+# --- Scan -------------------------------------------------------------------
+
+
+def test_year_is_the_sent_year_with_received_as_fallback(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("boundary", "2025-12-31T23:58:00", "2026-01-01T00:03:00")
+    fake.add_mail("no sent date", "", "2026-02-01T10:00:00")
+    fake.add_mail("undated", "", "")
+    fake.add_mail("now", f"{THIS_YEAR}-01-01T00:00:00")
+    scan = _scan(ws)
+    assert _counts(scan) == {2025: 1, 2026: 1} | {THIS_YEAR: _counts(scan)[THIS_YEAR]}
+    assert scan["result"]["undated"] == 1 and scan["result"]["total"] == 4
+    assert [y["year"] for y in scan["result"]["years"] if y["is_current_year"]] == [THIS_YEAR]
+
+
+def test_scan_reads_every_batch_and_respects_the_folder_choice(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    for i in range(1203):
+        fake.add_mail(f"m{i}", "2024-05-01T00:00:00", folder="A")
+    fake.add_mail("sub", "2024-05-01T00:00:00", folder="A/B")
+    fake.add_mail("other", "2024-05-01T00:00:00", folder="AB")
+    assert _counts(_scan(ws, "A", sub=False)) == {2024: 1203}
+    assert fake.batches == [0, 500, 1000]
+    assert _counts(_scan(ws, "a", sub=True)) == {2024: 1204}
+    assert _counts(_scan(ws, "")) == {2024: 1205}
+
+
+def test_one_unreadable_folder_is_reported_but_a_stuck_outlook_stops_the_scan(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "2024-01-01", folder="A")
+    fake.add_mail("b", "2024-01-01", folder="B")
+
+    def fail(exc: Exception) -> Any:
+        def _raise(folder: str) -> None:
+            if folder == "A":
+                raise exc
+
+        return _raise
+
+    fake.on_batch = fail(RuntimeError("denied"))
+    result = _scan(ws)["result"]
+    assert result["total"] == 1 and "denied" in result["warnings"][0]
+    for folder, exc in (("A", RuntimeError("denied")), ("", TimeoutError("busy"))):
+        fake.on_batch = fail(exc)
+        job = _wait(ws, ws.year_split.start_scan("me@c.com", folder))
+        assert job["status"] == "error" and job["error"] == str(exc)
+    fake.on_batch = None
+    assert _scan(ws)["result"]["total"] == 2  # the run lock was released
+
+
+def test_suggested_stores() -> None:
+    def pst(name: str, status: str = "ok", kind: str = "pst") -> StoreHealthInfo:
+        return StoreHealthInfo(name=name, status=status, store_type=kind)  # type: ignore[arg-type]
+
+    policy = StorePolicy()
+    stores = [pst("Mail_2025_02"), pst("Mail_2025_10"), pst("Mail_2025_11", "over_limit"), pst("Zed 2025")]
+    assert pick_store_for_year(stores, 2025, policy) == "Mail_2025_10"
+    assert pick_store_for_year([pst("Zed 2025"), pst("x12025"), pst("2025", kind="imap")], 2025, policy) == "Zed 2025"
+    assert pick_store_for_year([pst("Mail_2025_01", "error")], 2025, policy) is None
+
+
+def test_scan_suggests_existing_or_new_store_without_creating_it(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("Mail_2025_01", size=3 * GB)
+    fake.add_store("Mail_2024_01", size=99 * GB)
+    fake.add_mail("a", "2025-01-01")
+    fake.add_mail("b", "2024-01-01")
+    years = {y["year"]: y for y in _scan(ws)["result"]["years"]}
+    assert years[2025]["suggested_store"] == "Mail_2025_01"
+    assert years[2024]["suggested_store"] is None  # over the size limit
+    assert years[2024]["suggested_new"] == {"name": "Mail_2024_02", "path": str(tmp_path / "Mail_2024_02.pst")}
+    assert fake.created == [] and not list(tmp_path.glob("*.pst"))
+
+
+# --- Move, cancel, undo -----------------------------------------------------
+
+
+def test_move_keeps_paths_ignores_active_root_and_undo_restores_exactly(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("P25")
+    fake.add_mail("nested", "2025-12-31T23:59:00", "2026-01-01T00:01:00", folder="Projects/A/Deep")
+    fake.add_mail("inbox", "2025-01-01")
+    fake.add_mail("other year", "2026-01-01")
+    fake.add_mail("undated", "")
+    before = fake.where()
+    scan = _scan(ws)
+    job = _move(ws, scan, {"2025": "P25"})
+    result = job["result"]
+    assert job["status"] == "done" and (job["processed"], job["total"]) == (2, 2)
+    assert (result["moved"], result["skipped"], result["errors"], result["remaining"]) == (2, 0, [], 0)
+    assert fake.where() == before | {"nested": ("P25", "Projects/A/Deep"), "inbox": ("P25", "Inbox")}
+    assert ws.active_store_name() == "Work"
+    assert ws.audit.list_runs()[0].active_store == "P25"
+    with pytest.raises(ValueError, match="Nothing is left"):
+        ws.year_split.start_move(scan["job_id"], {"2025": "P25"})
+    assert ws.undo_run(result["run_id"])["restored"] == 2
+    assert fake.where() == before
+
+
+def test_cancel_then_resume_moves_only_the_rest(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("P25")
+    for i in range(6):
+        fake.add_mail(f"m{i}", "2025-01-01")
+    scan = _scan(ws)
+    asked: list[str] = []
+    ready = threading.Event()
+    job_id = ""
+
+    def cancel_on_second(mail: MailMessage) -> None:
+        ready.wait(5)
+        asked.append(mail.subject)
+        if len(asked) == 2:
+            ws.year_split.cancel_job(job_id)
+
+    fake.on_move = cancel_on_second
+    job_id = ws.year_split.start_move(scan["job_id"], {"2025": "P25"})
+    with pytest.raises(RunBusyError):
+        ws.year_split.start_scan("me@c.com")
+    with pytest.raises(RunBusyError):
+        ws.execute_rules()
+    ready.set()
+    job = _wait(ws, job_id)
+    assert job["status"] == "cancelled"
+    assert (job["result"]["moved"], job["result"]["remaining"], job["result"]["errors"]) == (2, 4, [])
+    assert ws.audit.list_runs()[0].status == "stopped"
+
+    fake.on_move = lambda mail: asked.append(mail.subject)
+    assert _move(ws, scan, {"2025": "P25"})["result"]["moved"] == 4
+    assert sorted(asked) == [f"m{i}" for i in range(6)]
+    # The cancelled part has its own undo entry
+    assert ws.undo_run(job["result"]["run_id"])["restored"] == 2
+    assert sum(1 for store, _ in fake.where().values() if store == "me@c.com") == 2
+
+
+def test_cancelled_scan_has_no_result_and_cannot_be_moved(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "2025-01-01")
+    ready = threading.Event()
+    fake.on_batch = lambda _folder: ready.wait(5)
+    job_id = ws.year_split.start_scan("me@c.com")
+    with pytest.raises(ValueError, match="not finished"):
+        ws.year_split.start_move(job_id, {"2025": "Work"})
+    ws.year_split.cancel_job(job_id)
+    ready.set()
+    job = _wait(ws, job_id)
+    assert job["status"] == "cancelled" and job["result"] is None
+    with pytest.raises(ValueError):
+        ws.year_split.start_move(job_id, {"2025": "Work"})
+
+
+def test_mail_already_in_the_target_store_is_skipped(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("P24")
+    fake.add_mail("stay", "2025-01-01", store="Work", folder="A")
+    fake.add_mail("go", "2024-01-01", store="Work", folder="A")
+    result = _move(ws, _scan(ws, store="Work"), {"2025": "Work", "2024": "P24"})["result"]
+    assert (result["moved"], result["skipped"], result["remaining"]) == (1, 1, 0)
+    assert fake.where() == {"stay": ("Work", "A"), "go": ("P24", "A")}
+    only_same = _move(ws, _scan(ws, store="Work"), {"2025": "Work"})["result"]
+    assert only_same == {"run_id": "", "moved": 0, "skipped": 1, "errors": [], "remaining": 0}
+
+
+def test_targets_are_checked_before_anything_moves(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("P25")
+    fake.add_mail("a", "2025-01-01")
+    scan = _scan(ws)
+    del fake._stores["P25"]
+    for targets in ({"2025": "P25"}, {"1999": "Work"}, {"undated": "Work"}, {}, {"2025": " "}):
+        with pytest.raises(ValueError):
+            ws.year_split.start_move(scan["job_id"], targets)
+    fake._stores["copy"] = fake._stores["Work"]
+    with pytest.raises(ValueError, match="2 open stores"):
+        ws.year_split.start_move(scan["job_id"], {"2025": "Work"})
+    assert fake.where() == {"a": ("me@c.com", "Inbox")}
+
+
+def test_undo_fails_for_the_mail_when_its_original_store_is_closed(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("Old")
+    fake.add_store("P25")
+    fake.add_mail("a", "2025-01-01", store="Old", folder="X/Y")
+    run_id = _move(ws, _scan(ws, store="Old"), {"2025": "P25"})["result"]["run_id"]
+    closed = fake._stores.pop("Old")
+    res = ws.undo_run(run_id)
+    assert res["restored"] == 0 and len(res["failed"]) == 1
+    assert fake.where() == {"a": ("P25", "X/Y")}
+    fake._stores["Old"] = closed
+    assert ws.undo_run(run_id)["restored"] == 1
+    assert fake.where() == {"a": ("Old", "X/Y")}
+
+
+def test_undo_finishing_after_a_timeout_is_still_logged(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("P25")
+    fake.add_mail("a", "2025-01-01")
+    fake.add_mail("b", "2025-01-01")
+    run_id = _move(ws, _scan(ws), {"2025": "P25"})["result"]["run_id"]
+    pending: Future[Any] = Future()
+    calls: list[str] = []
+
+    def hang(**kwargs: Any) -> None:
+        calls.append(kwargs["new_entry_id"])
+        raise OperationPendingError(pending)
+
+    fake.restore_moved_mail = hang  # type: ignore[method-assign]
+    res = ws.undo_run(run_id)
+    assert (res["restored"], len(res["failed"]), len(calls)) == (0, 1, 1)
+    pending.set_result(None)
+    assert [r.undone for r in ws.audit.get_run(run_id).records] == [True, False]
+
+
+def test_move_stops_when_every_mail_fails(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("P25")
+    for i in range(60):
+        fake.add_mail(f"m{i}", "2025-01-01")
+
+    def fail(_mail: MailMessage) -> None:
+        raise RuntimeError("disk full")
+
+    fake.on_move = fail
+    result = _move(ws, _scan(ws), {"2025": "P25"})["result"]
+    assert (result["moved"], result["remaining"]) == (0, 60)
+    assert len(result["errors"]) == year_split.MAX_CONSECUTIVE_FAILURES + 1
+
+
+def test_closing_the_app_stops_the_job_after_the_current_mail(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("P25")
+    for i in range(200):
+        fake.add_mail(f"m{i}", "2025-01-01")
+    first = threading.Event()
+
+    def slow(_mail: MailMessage) -> None:
+        first.set()
+        time.sleep(0.02)
+
+    fake.on_move = slow
+    job_id = ws.year_split.start_move(_scan(ws)["job_id"], {"2025": "P25"})
+    assert first.wait(5)
+    ws.close()
+    job = ws.year_split.get_job(job_id)
+    assert job.status == "cancelled" and job.result is not None
+    moved = sum(1 for store, _ in fake.where().values() if store == "P25")
+    assert 0 < moved == ws.audit.list_runs()[0].total_moved < 200
+
+
+# --- Creating PST files -----------------------------------------------------
+
+
+def test_create_store_keeps_the_active_store(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    before = ws.storage_config.store_policy.active_store
+    created = ws.year_split.create_store(2024)
+    assert created["name"] == "Mail_2024_01" and created["is_active"] is False
+    assert fake.created == [str(tmp_path / "Mail_2024_01.pst")]
+    ws.get_full_state()
+    assert ws.storage_config.store_policy.active_store == before
+
+
+def test_create_store_is_not_picked_as_active_when_none_was_chosen(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    cfg = ws.storage_config
+    cfg.store_policy.active_store = None
+    ws.save_storage(cfg)
+    ws.year_split.create_store(2024, name="Zzz")
+    ws.get_full_state()
+    assert ws.active_store_name() == "Work"
+
+
+def test_create_store_refuses_existing_files_and_bad_names(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    existing = tmp_path / "Old.pst"
+    existing.write_bytes(b"data")
+    bad: list[dict[str, Any]] = [
+        {"path": str(existing)},
+        {"name": "Old"},
+        {"name": "Work"},
+        {"name": "a/b"},
+        {"name": ".."},
+        {"name": "CON"},
+        {"name": "ok", "path": str(tmp_path / ".." / "x.pst")},
+        {"name": "ok", "path": str(tmp_path / "a?.pst")},
+        {"name": "ok", "path": "C:rel.pst"},
+    ]
+    for kwargs in bad:
+        with pytest.raises(ValueError):
+            ws.year_split.create_store(2024, **kwargs)
+    with pytest.raises(ValueError):
+        ws.year_split.create_store(24)
+    assert fake.created == [] and existing.read_bytes() == b"data"
+    # Dots in a name are not a file extension
+    assert ws.year_split.create_store(2024, name="Mail v1.2")["file_path"] == str(tmp_path / "Mail v1.2.pst")
+
+
+def test_missing_active_pst_is_never_created_automatically(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    missing = tmp_path / "Gone.pst"
+    cfg = ws.storage_config
+    cfg.store_policy.active_store = StoreRef(name="Gone", path=str(missing))
+    ws.save_storage(cfg)
+    ws.create_folder_node("", "A")
+
+    state = ws.get_full_state()
+    assert any("not open in Outlook" in w for w in state["warnings"])
+    for call in (ws.ensure_active_store_attached, ws.provision_active_store_folders, ws.execute_rules):
+        with pytest.raises(MissingStoreFileError, match="Gone"):
+            call()
+    imported = ws.apply_import('tree:\n  N:\n    _rule: ["n@b.c"]\n')
+    assert "Gone" in imported["provision_error"]
+    assert fake.created == [] and not missing.exists()
+
+    # Explicit user action
+    ws.attach_pst_store(str(missing), "Gone")
+    assert fake.created == [str(missing)]
+
+
+def test_existing_pst_keeps_its_own_name_when_reattached(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    pst = tmp_path / "Moved.pst"
+    pst.write_bytes(b"x")
+    cfg = ws.storage_config
+    cfg.store_policy.active_store = StoreRef(name="Old label", path=str(pst))
+    ws.save_storage(cfg)
+    assert ws.ensure_active_store_attached()["name"] == "Name in the file"
+    assert ws.active_store_name() == "Name in the file"
+    assert fake.created == []
+
+
+# --- API --------------------------------------------------------------------
+
+
+def test_api_flow_in_sandbox(tmp_path: Path) -> None:
+    app = create_app(data_dir=tmp_path / "data", web_dir=tmp_path / "no_web", auth_token="t", mode="demo")
+    ws = app.state.workspace
+    cfg = ws.storage_config
+    cfg.store_policy.base_dir = str(tmp_path)
+    ws.save_storage(cfg)
+    client = TestClient(app)
+    assert client.get("/api/year-split/folders", params={"store": "Mail_2027_01"}).status_code == 401
+    client.headers["X-MRS-Token"] = "t"
+
+    def finish(response: Any) -> dict[str, Any]:
+        assert response.status_code == 200, response.text
+        _wait(ws, response.json()["job_id"])
+        return client.get(f"/api/year-split/jobs/{response.json()['job_id']}").json()
+
+    folders = client.get("/api/year-split/folders", params={"store": "Mail_2027_01"}).json()["folders"]
+    assert "02_Vendors/Automation" in folders
+    scan = finish(
+        client.post("/api/year-split/scan", json={"store": "Mail_2027_01", "folder_path": "02_Vendors"})
+    )
+    assert set(scan) == {"job_id", "kind", "status", "processed", "total", "error", "result"}
+    assert (scan["kind"], scan["status"]) == ("scan", "done")
+    assert _counts(scan) == {2025: 3, 2026: 1} and scan["result"]["undated"] == 1
+    assert scan["result"]["years"][0]["suggested_store"] == "Mail_2025_01"
+
+    made = client.post("/api/year-split/create-store", json={"year": 2026, "name": "Vendors 2026"})
+    assert made.status_code == 200 and made.json()["store"]["name"] == "Vendors 2026"
+    assert client.get("/api/state").json()["storage_config"]["store_policy"]["active_store"]["name"] != "Vendors 2026"
+    again = client.post("/api/year-split/create-store", json={"year": 2026, "name": "Vendors 2026"})
+    assert again.status_code == 400 and "already" in again.json()["detail"]
+
+    body = {"scan_job_id": scan["job_id"], "targets": {"2025": "Mail_2025_01", "2026": "Vendors 2026"}}
+    move = finish(client.post("/api/year-split/move", json=body))
+    assert move["kind"] == "move" and move["result"]["moved"] == 4
+    undo = client.post(f"/api/execute/undo/{move['result']['run_id']}")
+    assert undo.status_code == 200 and undo.json()["restored"] == 4
+
+    assert client.get("/api/year-split/jobs/nope").status_code == 404
+    assert client.post("/api/year-split/jobs/nope/cancel").status_code == 404
+    assert client.post(f"/api/year-split/jobs/{scan['job_id']}/cancel").json() == {"ok": True}
+    assert client.post("/api/year-split/scan", json={"store": "nope"}).status_code == 400
+    with ws._exclusive_run():
+        assert client.post("/api/year-split/scan", json={"store": "Mail_2027_01"}).status_code == 409
+
+
+# --- Fake COM objects -------------------------------------------------------
+
+NO_DATE = datetime(4501, 1, 1, tzinfo=timezone.utc)
+
+
+def _utc(*args: int) -> datetime:
+    """pywin32 labels Outlook's local times as UTC."""
+    return datetime(*args, tzinfo=timezone.utc)  # type: ignore[arg-type,misc]
+
+
+class ComTable:
+    def __init__(self, rows: list[dict[str, Any]], unsupported: tuple[str, ...] = ()) -> None:
+        self.names = ["EntryID", "Subject", "CreationTime", "LastModificationTime", "MessageClass"]
+        self.rows, self.pos, self.broken = rows, 0, False
+        self.sorted: Any = None
+        outer = self
+
+        class Columns:
+            Count = property(lambda _s: len(outer.names))
+
+            def Item(self, i: int) -> Any:
+                return SimpleNamespace(Name=outer.names[i - 1])
+
+            def Add(self, name: str) -> None:
+                if name in unsupported:
+                    raise RuntimeError("unsupported column")
+                outer.names.append(name)
+
+        self.Columns = Columns()
+
+    @property
+    def EndOfTable(self) -> bool:
+        if self.broken:
+            raise RuntimeError("table is gone")
+        return self.pos >= len(self.rows)
+
+    def Sort(self, column: str, descending: bool) -> None:
+        self.sorted = (column, descending)
+
+    def GetArray(self, count: int) -> Any:
+        part = self.rows[self.pos : self.pos + count]
+        self.pos += len(part)
+        return tuple(tuple(r.get(n) for n in self.names) for r in part)
+
+
+class ComFolders(list):
+    def __init__(self, parent: "ComFolder") -> None:
+        super().__init__()
+        self.parent = parent
+
+    def Add(self, name: str) -> "ComFolder":
+        return ComFolder(name, self.parent)
+
+
+class ComFolder:
+    def __init__(self, name: str, parent: Any = None, kind: int = 0, rows: Any = ()) -> None:
+        self.Name, self.DefaultItemType, self.EntryID = name, kind, f"E{id(self)}"
+        self.Folders = ComFolders(self)
+        self.rows, self.tables, self.items = list(rows), [], []
+        if parent is not None:
+            parent.Folders.append(self)
+
+    def GetTable(self) -> ComTable:
+        self.tables.append(ComTable(self.rows))
+        return self.tables[-1]
+
+
+class ComStore:
+    def __init__(self, name: str, defaults: dict[int, ComFolder] | None = None, path: str = "") -> None:
+        self.DisplayName, self.StoreID, self.FilePath = name, f"S:{name}", path
+        self.root = ComFolder(name)
+        self.defaults = defaults or {}
+
+    def GetRootFolder(self) -> ComFolder:
+        return self.root
+
+    def GetDefaultFolder(self, kind: int) -> ComFolder:
+        return self.defaults[kind]
+
+    def GetSearchFolders(self) -> list[Any]:
+        raise RuntimeError("not available")
+
+
+class ComItem:
+    def __init__(self, eid: str) -> None:
+        self.EntryID = eid
+
+    def Move(self, folder: ComFolder) -> "ComItem":
+        folder.items.append(self)
+        return self
+
+
+def _com(*stores: ComStore, **ns_kw: Any) -> tuple[OutlookCOMConnector, SimpleNamespace]:
+    ns = SimpleNamespace(
+        Stores=list(stores), DefaultStore=stores[0], GetItemFromID=lambda eid, _sid="": ComItem(eid), **ns_kw
+    )
+    conn = OutlookCOMConnector()
+    conn._worker.submit = lambda fn, timeout=30.0: fn(None, ns)  # type: ignore[method-assign]
+    return conn, ns
+
+
+def _row(eid: str, sent: Any, received: Any = NO_DATE, cls: str = "IPM.Note", flags: int = 1) -> dict[str, Any]:
+    return {
+        "EntryID": eid,
+        "Subject": f"s {eid}",
+        "MessageClass": cls,
+        "SentOn": sent,
+        "ReceivedTime": received,
+        PR_SENDER_SMTP_ADDRESS: "A@B.C",
+        PR_MESSAGE_SIZE: 10,
+        PR_MESSAGE_FLAGS: flags,
+    }
+
+
+def _localised_store() -> ComStore:
+    store = ComStore("me")
+    inbox = ComFolder("Hộp thư đến", store.root)
+    ComFolder("Dự án", inbox)
+    ComFolder("Giỏ rác XYZ", store.root)
+    store.defaults = {6: inbox, 3: store.root.Folders[1]}
+    return store
+
+
+def test_com_rows_become_headers() -> None:
+    store = ComStore("me")
+    ComFolder(
+        "A",
+        store.root,
+        rows=[
+            _row("edge", _utc(2025, 12, 31, 23, 59), _utc(2026, 1, 1, 0, 1)),
+            _row("none", NO_DATE),
+            _row("signed", None, _utc(2026, 1, 1), cls="IPM.Note.SMIME"),
+            _row("meeting", _utc(2025, 1, 1), cls="IPM.Schedule.Meeting.Request"),
+            _row("draft", _utc(2025, 1, 1), flags=8 | 1),
+        ],
+    )
+    conn, _ = _com(store)
+    headers, more = conn.iter_folder_headers("me", "a", 0, 100)
+    assert more is False
+    # Local time is kept as is, whatever the time zone of this machine
+    assert [(h.entry_id, h.sent_at, h.received_at) for h in headers] == [
+        ("edge", "2025-12-31T23:59:00", "2026-01-01T00:01:00"),
+        ("none", "", ""),
+        ("signed", "", "2026-01-01T00:00:00"),
+    ]
+    first = headers[0]
+    assert (first.store_id, first.folder_path, first.sender_email, first.size_bytes) == ("S:me", "A", "a@b.c", 10)
+
+
+def test_com_paging_reuses_the_table_and_survives_losing_it() -> None:
+    store = ComStore("me")
+    folder = ComFolder("A", store.root, rows=[_row(str(i), _utc(2025, 1, 1)) for i in range(25)])
+    conn, _ = _com(store)
+
+    def read_all(break_at: int = -1) -> list[str]:
+        ids, start, more = [], 0, True
+        while more:
+            if start == break_at:
+                folder.tables[-1].broken = True
+            headers, more = conn.iter_folder_headers("me", "A", start, 10)
+            ids += [h.entry_id for h in headers]
+            start += 10
+        return ids
+
+    expected = [str(i) for i in range(25)]
+    assert read_all() == expected and len(folder.tables) == 1
+    assert folder.tables[0].sorted == ("[ReceivedTime]", False)
+    assert read_all(break_at=10) == expected and len(folder.tables) == 3
+    assert conn._header_cursor is None
+
+
+def test_com_missing_date_column_is_an_error_not_undated_mail(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ComStore("me")
+    folder = ComFolder("A", store.root, rows=[_row("1", _utc(2025, 1, 1))])
+    monkeypatch.setattr(folder, "GetTable", lambda: ComTable(folder.rows, unsupported=("SentOn",)))
+    with pytest.raises(RuntimeError, match="unsupported"):
+        _com(store)[0].iter_folder_headers("me", "A", 0, 10)
+    # Optional columns may be missing
+    monkeypatch.setattr(folder, "GetTable", lambda: ComTable(folder.rows, unsupported=(PR_MESSAGE_SIZE,)))
+    assert _com(store)[0].iter_folder_headers("me", "A", 0, 10)[0][0].size_bytes == 0
+
+
+def test_com_folder_list_skips_special_folders(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(outlook_year_split, "WALK_BATCH_SIZE", 2)
+    store = _localised_store()
+    ComFolder("In trash", store.root.Folders[1])
+    ComFolder("Drafts", store.root)  # found by name only
+    ComFolder("Calendar", store.root, kind=1)
+    projects = ComFolder("P", store.root)
+    ComFolder("Drafts", projects)  # an ordinary folder that happens to have this name
+    ComFolder("Q/A", projects)
+    ComFolder("Trash", ComFolder("[Gmail]", store.root))
+    conn, _ = _com(store)
+    assert conn.list_mail_folders("me") == [
+        "Hộp thư đến",
+        "Hộp thư đến/Dự án",
+        "P",
+        "P/Drafts",
+        "P/Q%2FA",
+        "[Gmail]",
+    ]
+
+
+def test_com_localised_inbox_round_trip() -> None:
+    store, pst = _localised_store(), ComStore("P25")
+    inbox = store.root.Folders[0]
+    inbox.rows = [_row("1", _utc(2025, 1, 1))]
+    inbox.Folders[0].rows = [_row("2", _utc(2025, 1, 1))]
+    conn, _ = _com(store, pst)
+    for path, expected in (("Inbox", "Inbox"), ("Hộp thư đến/Dự án", "Inbox/Dự án")):
+        header = conn.iter_folder_headers("me", path, 0, 10)[0][0]
+        assert header.archive_path == expected
+        mail = MailMessage(entry_id=header.entry_id, store_id=header.store_id)
+        _, new_sid, _ = conn.move_mail(mail, "P25", header.archive_path, ActionConfig())
+        conn.restore_moved_mail(header.entry_id, new_sid, header.store_id, header.folder_path)
+    assert [f.Name for f in pst.root.Folders] == ["Inbox"]
+    assert [i.EntryID for i in pst.root.Folders[0].items] == ["1"]
+    assert [i.EntryID for i in inbox.items] == ["1"]
+    assert [i.EntryID for i in inbox.Folders[0].items] == ["2"]
+    assert len(store.root.Folders) == 2  # nothing new was created in the mailbox
+
+
+def test_com_restore_to_nested_folder_or_fail() -> None:
+    store, pst = ComStore("me"), ComStore("P25")
+    deep = ComFolder("Q/A", ComFolder("P", store.root))
+    conn, ns = _com(store, pst)
+    conn.restore_moved_mail("1", pst.StoreID, store.StoreID, "P/Q%2FA")
+    assert [i.EntryID for i in deep.items] == ["1"]
+    ns.Stores.remove(store)
+    for store_id in (store.StoreID, ""):
+        with pytest.raises(ValueError, match="not open"):
+            conn.restore_moved_mail("1", pst.StoreID, store_id, "P/Q%2FA")
+    assert len(deep.items) == 1
+
+
+def test_com_attach_existing_never_creates_or_renames(tmp_path: Path) -> None:
+    pst = tmp_path / "file.pst"
+    store = ComStore("me")
+    added: list[str] = []
+    conn, ns = _com(store)
+
+    def add_store(path: str) -> None:
+        added.append(path)
+        ns.Stores.append(ComStore("Own name", path=path))
+
+    ns.AddStore = add_store
+    with pytest.raises(FileNotFoundError):
+        conn.attach_existing_store(str(pst))
+    assert added == []
+    pst.write_bytes(b"x")
+    for _ in range(2):
+        info = conn.attach_existing_store(str(pst), fallback_name="Other")
+        assert (info.name, info.store_id) == ("Own name", "S:Own name")
+    assert added == [str(pst)] and ns.Stores[1].root.Name == "Own name"
+
+
+def test_old_records_still_restore_through_the_new_path(tmp_path: Path) -> None:
+    """Rule runs recorded before this feature use the same undo."""
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "2025-01-01", store="Work", folder="Root/A")
+    summary = ExecutionRunSummary(
+        run_id="run_1", timestamp="2026-01-01", connector="outlook_com", source_folder="Inbox",
+        active_store="Work", total_scanned=1, total_moved=1,
+        records=[
+            ExecutionMoveRecord(
+                run_id="run_1", old_entry_id="x", old_store_id="id:me@c.com", old_folder_path="Inbox",
+                new_entry_id="a", new_store_id="id:Work", new_folder_path="Root/A",
+            )
+        ],
+    )  # fmt: skip
+    ws.audit.save_run(summary)
+    assert ws.undo_run("run_1")["restored"] == 1
+    assert fake.where() == {"a": ("me@c.com", "Inbox")}

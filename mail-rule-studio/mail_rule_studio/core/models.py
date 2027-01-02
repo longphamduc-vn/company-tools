@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
@@ -183,6 +184,7 @@ class MailMessage(BaseModel):
     to: list[str] = Field(default_factory=list)
     cc: list[str] = Field(default_factory=list)
     received_at: str = ""
+    sent_at: str = ""
     body_preview: str = ""
     has_attachment: bool = False
     attachments: list[str] = Field(default_factory=list)
@@ -193,6 +195,23 @@ class MailMessage(BaseModel):
     body_text: str = Field(default="", exclude=True)
     # False when the fast inbox reader skipped body, recipients, attachment names and headers.
     details_loaded: bool = True
+
+
+@dataclass(slots=True)
+class MailHeader:
+    """One mail as seen by the year scan. A plain dataclass: a scan keeps many thousands of them in memory."""
+
+    entry_id: str
+    store_id: str = ""
+    store_name: str = ""
+    folder_path: str = ""
+    subject: str = ""
+    sender_email: str = ""
+    sent_at: str = ""
+    received_at: str = ""
+    size_bytes: int = 0
+    # Path to use in another store; differs from folder_path only for an inbox with a localised name
+    archive_path: str = ""
 
 
 class MailAttachmentInfo(BaseModel):

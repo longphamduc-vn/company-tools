@@ -20,7 +20,10 @@
     const resp = await fetch(path, { ...options, headers });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.detail || `HTTP Error ${resp.status}`);
+      const detail = typeof data.detail === "string" ? data.detail : (data.detail ? JSON.stringify(data.detail) : "");
+      const err = new Error(detail || `HTTP Error ${resp.status}`);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -74,8 +77,16 @@
     pendingDrop: null,
     pendingMoveRule: null,
     advRuleTargetFolder: null,
-    rescuedRules: [],
     rescuedStoreFolders: [],
+    attachIssue: null,
+    undoing: new Set(), // run ids with an undo request in progress
+    outlook: {
+      status: null, statusError: "", capabilities: null,
+      phase: "idle", // idle | previewing | ready | applying | result | error
+      preview: null, previewSeq: 0, result: null, error: "", notice: "",
+      run: { phase: "idle" }, // idle | confirm | running | done
+    },
+    year: null,
   };
 
   function flattenTree(nodes, prefix = "", acc = []) {
@@ -161,6 +172,7 @@
       renderInspector();
       renderDryRunTab();
       renderHistoryTab();
+      loadOutlookStatus();
     } catch (err) {
       toast(`Failed to load workspace: ${err.message}`, "error");
     }
@@ -273,32 +285,28 @@
       document.getElementById("btnBannerRetryOutlook").onclick = () => loadAll(true);
       document.getElementById("btnBannerGoDemo").onclick = async () => {
         await api("/api/connector/switch", { method: "POST", body: JSON.stringify({ connector: "sandbox" }) });
+        resetConnectorState();
         await loadAll(false);
         toast("Switched to isolated Sandbox Demo (data_sandbox/).", "info");
       };
       return;
     }
 
-    const alerts = [...(state.full.warnings || [])];
-    const stores = stores_info.stores || [];
-    const active = stores.find((s) => s.is_active);
+    const active = (stores_info.stores || []).find((s) => s.is_active);
+    const alerts = (state.full.warnings || []).map((text) => ({ text }));
     if (active && active.status === "error") {
-      alerts.unshift(`🚨 Active store '${active.name}' reported a read/write error! Click "Stores & Rescue" to rotate to a new PST.`);
-    } else if (active && (active.status === "warning_size" || active.status === "over_limit")) {
-      alerts.unshift(`⚠ Active store '${active.name}' is at ${active.size_gb} / ${active.max_size_gb} GB (${active.usage_pct}%). Consider rotating to '${stores_info.next_suggested.name}'.`);
+      alerts.unshift({ text: `🚨 Active store '${active.name}' reported a read/write error! Click "Stores & Rescue" to rotate to a new PST.` });
     }
-    if (stores_info.year_rollover_needed) {
-      alerts.unshift(`📅 New year detected — consider rotating to '${stores_info.next_suggested.name}'.`);
-    }
+    alerts.push(...storeReminders());
 
     if (!alerts.length) {
       banner.classList.add("hidden");
       return;
     }
     banner.classList.remove("hidden");
-    banner.innerHTML = `<span>${esc(alerts[0])}</span>
+    banner.innerHTML = `<span>${esc(alerts[0].text)}</span>
       <button class="btn btn-xs btn-secondary" id="btnBannerRotate">Open Store Manager</button>`;
-    document.getElementById("btnBannerRotate").onclick = () => openStoreModal("store-overview");
+    document.getElementById("btnBannerRotate").onclick = () => openStoreModal("store-overview", alerts[0].reason || "");
   }
 
   // -------------------------------------------------------------------------
@@ -515,13 +523,11 @@
           <p class="muted" style="font-size:12px;">Type a folder or nested path above (e.g. <code>team 1/part 1</code>) + <strong>Enter</strong>, or start from your existing Outlook setup:</p>
           <div style="display:flex;flex-direction:column;gap:8px;max-width:280px;margin:14px auto 0;">
             <button id="btnEmptyScanPst" class="btn btn-sm btn-primary" style="justify-content:center;">📁 Scan Folders from Existing PST</button>
-            <button id="btnEmptyRescueRules" class="btn btn-sm btn-secondary" style="justify-content:center;">🛠 Rescue Existing Outlook Rules</button>
             <button id="btnEmptyImportYaml" class="btn btn-sm btn-secondary" style="justify-content:center;">📥 Import Shared YAML File</button>
           </div>
         </div>
       `;
       document.getElementById("btnEmptyScanPst").onclick = () => openStoreModal("store-rescue");
-      document.getElementById("btnEmptyRescueRules").onclick = () => openStoreModal("store-rescue");
       document.getElementById("btnEmptyImportYaml").onclick = () => openYamlModal("yaml-import");
       return;
     }
@@ -620,6 +626,7 @@
           ${hasConflict ? `<span class="badge badge-err" title="Rule conflict detected">!</span>` : ""}
         </div>
         <div class="tree-folder-right">
+          <span class="rule-state-slot" data-rule-state="${esc(path)}">${state.outlook.status?.supported === false ? "" : ruleStateBadge(outlookFolderState(path))}</span>
           ${node.rules.length ? `<span class="badge badge-muted" title="${node.rules.length} match condition(s) (OR) in this folder rule">${node.rules.length}</span>` : ""}
           ${matchedCount ? `<span class="badge badge-primary" title="${matchedCount} matched inbox email(s)">${matchedCount}</span>` : ""}
         </div>
@@ -808,21 +815,21 @@
     const folderPlan = (state.full.native_plan && state.full.native_plan.per_folder)
       ? state.full.native_plan.per_folder[path]
       : null;
-    let compileSummaryText = "1 Folder Rule (matches ANY condition below)";
+    let compileSummaryText = "Matches ANY condition below";
     if (folderPlan && node.rules.length > 0) {
       const parts = [];
       if (folderPlan.native_rule_count > 0) {
         parts.push(
-          `${folderPlan.native_rule_count} Native Outlook Rule${folderPlan.native_rule_count > 1 ? "s" : ""}`
+          `${folderPlan.native_rule_count} Outlook rule${folderPlan.native_rule_count > 1 ? "s" : ""}`
           + (folderPlan.consolidated_conditions > folderPlan.native_rule_count
             ? ` (${folderPlan.consolidated_conditions} merged)`
             : "")
         );
       }
       if (folderPlan.runner_only_count > 0) {
-        parts.push(`${folderPlan.runner_only_count} Local Runner`);
+        parts.push(`${folderPlan.runner_only_count} only run in this app`);
       }
-      compileSummaryText = `1 Folder Rule (OR) · Compiles to: ${parts.join(" + ")}`;
+      compileSummaryText = `Matches ANY condition below · Becomes: ${parts.join(" + ")}`;
     }
     const matchedItems = (state.full.dry_run.items || []).filter(
       (it) => it.matched && it.primary_hit && it.primary_hit.folder_path.toLowerCase() === path.toLowerCase()
@@ -832,8 +839,8 @@
       ? node.rules.map((r) => {
           const c = compatMap.get(`${path}::${r.id}`);
           const compatBadge = c && c.compatible
-            ? `<span class="badge badge-ok" title="${esc(c.reason)}">Native OK</span>`
-            : `<span class="badge badge-muted" title="${esc(c ? c.reason : "")}">Runner</span>`;
+            ? `<span class="badge badge-ok" title="${esc(c.reason)}">✓ Works in Outlook</span>`
+            : `<span class="badge badge-muted" title="${esc(c ? c.reason : "")}">⊘ App only</span>`;
           return `
             <div class="rule-detail-item">
               <div style="min-width:0;">
@@ -875,6 +882,7 @@
           Target PST Folder: <code>${esc(resolvedDest)}</code>
         </div>
         ${activeStoreFile ? `<div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;word-break:break-all;">PST File: <code>${esc(activeStoreFile)}</code></div>` : `<div style="margin-bottom:8px;"></div>`}
+        <div id="inspectorRuleState" data-folder="${esc(path)}" style="margin-bottom:8px;"></div>
         <div class="form-row-2">
           <label class="checkbox-row">
             <input id="chkNodeEnabled" type="checkbox" ${node.enabled ? "checked" : ""} />
@@ -927,6 +935,7 @@
       </div>
     `;
 
+    renderInspectorRuleState();
     document.getElementById("btnInspectorAddSub").onclick = () => startInlineAddSubfolder(path);
     document.getElementById("btnInspectorRename").onclick = () => startInlineRename(path);
     document.getElementById("btnExportThisBranch").onclick = () => openYamlModal("yaml-export", path);
@@ -1020,7 +1029,7 @@
       <div class="card">
         <div class="card-title">
           <span>Dry-Run Details (Target Store: ${esc(dr.active_store)})</span>
-          <button id="btnRunFromDryTab" class="btn btn-xs btn-primary">▶ Execute (${dr.matched_count})</button>
+          <button id="btnRunFromDryTab" class="btn btn-xs btn-secondary" title="This app moves the matching Inbox mail itself, once, now. You can undo it in History.">▶ Run in App (${dr.matched_count})</button>
         </div>
         <table class="data-table">
           <thead><tr><th>Email</th><th>Destination</th></tr></thead>
@@ -1035,7 +1044,7 @@
     const el = document.getElementById("historyContainer");
     const runs = state.full.recent_runs || [];
     if (!runs.length) {
-      el.innerHTML = `<div class="empty-state"><div class="empty-icon">📜</div><p>No execution history yet. Click <strong>▶ Run Rules</strong> or migrate historical mail to record an undoable run here.</p></div>`;
+      el.innerHTML = `<div class="empty-state"><div class="empty-icon">📜</div><p>No execution history yet. Click <strong>▶ Run Rules in App</strong>, split mail by year or migrate historical mail to record an undoable run here.</p></div>`;
       return;
     }
 
@@ -1043,7 +1052,7 @@
       <div class="card">
         <div class="card-title">
           <span>${esc(r.timestamp)}</span>
-          <span class="badge ${r.status === "undone" ? "badge-muted" : "badge-ok"}">${esc(r.status)}</span>
+          <span class="badge ${r.status === "undone" ? "badge-muted" : (r.status === "stopped" ? "badge-warn" : "badge-ok")}">${esc(r.status)}</span>
         </div>
         <div style="font-size:12px;margin-bottom:4px;">
           <strong>${esc(r.source_folder)}</strong>
@@ -1052,7 +1061,7 @@
           Moved <strong>${r.total_moved}</strong> / ${r.total_scanned} email(s) → Store <code>${esc(r.active_store)}</code>
         </div>
         ${r.status !== "undone" && r.total_moved > 0
-          ? `<button class="btn btn-sm btn-secondary" data-undo-run="${esc(r.run_id)}">↩ Undo This Run</button>`
+          ? `<button class="btn btn-sm btn-secondary" data-undo-run="${esc(r.run_id)}" ${state.undoing.has(r.run_id) ? "disabled" : ""}>${state.undoing.has(r.run_id) ? "Undoing... this can take a while" : "↩ Undo This Run"}</button>`
           : `<span class="muted" style="font-size:11.5px;">${r.undone_at ? `Undone at ${esc(r.undone_at)}` : "Nothing to undo"}</span>`
         }
       </div>
@@ -1071,7 +1080,8 @@
     if (!n) return "";
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+    return `${(n / 1024 ** 3).toFixed(2)} GB`;
   }
 
   async function openEmailPreview(mailSummary) {
@@ -1334,7 +1344,7 @@
       const folders = Object.entries(dr.folder_counts).slice(0, 10).map(([f, n]) => `  • ${f}: ${n}`).join("\n");
       const notes = (preview.warnings || []).map((x) => `\n⚠ ${x}`).join("");
       if (!confirm(
-        `Run rules on ${dr.matched_count} of ${dr.total_mails} email(s) into '${dr.active_store}'?\n\n${folders}${notes}`
+        `This app will move the mail itself (Outlook rules are not used).\n\nRun rules on ${dr.matched_count} of ${dr.total_mails} email(s) into '${dr.active_store}'?\n\n${folders}${notes}`
       )) return;
       const res = await api("/api/execute/run", { method: "POST", body: JSON.stringify({}) });
       const s = res.summary;
@@ -1355,7 +1365,15 @@
     }
   }
 
+  function setUndoing(runId, busy) {
+    if (busy) state.undoing.add(runId);
+    else state.undoing.delete(runId);
+    if (state.full) renderHistoryTab();
+  }
+
   async function undoRun(runId) {
+    if (state.undoing.has(runId)) return null;
+    setUndoing(runId, true);
     try {
       const res = await api(`/api/execute/undo/${encodeURIComponent(runId)}`, { method: "POST" });
       await loadAll(true);
@@ -1364,20 +1382,36 @@
         `Undid ${res.restored} email(s).` + (failed ? ` ${failed} could not be undone: ${res.failed[0]}` : ""),
         failed ? "warning" : "success"
       );
+      return res;
     } catch (err) {
-      toast(`Undo failed: ${err.message}`, "error");
+      // No status means no answer arrived: the server may well be working on it
+      toast(
+        err.status
+          ? `Undo failed: ${err.message}`
+          : "Lost contact during the undo. It may still be running. Refresh the page and check History before you try again.",
+        err.status ? "error" : "warning"
+      );
+      return err.status ? null : { unknown: true };
+    } finally {
+      setUndoing(runId, false);
     }
   }
 
   // -------------------------------------------------------------------------
   // Store Lifecycle, Rotation & Rescue Modal
   // -------------------------------------------------------------------------
-  function openStoreModal(initialSubtab = "store-overview") {
+  function openStoreModal(initialSubtab = "store-overview", rotateReason = "") {
     renderStoreOverviewTab();
     renderStoreRescueTab();
     renderStoreNativeTab();
     switchModalSubtab("storeModal", initialSubtab);
     openModal("storeModal");
+    if (rotateReason) {
+      document.getElementById("selRotateReason").value = rotateReason;
+      const nameInput = document.getElementById("inpRotateName");
+      nameInput.scrollIntoView({ block: "center" });
+      nameInput.focus();
+    }
   }
 
   function renderStoreOverviewTab() {
@@ -1431,13 +1465,17 @@
               <div class="muted" style="font-size:11px;word-break:break-all;">${esc(p.file_path)}</div>
             </div>
             ${!p.mounted
-              ? `<button class="btn btn-xs btn-primary" data-attach-disk-pst="${esc(p.file_path)}" data-attach-disk-name="${esc(p.name)}">📎 Attach to Outlook</button>`
+              ? `<div class="action-row">
+                  <button class="btn btn-xs btn-primary" data-attach-disk-pst="${esc(p.file_path)}" data-attach-disk-name="${esc(p.name)}">📎 Attach</button>
+                  <button class="btn btn-xs btn-secondary" data-attach-disk-pst="${esc(p.file_path)}" data-attach-disk-name="${esc(p.name)}" data-attach-active="1" title="New mail will go to this PST">Attach &amp; Set Active</button>
+                </div>`
               : `<span class="muted" style="font-size:11px;">Mounted</span>`}
           </div>
         `).join("")
       : `<div class="muted" style="font-size:12px;">No <code>.pst</code> files found yet in <code>${esc(info.policy.base_dir || "D:\\MailArchive")}</code>.</div>`;
 
     el.innerHTML = `
+      ${storeNoticesHtml()}
       <div class="card">
         <div class="card-title">
           <span>Mounted Outlook Stores (${(info.stores || []).length})</span>
@@ -1488,10 +1526,7 @@
             <input id="inpRotatePath" type="text" value="${esc(info.next_suggested.path || "")}" />
           </label>
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
-            <label class="checkbox-row">
-              <input id="chkRotateNative" type="checkbox" />
-              Also rebuild Native Outlook Rules targeting the new store (if supported)
-            </label>
+            <span class="muted" style="font-size:12px;flex:1;">Outlook rules keep using the old PST until you click Apply to Outlook.</span>
             <button id="btnDoRotateStore" class="btn btn-primary">⚡ Create Store, Provision Tree &amp; Switch</button>
           </div>
         </div>
@@ -1522,7 +1557,7 @@
             </label>
             <label class="checkbox-row" style="align-self:end;padding-bottom:6px;">
               <input id="chkPolicyYearly" type="checkbox" ${info.policy.rotate_yearly ? "checked" : ""} />
-              Prompt yearly store rotation automatically
+              Remind me when a new year starts
             </label>
           </div>
           <div style="text-align:right;">
@@ -1532,14 +1567,13 @@
       </div>
     `;
 
+    bindStoreNotices(el, renderStoreOverviewTab);
+
     el.querySelectorAll("[data-set-active-store]").forEach((btn) => {
       btn.onclick = async () => {
-        await mutateAndReload(() => api("/api/stores/policy", {
-          method: "PUT",
-          body: JSON.stringify({
-            active_store_name: btn.dataset.setActiveStore,
-            active_store_path: btn.dataset.setActivePath || null,
-          }),
+        await mutateAndReload(() => saveStorePolicy({
+          active_store_name: btn.dataset.setActiveStore,
+          active_store_path: btn.dataset.setActivePath || null,
         }), `Active store switched to '${btn.dataset.setActiveStore}'`);
         renderStoreOverviewTab();
       };
@@ -1576,6 +1610,7 @@
             provision_folders: setActive,
           }),
         });
+        if (setActive) state.attachIssue = null;
         await loadAll(true);
         renderStoreOverviewTab();
         toast(res.message, "success");
@@ -1593,7 +1628,7 @@
     };
 
     el.querySelectorAll("[data-attach-disk-pst]").forEach((btn) => {
-      btn.onclick = () => doAttachPst(btn.dataset.attachDiskPst, btn.dataset.attachDiskName, true);
+      btn.onclick = () => doAttachPst(btn.dataset.attachDiskPst, btn.dataset.attachDiskName, btn.dataset.attachActive === "1");
     });
 
     document.getElementById("btnDoRotateStore").onclick = async () => {
@@ -1606,7 +1641,7 @@
             new_store_path: document.getElementById("inpRotatePath").value.trim(),
             reason,
             mark_old_corrupted: reason === "corrupted_failover",
-            rebuild_native_rules: document.getElementById("chkRotateNative").checked,
+            rebuild_native_rules: false,
           }),
         });
         await loadAll(true);
@@ -1620,19 +1655,17 @@
     document.getElementById("btnSaveStorePolicy").onclick = async () => {
       const srcVal = document.getElementById("selSourceInbox").value;
       const [sStore, sPath] = srcVal.includes("||") ? srcVal.split("||") : ["", "Inbox"];
-      await mutateAndReload(() => api("/api/stores/policy", {
-        method: "PUT",
-        body: JSON.stringify({
-          me: document.getElementById("inpPolicyMe").value,
-          base_dir: document.getElementById("inpPolicyBaseDir").value,
-          max_size_gb: parseFloat(document.getElementById("inpPolicyMaxGb").value || "15"),
-          naming_pattern: document.getElementById("inpPolicyNaming").value,
-          rotate_yearly: document.getElementById("chkPolicyYearly").checked,
-          source_store: sStore,
-          source_path: sPath,
-        }),
+      await mutateAndReload(() => saveStorePolicy({
+        me: document.getElementById("inpPolicyMe").value,
+        base_dir: document.getElementById("inpPolicyBaseDir").value,
+        max_size_gb: parseFloat(document.getElementById("inpPolicyMaxGb").value || "15"),
+        naming_pattern: document.getElementById("inpPolicyNaming").value,
+        rotate_yearly: document.getElementById("chkPolicyYearly").checked,
+        source_store: sStore,
+        source_path: sPath,
       }), "Saved local storage policy.");
       renderStoreOverviewTab();
+      if (state.attachIssue) el.querySelector(".conflict-item").scrollIntoView({ block: "center" });
     };
   }
 
@@ -1643,23 +1676,13 @@
 
     el.innerHTML = `
       <div class="card">
-        <div class="card-title"><span>1. Scan Folder Tree from an Old PST Store → Import into YAML</span></div>
+        <div class="card-title"><span>Scan Folder Tree from an Old PST Store → Import into YAML</span></div>
         <div class="quick-add-row">
-          <select id="selRescueStore">${storeOpts}</select>
+          <select id="selRescueStore" aria-label="Store to scan">${storeOpts}</select>
           <button id="btnScanOldFolders" class="btn btn-sm btn-secondary">Scan Folders</button>
           <button id="btnImportOldFolders" class="btn btn-sm btn-primary">Import into YAML</button>
         </div>
         <div id="rescueFoldersPreview" style="margin-top:10px;"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>2. Scan &amp; Rescue Legacy Outlook Rules (including broken PST rules)</span>
-          <button id="btnScanLegacyRules" class="btn btn-sm btn-secondary">Scan Outlook Rules</button>
-        </div>
-        <div id="rescueRulesPreview" class="muted" style="font-size:12px;">
-          Click <strong>Scan Outlook Rules</strong> to inspect existing rules and restore them cleanly into your YAML tree.
-        </div>
       </div>
     `;
 
@@ -1693,147 +1716,24 @@
         toast(`Folder import failed: ${err.message}`, "error");
       }
     };
-
-    document.getElementById("btnScanLegacyRules").onclick = async () => {
-      try {
-        const res = await api("/api/stores/rescue/native-rules");
-        state.rescuedRules = res.rules || [];
-        const box = document.getElementById("rescueRulesPreview");
-        if (!state.rescuedRules.length) {
-          box.innerHTML = `<div class="conflict-item info">${esc(res.message)}</div>`;
-          return;
-        }
-        box.innerHTML = `
-          <div style="margin-bottom:8px;font-size:12px;">${esc(res.message)}</div>
-          ${state.rescuedRules.map((r, i) => `
-            <div class="rule-detail-item" style="${r.broken ? "border-color:#fecaca;background:var(--danger-soft);" : ""}">
-              <label class="checkbox-row" style="align-items:flex-start;flex:1;">
-                <input type="checkbox" class="chk-rescue-rule" data-idx="${i}" checked />
-                <div>
-                  <div><strong>${esc(r.name)}</strong> ${r.broken ? `<span class="badge badge-err">Broken Target</span>` : `<span class="badge badge-ok">Enabled</span>`}</div>
-                  <div class="muted" style="font-size:11.5px;">
-                    Senders: <code>${esc((r.senders || []).join(", ") || "—")}</code> · Subject: <code>${esc((r.subject_terms || []).join(", ") || "—")}</code><br/>
-                    Suggested YAML path: <strong>${esc(r.suggested_folder_path)}</strong>
-                    ${r.broken_reason ? `<br/><span style="color:var(--danger);">${esc(r.broken_reason)}</span>` : ""}
-                  </div>
-                </div>
-              </label>
-            </div>
-          `).join("")}
-          <div style="text-align:right;margin-top:8px;">
-            <button id="btnApplyRescuedRules" class="btn btn-sm btn-primary">Restore Selected Rules to YAML</button>
-          </div>
-        `;
-        document.getElementById("btnApplyRescuedRules").onclick = async () => {
-          const picked = Array.from(box.querySelectorAll(".chk-rescue-rule:checked")).map(
-            (c) => state.rescuedRules[parseInt(c.dataset.idx, 10)]
-          );
-          if (!picked.length) return;
-          const r2 = await api("/api/stores/rescue/import-rules", {
-            method: "POST",
-            body: JSON.stringify({ rules: picked }),
-          });
-          await loadAll(true);
-          toast(r2.message, "success");
-        };
-      } catch (err) {
-        toast(`Rule scan failed: ${err.message}`, "error");
-      }
-    };
   }
 
   function renderStoreNativeTab() {
     const el = document.getElementById("subtab-store-native");
-    const plan = state.full.native_plan || {
-      compiled_rules: [],
-      runner_only_rules: [],
-      native_rule_count: 0,
-      consolidated_conditions: 0,
-      runner_only_count: 0,
-    };
-    const activeName = state.full.stores_info.policy.active_store?.name || "ActiveStore";
-
-    const describeCompiled = (c) => {
-      const parts = [];
-      if (c.senders && c.senders.length) parts.push(`From/Domain: ${c.senders.join(", ")}`);
-      if (c.subject_terms && c.subject_terms.length) parts.push(`Subject: ${c.subject_terms.join(", ")}`);
-      if (c.body_terms && c.body_terms.length) parts.push(`Body: ${c.body_terms.join(", ")}`);
-      if (c.recipient_addrs && c.recipient_addrs.length) parts.push(`To/CC: ${c.recipient_addrs.join(", ")}`);
-      if (c.has_attachment) parts.push("Has attachment");
-      return parts.join(" · ");
-    };
-
     el.innerHTML = `
       <div class="card">
-        <div class="card-title">
-          <span>Sync / Rebuild Consolidated Native Outlook Rules (prefix <code>[MRS:...]</code>)</span>
-          <span class="badge badge-primary">Target: ${esc(activeName)}</span>
-        </div>
+        <div class="card-title"><span>Outlook rules are in their own window now</span></div>
         <p style="font-size:12.5px;margin-top:0;">
-          Sender/domain conditions inside the same folder are automatically <strong>merged into 1 Native Outlook Rule</strong> (saving Outlook rule quota).
-          Only <code>[MRS:...]</code> rules are managed — your manual rules are untouched.
+          Preview the changes and apply your folder rules there. Rules you made yourself in Outlook are never changed or shown.
         </p>
-        <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-          <span class="badge badge-ok">Consolidated Native Rules: ${plan.native_rule_count} (from ${plan.consolidated_conditions} conditions)</span>
-          <span class="badge badge-muted">Local Runner Only: ${plan.runner_only_count}</span>
-        </div>
-        <div style="display:flex;gap:8px;">
-          <button id="btnNativeDry" class="btn btn-sm btn-secondary">Preview Sync</button>
-          <button id="btnNativeSync" class="btn btn-sm btn-primary">Rebuild ${plan.native_rule_count} Native Rule(s) to '${esc(activeName)}'</button>
-        </div>
-        <div id="nativeSyncResult" style="margin-top:10px;"></div>
+        <div id="outlookPointerStatus" style="margin-bottom:10px;">${outlookSummaryHtml()}</div>
+        <button type="button" id="btnPointerApplyOutlook" class="btn btn-sm btn-primary">Open Apply to Outlook</button>
       </div>
-
-      <div class="card">
-        <div class="card-title"><span>Compiled Native Outlook Rules (${plan.compiled_rules.length})</span></div>
-        <table class="data-table">
-          <thead><tr><th>Outlook Rule Name</th><th>Target Folder</th><th>Merged Conditions (OR)</th></tr></thead>
-          <tbody>
-            ${plan.compiled_rules.map((c) => `
-              <tr>
-                <td><strong>${esc(c.rule_name)}</strong></td>
-                <td><code>${esc(c.target_folder_path)}</code></td>
-                <td>${esc(describeCompiled(c))}</td>
-              </tr>
-            `).join("") || `<tr><td colspan="3" class="muted">No native-compatible rules.</td></tr>`}
-          </tbody>
-        </table>
-      </div>
-
-      ${plan.runner_only_rules.length ? `
-      <div class="card">
-        <div class="card-title"><span>Local Runner Only Conditions (${plan.runner_only_rules.length})</span></div>
-        <table class="data-table">
-          <thead><tr><th>Folder</th><th>Condition</th><th>Reason</th></tr></thead>
-          <tbody>
-            ${plan.runner_only_rules.map((r) => `
-              <tr>
-                <td><code>${esc(r.folder_path)}</code></td>
-                <td>${esc(r.rule_label)}</td>
-                <td class="muted">${esc(r.reason)}</td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
-      </div>` : ""}
     `;
-
-    const runSync = async (dryRun) => {
-      try {
-        const res = await api("/api/stores/native-sync", {
-          method: "POST",
-          body: JSON.stringify({ dry_run: dryRun }),
-        });
-        const ok = res.supported && !(res.errors || []).length;
-        document.getElementById("nativeSyncResult").innerHTML =
-          `<div class="conflict-item ${ok ? "info" : "warning"}">${esc(res.message)}</div>`;
-        toast(res.message, ok ? "success" : "warning");
-      } catch (err) {
-        toast(`Native sync failed: ${err.message}`, "error");
-      }
+    document.getElementById("btnPointerApplyOutlook").onclick = () => {
+      closeModal("storeModal");
+      openOutlookRulesModal();
     };
-    document.getElementById("btnNativeDry").onclick = () => runSync(true);
-    document.getElementById("btnNativeSync").onclick = () => runSync(false);
   }
 
   // -------------------------------------------------------------------------
@@ -1999,6 +1899,7 @@
         closeModal("yamlModal");
         await loadAll(true);
         toast(`Imported +${res.diff.new_rules_count} rule(s) and provisioned ${res.provisioned_folders.length} folder(s).`, "success");
+        if (res.provision_error) toast(`The rules are saved, but folders were not created in the PST: ${res.provision_error}`, "warning");
       } catch (err) {
         toast(`Import failed: ${err.message}`, "error");
       }
@@ -2328,6 +2229,7 @@
 
     el.innerHTML = `
       <div style="display:flex;flex-direction:column;gap:14px;">
+        ${storeNoticesHtml()}
         <div class="card">
           <div class="card-title"><span>1. PST Storage &amp; Default Folder (Drive D:)</span></div>
           <div class="form-grid">
@@ -2368,11 +2270,11 @@
             </div>
             <label class="checkbox-row">
               <input id="setRotateYearly" type="checkbox" ${info.policy.rotate_yearly ? "checked" : ""} />
-              Automatically suggest a new PST store when a new year begins
+              Remind me when a new year starts (a new PST is created only when you ask)
             </label>
             <label class="checkbox-row">
               <input id="setAutoAttachPst" type="checkbox" ${info.policy.auto_attach_pst !== false ? "checked" : ""} />
-              Auto-attach target <code>.pst</code> file into Outlook if not yet mounted
+              Re-attach the target <code>.pst</code> to Outlook if the file exists but is not open
             </label>
           </div>
         </div>
@@ -2408,6 +2310,8 @@
       </div>
     `;
 
+    bindStoreNotices(el, renderSettingsModal);
+
     el.querySelectorAll("[data-preset-dir]").forEach((btn) => {
       btn.onclick = () => {
         document.getElementById("setBaseDir").value = btn.dataset.presetDir;
@@ -2420,14 +2324,11 @@
       const displayPat = document.getElementById("setDisplayPattern").value.trim() || "Mail_{year}_{seq:02d}";
       try {
         // Persist base_dir first so next_suggested computes inside the requested folder (e.g. D:\MailArchive)
-        const polRes = await api("/api/stores/policy", {
-          method: "PUT",
-          body: JSON.stringify({
-            base_dir: baseDir,
-            naming_pattern: naming,
-            display_pattern: displayPat,
-            auto_attach_pst: true,
-          }),
+        const polRes = await saveStorePolicy({
+          base_dir: baseDir,
+          naming_pattern: naming,
+          display_pattern: displayPat,
+          auto_attach_pst: true,
         });
         const nextSug = polRes.state?.stores_info?.next_suggested || {};
         const targetPath = nextSug.path || `${baseDir.replace(/\\+$/, "")}\\Mail_${new Date().getFullYear()}_01.pst`;
@@ -2442,6 +2343,7 @@
             provision_folders: true,
           }),
         });
+        state.attachIssue = null;
         await loadAll(true, true);
         renderSettingsModal();
         toast(attRes.message, "success");
@@ -2492,11 +2394,13 @@
     }
 
     try {
-      const saveRes = await api("/api/stores/policy", { method: "PUT", body: JSON.stringify(payload) });
-      closeModal("settingsModal");
+      const saveRes = await saveStorePolicy(payload);
       await loadAll(true, true);
+      if (!saveRes.auto_attach_error) closeModal("settingsModal");
       if (saveRes.auto_attach_error) {
-        toast(`Settings saved, but auto-attach PST failed: ${saveRes.auto_attach_error}`, "warning");
+        // Stay open: the problem and its fix are shown at the top of the window
+        renderSettingsModal();
+        document.getElementById("settingsModalBody").scrollTop = 0;
       } else if (saveRes.auto_attached) {
         toast(`Settings saved & auto-attached '${saveRes.auto_attached.name}' into Outlook.`, "success");
       } else {
@@ -2516,6 +2420,7 @@
     ["advLabel", "advFrom", "advSubject", "advRegex", "advToCc", "advAttachExt", "advExceptSubject"].forEach(
       (id) => (document.getElementById(id).value = "")
     );
+    renderCapabilityNotes();
     openModal("advancedRuleModal");
   }
 
@@ -2555,8 +2460,1097 @@
   }
 
   // -------------------------------------------------------------------------
+  // Outlook Rules: status badges, preview, apply, run on existing mail
+  // -------------------------------------------------------------------------
+  const RULE_STATES = {
+    applied: { icon: "✓", label: "In Outlook", cls: "badge-ok", help: "Outlook files new mail into this folder." },
+    pending: { icon: "●", label: "Not applied", cls: "badge-primary", help: "The latest rules are not in Outlook yet. Click Apply to Outlook." },
+    modified: { icon: "✎", label: "Modified in Outlook", cls: "badge-warn", help: "This rule was edited, moved or deleted in Outlook. Applying overwrites that." },
+    unsupported: { icon: "⊘", label: "Unsupported", cls: "badge-muted", help: "Outlook cannot run the conditions of this folder." },
+  };
+
+  const plural = (n, one, many = `${one}s`) => `${Number(n || 0).toLocaleString("en-US")} ${Number(n) === 1 ? one : many}`;
+  const countOf = (v) => (Array.isArray(v) ? v.length : Number(v || 0));
+  const listHtml = (items) => `<ul class="plain-list">${items.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+  const noteHtml = (kind, html, role = "") => `<div class="conflict-item ${kind}"${role ? ` role="${role}"` : ""}>${html}</div>`;
+
+  let outlookStatusPromise = null;
+  let outlookStatusAgain = false;
+
+  // Runs beside the page: a slow or failing Outlook must never block or break the workspace
+  function loadOutlookStatus() {
+    if (outlookStatusPromise) {
+      outlookStatusAgain = true;
+      return outlookStatusPromise;
+    }
+    const run = async () => {
+      do {
+        outlookStatusAgain = false;
+        try {
+          state.outlook.status = await api("/api/outlook-rules/status");
+          state.outlook.statusError = "";
+        } catch (err) {
+          state.outlook.status = null;
+          state.outlook.statusError = err.message;
+        }
+      } while (outlookStatusAgain);
+      outlookStatusPromise = null;
+      renderOutlookStatusParts();
+    };
+    outlookStatusPromise = run();
+    return outlookStatusPromise;
+  }
+
+  function outlookFolderState(folderPath) {
+    const want = (folderPath || "").toLowerCase();
+    return (state.outlook.status?.folders || []).find((f) => (f.folder_path || "").toLowerCase() === want) || null;
+  }
+
+  function outlookFoldersIn(stateName) {
+    return (state.outlook.status?.folders || []).filter((f) => f.state === stateName);
+  }
+
+  function ruleStateBadge(folder) {
+    const def = folder && RULE_STATES[folder.state];
+    if (!def) return "";
+    const skipped = (folder.unsupported || []).map((u) => `${u.rule_label}: ${u.reason}`);
+    const title = [def.help, ...(skipped.length ? ["Not in Outlook:", ...skipped] : [])].join("\n");
+    const partial = skipped.length && folder.state !== "unsupported"
+      ? `<span class="badge badge-warn" title="${esc(title)}">⚠ ${skipped.length} not in Outlook</span>`
+      : "";
+    return `<span class="badge ${def.cls}" title="${esc(title)}">${def.icon} ${def.label}</span>${partial}`;
+  }
+
+  // Patches badges in place: re-rendering the tree would commit or drop an inline rename in progress
+  function renderOutlookStatusParts() {
+    const { status } = state.outlook;
+    const supported = Boolean(status && status.supported !== false);
+
+    const waiting = supported ? outlookFoldersIn("pending").length : 0;
+    const modified = supported ? outlookFoldersIn("modified").length : 0;
+    const stale = supported ? (status.stale_rules || []).length : 0;
+    // A deleted folder has no row of its own, but its Outlook rule still files mail until the next apply
+    const count = waiting + modified || stale;
+    const badge = document.getElementById("applyOutlookBadge");
+    badge.textContent = count || "";
+    badge.classList.toggle("hidden", !count);
+    const parts = [
+      waiting ? `${plural(waiting, "folder")} not applied` : "",
+      modified ? `${plural(modified, "folder")} modified in Outlook` : "",
+      stale ? `${plural(stale, "old rule")} to remove` : "",
+    ].filter(Boolean);
+    const btn = document.getElementById("btnApplyOutlook");
+    btn.title = parts.length
+      ? `Waiting: ${parts.join(", ")}`
+      : "Write your folder rules to Outlook, so Outlook itself files new mail";
+    btn.setAttribute("aria-label", parts.length ? `Apply to Outlook. Waiting: ${parts.join(", ")}` : "Apply to Outlook");
+
+    document.querySelectorAll("[data-rule-state]").forEach((slot) => {
+      slot.innerHTML = supported ? ruleStateBadge(outlookFolderState(slot.dataset.ruleState)) : "";
+    });
+    renderInspectorRuleState();
+
+    const banner = document.getElementById("outlookRulesBanner");
+    const showBanner = supported && status.target_store_changed === true;
+    banner.classList.toggle("hidden", !showBanner);
+    banner.innerHTML = showBanner
+      ? `<span>⚠ Outlook rules still file new mail into the previous PST. Apply them again to use <strong>${esc(status.target_store || "the active store")}</strong>.</span>
+         <button type="button" id="btnBannerApplyOutlook" class="btn btn-xs btn-primary">Review &amp; Apply</button>`
+      : "";
+    if (showBanner) document.getElementById("btnBannerApplyOutlook").onclick = openOutlookRulesModal;
+
+    if (document.getElementById("outlookPointerStatus")) renderStoreNativeTab();
+    renderOutlookModalStatus();
+    renderRunNow();
+  }
+
+  function renderInspectorRuleState() {
+    const slot = document.getElementById("inspectorRuleState");
+    if (!slot) return;
+    const folder = state.outlook.status?.supported === false ? null : outlookFolderState(slot.dataset.folder);
+    const def = folder && RULE_STATES[folder.state];
+    if (!def) {
+      slot.innerHTML = "";
+      return;
+    }
+    const skipped = folder.unsupported || [];
+    slot.innerHTML = `
+      <div style="font-size:12px;"><span class="badge ${def.cls}">${def.icon} ${def.label}</span> ${esc(def.help)}</div>
+      ${skipped.length ? `<div style="font-size:12px;margin-top:5px;">Conditions Outlook will not run:${listHtml(skipped.map((u) => `${u.rule_label}: ${u.reason}`))}</div>` : ""}
+    `;
+  }
+
+  function outlookSummaryHtml() {
+    const { status, statusError } = state.outlook;
+    if (!status) {
+      return statusError
+        ? noteHtml("warning", `Could not read the current rule states: ${esc(statusError)}`)
+        : `<div class="muted">Reading rule states from Outlook...</div>`;
+    }
+    if (status.supported === false) {
+      return noteHtml("warning", esc(status.message || "Outlook rules are not available here."));
+    }
+    const c = status.counts || {};
+    return `
+      ${status.message ? noteHtml("warning", esc(status.message)) : ""}
+      <div class="action-row">
+        ${Object.entries(RULE_STATES).map(([key, d]) =>
+          `<span class="badge ${d.cls}" title="${esc(d.help)}">${d.icon} ${d.label}: ${Number(c[key] ?? outlookFoldersIn(key).length)}</span>`).join("")}
+        <span class="muted wrap-anywhere">Target PST: <strong>${esc(status.target_store || "not set")}</strong></span>
+      </div>`;
+  }
+
+  function renderOutlookModalStatus() {
+    const slot = document.getElementById("outlookStatusSlot");
+    if (!slot) return;
+    const { status, phase } = state.outlook;
+    const modified = status?.supported === false ? [] : outlookFoldersIn("modified");
+    slot.innerHTML = outlookSummaryHtml()
+      + (status?.target_store_changed
+        ? noteHtml("warning", `⚠ The rules in Outlook still point to the previous PST. Applying points them to <strong>${esc(status.target_store)}</strong>.`) : "")
+      + (modified.length && phase !== "result"
+        ? noteHtml("warning", `⚠ <strong>Applying overwrites the edits made in Outlook</strong> for:${listHtml(modified.map((f) => f.folder_path))}`) : "");
+  }
+
+  function openOutlookRulesModal() {
+    if (!state.full) return;
+    openModal("outlookRulesModal");
+    // An apply that is still running keeps its own screen when the window is reopened
+    if (state.outlook.phase === "applying") {
+      renderOutlookModal();
+      return;
+    }
+    if (state.outlook.run.phase !== "running") state.outlook.run = { phase: "idle" };
+    loadOutlookStatus();
+    previewOutlookRules();
+  }
+
+  async function previewOutlookRules(notice = "") {
+    const ol = state.outlook;
+    const seq = ++ol.previewSeq;
+    Object.assign(ol, { phase: "previewing", preview: null, result: null, error: "", notice });
+    renderOutlookModal();
+    try {
+      const res = await api("/api/outlook-rules/preview", { method: "POST" });
+      if (seq !== ol.previewSeq) return;
+      ol.preview = res;
+      ol.phase = "ready";
+    } catch (err) {
+      if (seq !== ol.previewSeq) return;
+      ol.error = `Preview failed: ${err.message}`;
+      ol.phase = "error";
+    }
+    renderOutlookModal();
+  }
+
+  async function applyOutlookRules() {
+    const ol = state.outlook;
+    if (ol.phase !== "ready" || !ol.preview?.token) return;
+    ol.phase = "applying";
+    renderOutlookModal();
+    try {
+      const res = await api("/api/outlook-rules/apply", {
+        method: "POST",
+        body: JSON.stringify({ token: ol.preview.token }),
+      });
+      ol.result = res;
+      ol.phase = "result";
+      const clean = res.ok !== false && !countOf(res.errors);
+      if (!isModalOpen("outlookRulesModal")) {
+        toast(res.message || (clean ? "Outlook rules applied." : "Some Outlook rules could not be applied."), clean ? "success" : "warning");
+      }
+    } catch (err) {
+      if (err.status === 409) {
+        loadOutlookStatus();
+        await previewOutlookRules(`Nothing was applied, because the situation changed after the preview (${err.message}). This is the new preview. Check it and confirm again.`);
+        if (!isModalOpen("outlookRulesModal")) toast("Outlook rules were not applied. Open Apply to Outlook to check the new preview.", "warning");
+        return;
+      }
+      ol.error = `Apply failed: ${err.message} Preview again to see what is in Outlook now.`;
+      ol.phase = "error";
+      if (!isModalOpen("outlookRulesModal")) toast(ol.error, "error");
+    }
+    ol.notice = "";
+    renderOutlookModal();
+    loadOutlookStatus();
+  }
+
+  function outlookUnsupportedHtml(items) {
+    if (!items.length) return "";
+    return `
+      <div class="card">
+        <div class="card-title"><span>Not supported by Outlook (${items.length})</span></div>
+        <div class="muted" style="font-size:12px;margin-bottom:6px;">These conditions are left out. Use Run Rules in App for them.</div>
+        <table class="data-table">
+          <thead><tr><th scope="col">Rule</th><th scope="col">Reason</th></tr></thead>
+          <tbody>${items.map((u) => `
+            <tr><td class="wrap-anywhere">${u.folder_path ? `<code>${esc(u.folder_path)}</code> ` : ""}${esc(u.rule_label)}</td><td>${esc(u.reason)}</td></tr>`).join("")}
+          </tbody>
+        </table>
+      </div>`;
+  }
+
+  function outlookPreviewHtml(preview) {
+    if (preview.supported === false) {
+      return noteHtml("warning", `<strong>Apply is not available.</strong> ${esc(preview.message || "Outlook rules are not supported here.")}`, "alert");
+    }
+    const changes = preview.changes || [];
+    const warnings = preview.warnings || [];
+    const actions = {
+      add: ["+ Add", "badge-ok"],
+      update: ["✎ Update", "badge-primary"],
+      remove: ["− Remove", "badge-err"],
+      reorder: ["⇅ Reorder", "badge-muted"],
+    };
+    const table = changes.length
+      ? `<table class="data-table">
+          <thead><tr><th scope="col">Change</th><th scope="col">Outlook rule</th><th scope="col">Details</th></tr></thead>
+          <tbody>${changes.map((c) => {
+            const [label, cls] = actions[c.action] || [c.action, "badge-muted"];
+            return `<tr>
+              <td><span class="badge ${cls}">${esc(label)}</span></td>
+              <td class="wrap-anywhere"><strong>${esc(c.rule_name || "")}</strong>${c.folder_path ? `<br/><span class="muted">${esc(c.folder_path)}</span>` : ""}</td>
+              <td class="wrap-anywhere">${(c.details || []).map((d) => `<div>${esc(d)}</div>`).join("")}</td>
+            </tr>`;
+          }).join("")}</tbody>
+        </table>`
+      : `<div>✓ Outlook already matches your rules. There is nothing to apply.</div>`;
+    return `
+      ${preview.message ? `<div class="muted">${esc(preview.message)}</div>` : ""}
+      ${warnings.length ? noteHtml("warning", `<strong>Warnings</strong>${listHtml(warnings)}`) : ""}
+      <div class="card"><div class="card-title"><span>Changes (${changes.length})</span></div>${table}</div>
+      ${outlookUnsupportedHtml(preview.unsupported || [])}`;
+  }
+
+  function outlookResultHtml(res) {
+    const errors = res.errors || [];
+    const clean = res.ok !== false && !errors.length;
+    return noteHtml(clean ? "info" : "error", `
+      <strong>${clean ? "✓ Outlook rules applied." : "⚠ Not everything was applied."}</strong>
+      <div>${esc(res.message || "")}</div>
+      <div>Applied: ${countOf(res.applied)} · Removed: ${countOf(res.removed)}</div>
+      ${errors.length ? listHtml(errors) : ""}
+      ${res.backup_file ? `<div class="wrap-anywhere" style="margin-top:5px;">Backup of the previous rules: <code>${esc(res.backup_file)}</code></div>` : ""}`, "status");
+  }
+
+  function renderOutlookModal() {
+    const ol = state.outlook;
+    const changes = ol.preview?.changes || [];
+    let main = "";
+    if (ol.phase === "previewing") main = `<div role="status">⏳ Comparing your rules with Outlook...</div>`;
+    else if (ol.phase === "applying") main = `<div role="status">⏳ Outlook is saving the rules. Do not edit rules in Outlook until this finishes.</div>`;
+    else if (ol.phase === "error") main = noteHtml("error", esc(ol.error), "alert");
+    else if (ol.phase === "result") main = outlookResultHtml(ol.result);
+    else if (ol.preview) main = outlookPreviewHtml(ol.preview);
+
+    document.getElementById("outlookRulesBody").innerHTML = `
+      ${ol.notice ? noteHtml("warning", `⚠ ${esc(ol.notice)}`, "alert") : ""}
+      <div id="outlookStatusSlot" class="stack"></div>
+      ${main}
+      <div id="outlookRunNow"></div>`;
+    renderOutlookModalStatus();
+    renderRunNow();
+
+    const canApply = ol.phase === "ready" && ol.preview?.supported !== false && changes.length > 0 && Boolean(ol.preview?.token);
+    const btnApply = document.getElementById("btnOutlookApply");
+    btnApply.disabled = !canApply;
+    btnApply.textContent = ol.phase === "applying" ? "Applying..." : (canApply ? `Apply ${plural(changes.length, "change")} to Outlook` : "Apply to Outlook");
+    document.getElementById("btnOutlookRepreview").disabled = ol.phase === "applying" || ol.phase === "previewing";
+  }
+
+  function renderRunNow() {
+    const slot = document.getElementById("outlookRunNow");
+    if (!slot) return;
+    const ol = state.outlook;
+    const run = ol.run;
+    const sources = state.full.source_folders || [];
+    // Only folders whose Outlook rule matches the YAML: anything else would run a rule the user does not see here
+    const folders = ol.status && ol.status.supported !== false
+      ? outlookFoldersIn("applied").filter((f) => (f.rule_names || []).length) : [];
+    if (run.phase === "idle" && (!folders.length || !sources.length)) {
+      slot.innerHTML = "";
+      return;
+    }
+
+    let inner = "";
+    if (run.phase === "running") {
+      inner = `<div role="status">⏳ Outlook is running ${plural(run.ruleNames.length, "rule")} on <strong>${esc(run.source.label)}</strong>. This can take several minutes.</div>`;
+    } else if (run.phase === "confirm") {
+      inner = noteHtml("warning", `
+        <strong>⚠ This cannot be undone in this app.</strong>
+        Outlook itself will run ${plural(run.ruleNames.length, "rule")} on the mail already in <strong>${esc(run.source.label)}</strong>
+        and file every match. This app keeps no record of it, so History has no Undo for it.`, "alert") + `
+        <div class="action-row">
+          <button type="button" id="btnRunNowConfirm" class="btn btn-sm btn-danger">Run in Outlook, no undo</button>
+          <button type="button" id="btnRunNowCancel" class="btn btn-sm btn-secondary">Cancel</button>
+        </div>`;
+    } else {
+      const res = run.result;
+      const errors = run.error ? [run.error] : (res?.errors || []);
+      const done = res || run.error
+        ? noteHtml(errors.length || res?.ok === false ? "error" : "info", `
+            ${esc(res?.message || (run.error ? "Outlook did not finish running the rules." : "Outlook ran the rules."))}
+            ${res ? `<div>Rules run: ${countOf(res.executed)}</div>` : ""}
+            ${errors.length ? listHtml(errors) : ""}`, "status") : "";
+      inner = `${done}
+        <div class="muted" style="font-size:12px;margin-bottom:8px;">New mail is filed by itself. Use this once for mail that arrived before the rules existed.</div>
+        <div class="form-grid">
+          <div class="form-row-2">
+            <label>Rules
+              <select id="selRunNowRules">
+                <option value="">All applied folders (${folders.length})</option>
+                ${folders.map((f, i) => `<option value="${i}">${esc(f.folder_path)}</option>`).join("")}
+              </select>
+            </label>
+            <label>Mail folder to go through
+              <select id="selRunNowSource">
+                ${sources.map((s, i) => `<option value="${i}" ${s.store === state.full.file_paths?.source_store_name ? "selected" : ""}>${esc(s.label)}</option>`).join("")}
+              </select>
+            </label>
+          </div>
+          <div><button type="button" id="btnRunNow" class="btn btn-sm btn-secondary" ${folders.length && sources.length ? "" : "disabled"}>Run on existing mail...</button></div>
+        </div>`;
+    }
+    slot.innerHTML = `<div class="card"><div class="card-title"><span>Run on existing mail</span></div>${inner}</div>`;
+
+    const bind = (id, fn) => { const b = document.getElementById(id); if (b) b.onclick = fn; };
+    bind("btnRunNow", () => {
+      const pick = document.getElementById("selRunNowRules").value;
+      const chosen = pick === "" ? folders : [folders[Number(pick)]];
+      ol.run = {
+        phase: "confirm",
+        ruleNames: chosen.flatMap((f) => f.rule_names),
+        source: sources[Number(document.getElementById("selRunNowSource").value)],
+      };
+      renderRunNow();
+      document.getElementById("btnRunNowCancel").focus();
+    });
+    bind("btnRunNowCancel", () => {
+      ol.run = { phase: "idle" };
+      renderRunNow();
+      document.getElementById("btnRunNow")?.focus();
+    });
+    bind("btnRunNowConfirm", runOutlookRulesNow);
+  }
+
+  async function runOutlookRulesNow() {
+    const ol = state.outlook;
+    const { ruleNames, source } = ol.run;
+    ol.run = { phase: "running", ruleNames, source };
+    renderRunNow();
+    try {
+      const res = await api("/api/outlook-rules/run-now", {
+        method: "POST",
+        body: JSON.stringify({ rule_names: ruleNames, store: source.store, folder_path: source.path }),
+      });
+      ol.run = { phase: "done", result: res };
+      if (!isModalOpen("outlookRulesModal")) toast(res.message || "Outlook ran the rules.", countOf(res.errors) ? "warning" : "success");
+    } catch (err) {
+      ol.run = { phase: "done", error: err.message };
+      if (!isModalOpen("outlookRulesModal")) toast(`Running the rules failed: ${err.message}`, "error");
+    }
+    renderRunNow();
+    await loadAll(true, true);
+  }
+
+  async function renderCapabilityNotes() {
+    const fields = [
+      { id: "capNoteRegex", match: /regex|regular/i },
+      { id: "capNoteAttachExt", match: /attachment.*(ext|type|name)|(ext|type|name).*attachment/i },
+    ];
+    const paint = () => {
+      const missing = state.outlook.capabilities?.not_supported;
+      for (const f of fields) {
+        const hit = (missing || []).find((x) => f.match.test(x.name || ""));
+        document.getElementById(f.id).textContent = hit
+          ? `⊘ Outlook cannot run this: ${hit.reason} Only Run Rules in App uses it.`
+          : (missing ? "" : "⊘ Not available in Outlook rules. Only Run Rules in App uses it.");
+      }
+    };
+    paint();
+    if (state.outlook.capabilities) return;
+    try {
+      state.outlook.capabilities = await api("/api/outlook-rules/capabilities");
+      paint();
+    } catch {
+      // The built-in text above stays
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Split Mail by Sent Year: scan, choose targets, confirm, move
+  // -------------------------------------------------------------------------
+  const YEAR_SESSION_KEY = "mrs_year_job";
+  const YEAR_POLL_MS = 1000;
+  const YEAR_POLL_MAX_FAILURES = 5;
+  let yearPollTimer = null;
+
+  function newYearState() {
+    return {
+      phase: "setup", // setup | starting | job | review | confirm | result
+      store: "", folder: "", includeSub: true,
+      folders: [], foldersFor: null, foldersError: "",
+      job: null, scan: null, scanJobId: "", targets: {},
+      create: null, move: null, undo: "", error: "", notice: "",
+    };
+  }
+
+  function saveYearSession() {
+    const yr = state.year;
+    const job = yr.job || (yr.scanJobId ? { id: yr.scanJobId, kind: "scan" } : null);
+    if (!job) {
+      sessionStorage.removeItem(YEAR_SESSION_KEY);
+      return;
+    }
+    sessionStorage.setItem(YEAR_SESSION_KEY, JSON.stringify({
+      id: job.id, kind: job.kind, store: yr.store, folder: yr.folder, includeSub: yr.includeSub,
+    }));
+  }
+
+  // A move keeps running on the server after a page reload, so its Stop and Undo must stay reachable
+  function restoreYearSession() {
+    let saved = null;
+    try {
+      saved = JSON.parse(sessionStorage.getItem(YEAR_SESSION_KEY) || "null");
+    } catch {
+      saved = null;
+    }
+    if (!saved || !saved.id) return;
+    Object.assign(state.year, { store: saved.store, folder: saved.folder, includeSub: saved.includeSub !== false });
+    startYearJob(saved.id, saved.kind, true);
+  }
+
+  function yearPstStores() {
+    const source = (state.year.scan?.store || state.year.store).toLowerCase();
+    return (state.full.stores_info.stores || []).filter(
+      (s) => s.store_type === "pst" && s.status !== "error" && s.name.toLowerCase() !== source
+    );
+  }
+
+  function openYearSplitModal() {
+    if (!state.full) return;
+    const yr = state.year;
+    openModal("yearSplitModal");
+    const stores = state.full.stores_info.stores || [];
+    if (!yr.store || (yr.phase === "setup" && !stores.some((s) => s.name === yr.store))) {
+      const preferred = state.full.file_paths?.source_store_name;
+      yr.store = (stores.find((s) => s.name === preferred) || stores[0])?.name || "";
+      yr.foldersFor = null;
+    }
+    renderYearSplit();
+    if (yr.phase === "setup" && yr.store && yr.foldersFor !== yr.store) loadYearFolders();
+    scheduleYearPoll(0);
+  }
+
+  async function loadYearFolders() {
+    const yr = state.year;
+    const store = yr.store;
+    Object.assign(yr, { folders: [], foldersFor: null, foldersError: "", folder: "" });
+    renderYearSplit();
+    try {
+      const res = await api(`/api/year-split/folders?store=${encodeURIComponent(store)}`);
+      if (state.year !== yr || yr.store !== store) return;
+      yr.folders = res.folders || [];
+      yr.foldersFor = store;
+      const inbox = state.full.file_paths?.source_folder_path || "Inbox";
+      if (store === state.full.file_paths?.source_store_name && yr.folders.includes(inbox)) yr.folder = inbox;
+    } catch (err) {
+      if (state.year !== yr || yr.store !== store) return;
+      yr.foldersError = err.message;
+    }
+    if (yr.phase === "setup") renderYearSplit();
+  }
+
+  function startYearJob(id, kind, restored = false) {
+    state.year.job = { id, kind, processed: 0, total: 0, failures: 0, stalled: "", stopping: false, restored };
+    state.year.phase = "job";
+    saveYearSession();
+    renderYearSplit();
+    scheduleYearPoll(restored ? 0 : YEAR_POLL_MS);
+  }
+
+  // A scan nobody looks at can wait; a move is followed so the user hears how it ended
+  function yearPollWanted() {
+    const job = state.year.job;
+    return Boolean(job) && !job.stalled && !document.hidden && (job.kind === "move" || isModalOpen("yearSplitModal"));
+  }
+
+  function scheduleYearPoll(delay = YEAR_POLL_MS) {
+    clearTimeout(yearPollTimer);
+    yearPollTimer = null;
+    if (!yearPollWanted()) return;
+    yearPollTimer = setTimeout(pollYearJob, delay);
+  }
+
+  async function pollYearJob() {
+    if (!yearPollWanted()) return; // the window may have closed while this was scheduled
+    const job = state.year.job;
+    let res;
+    try {
+      res = await api(`/api/year-split/jobs/${encodeURIComponent(job.id)}`);
+    } catch (err) {
+      if (state.year.job !== job) return;
+      if (err.status === 404) {
+        const wasMove = job.kind === "move";
+        Object.assign(state.year, {
+          job: null, scanJobId: "", scan: null, phase: "setup",
+          error: wasMove
+            ? "The app no longer knows this move, probably because it was restarted. Mail moved before that is listed in History, where you can undo it."
+            : (job.restored ? "" : "This scan is gone, probably because the app was restarted. Scan again."),
+        });
+        saveYearSession();
+        renderYearSplit();
+        if (wasMove && !isModalOpen("yearSplitModal")) toast(state.year.error, "warning");
+        return;
+      }
+      job.failures += 1;
+      if (job.failures >= YEAR_POLL_MAX_FAILURES) {
+        job.stalled = err.message;
+        renderYearSplit();
+        return;
+      }
+      scheduleYearPoll();
+      return;
+    }
+    if (state.year.job !== job) return;
+    job.failures = 0;
+    job.processed = Number(res.processed || 0);
+    job.total = Number(res.total || 0);
+    if (res.status === "running") {
+      updateYearProgress();
+      scheduleYearPoll();
+      return;
+    }
+    await finishYearJob(job, res);
+  }
+
+  async function finishYearJob(job, res) {
+    const yr = state.year;
+    yr.job = null;
+    if (job.kind === "scan") {
+      if (res.status === "done" && res.result) {
+        yr.scan = res.result;
+        yr.scanJobId = job.id;
+        yr.store = res.result.store || yr.store;
+        yr.targets = {};
+        const names = new Map(yearPstStores().map((s) => [s.name.toLowerCase(), s.name]));
+        for (const y of res.result.years || []) {
+          const match = !y.is_current_year && y.suggested_store ? names.get(y.suggested_store.toLowerCase()) : null;
+          if (match) yr.targets[y.year] = match;
+        }
+        yr.phase = "review";
+      } else {
+        yr.phase = "setup";
+        yr.scanJobId = "";
+        if (res.status === "cancelled") yr.notice = "Scan cancelled. Nothing was moved.";
+        else yr.error = `Scan failed: ${res.error || "unknown error"}`;
+      }
+      saveYearSession();
+      renderYearSplit();
+      if (yr.phase === "setup" && yr.foldersFor !== yr.store) loadYearFolders();
+      return;
+    }
+
+    yr.move = { status: res.status, error: res.error || "", result: res.result || null };
+    yr.phase = "result";
+    yr.undo = "";
+    yr.scanJobId = "";
+    saveYearSession();
+    renderYearSplit();
+    if (!isModalOpen("yearSplitModal")) {
+      const clean = yearMoveIsClean(res.status, res.result);
+      const left = countOf(res.result?.remaining);
+      const how = res.status === "error" ? "failed" : (res.status === "cancelled" ? "stopped" : (clean ? "finished" : "ended with problems"));
+      toast(
+        `Split by Year ${how}: ${plural(res.result?.moved, "email")} moved${left ? `, ${left.toLocaleString("en-US")} not moved` : ""}.`,
+        clean ? "success" : "warning",
+        { label: "Details", onClick: openYearSplitModal }
+      );
+    }
+    await loadAll(true, true);
+  }
+
+  async function cancelYearJob() {
+    const job = state.year.job;
+    if (!job) return;
+    job.stopping = true;
+    updateYearProgress();
+    try {
+      await api(`/api/year-split/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+    } catch (err) {
+      job.stopping = false;
+      toast(`Could not stop: ${err.message}`, "error");
+    }
+    if (state.year.job === job) updateYearProgress();
+  }
+
+  async function startYearScan() {
+    const yr = state.year;
+    yr.phase = "starting";
+    yr.error = yr.notice = "";
+    renderYearSplit();
+    try {
+      const res = await api("/api/year-split/scan", {
+        method: "POST",
+        body: JSON.stringify({ store: yr.store, folder_path: yr.folder, include_subfolders: yr.folder === "" || yr.includeSub }),
+      });
+      startYearJob(res.job_id, "scan");
+    } catch (err) {
+      yr.phase = "setup";
+      yr.error = `Scan could not start: ${err.message}`;
+      renderYearSplit();
+    }
+  }
+
+  async function startYearMove() {
+    const yr = state.year;
+    yr.phase = "starting";
+    yr.error = "";
+    renderYearSplit();
+    try {
+      const res = await api("/api/year-split/move", {
+        method: "POST",
+        body: JSON.stringify({ scan_job_id: yr.scanJobId, targets: yr.targets }),
+      });
+      startYearJob(res.job_id, "move");
+    } catch (err) {
+      yr.error = `The move could not start: ${err.message}`;
+      if (err.status === 404) {
+        Object.assign(yr, { phase: "setup", scan: null, scanJobId: "", targets: {} });
+        saveYearSession();
+      } else {
+        yr.phase = "confirm";
+      }
+      renderYearSplit();
+    }
+  }
+
+  async function createYearStore() {
+    const yr = state.year;
+    const form = yr.create;
+    if (!form || form.busy) return;
+    form.name = document.getElementById("inpYearPstName").value.trim();
+    form.path = document.getElementById("inpYearPstPath").value.trim();
+    if (!form.name || !form.path) {
+      form.error = "Enter a name and a file path.";
+      renderYearSplit();
+      return;
+    }
+    form.busy = true;
+    form.error = "";
+    renderYearSplit();
+    try {
+      const res = await api("/api/year-split/create-store", {
+        method: "POST",
+        body: JSON.stringify({ year: form.year, name: form.name, path: form.path }),
+      });
+      await loadAll(true);
+      // The new store must be selectable even if Outlook lists it a moment later
+      const stores = state.full.stores_info.stores;
+      if (!stores.some((s) => s.name.toLowerCase() === res.store.name.toLowerCase())) {
+        stores.push({ store_type: "pst", status: "ok", size_gb: 0, ...res.store });
+      }
+      yr.targets[form.year] = res.store.name;
+      if (yr.create === form) yr.create = null;
+      toast(`Created '${res.store.name}'. Your active store did not change.`, "success");
+      renderYearSplit();
+      document.getElementById(`selYearTarget${form.year}`)?.focus();
+    } catch (err) {
+      form.busy = false;
+      form.error = err.message;
+      renderYearSplit();
+    }
+  }
+
+  function yearMovePlan() {
+    const yr = state.year;
+    const byStore = new Map();
+    for (const y of yr.scan?.years || []) {
+      const store = yr.targets[y.year];
+      if (!store) continue;
+      const row = byStore.get(store) || { store, years: [], count: 0, bytes: 0 };
+      row.years.push(y.year);
+      row.count += y.count;
+      row.bytes += y.size_bytes;
+      byStore.set(store, row);
+    }
+    const rows = [...byStore.values()];
+    return { rows, count: rows.reduce((n, r) => n + r.count, 0), bytes: rows.reduce((n, r) => n + r.bytes, 0) };
+  }
+
+  const yearMoveIsClean = (status, result) =>
+    status === "done" && !(result?.errors || []).length && !countOf(result?.remaining);
+  const yearSize = (bytes) => formatBytes(bytes) || "0 B";
+  const yearPlace = () => {
+    const src = state.year.scan || { store: state.year.store, folder_path: state.year.folder };
+    return `${esc(src.store)} / ${esc(src.folder_path || "whole store")}`;
+  };
+
+  function yearSetupHtml() {
+    const yr = state.year;
+    const stores = state.full.stores_info.stores || [];
+    if (!stores.length) return noteHtml("warning", "No store is open. Connect to Outlook first.");
+    return `
+      <div class="form-grid">
+        <label for="selYearStore">Store
+          <select id="selYearStore">${stores.map((s) =>
+            `<option value="${esc(s.name)}" ${s.name === yr.store ? "selected" : ""}>${esc(s.name)} (${esc((s.store_type || "").toUpperCase())})</option>`).join("")}</select>
+        </label>
+        <label for="selYearFolder">Folder
+          <select id="selYearFolder">
+            <option value="">Whole store</option>
+            ${yr.folders.map((f) => `<option value="${esc(f)}" ${f === yr.folder ? "selected" : ""}>${esc(f)}</option>`).join("")}
+          </select>
+        </label>
+        ${yr.foldersError ? noteHtml("warning", `Could not list the folders: ${esc(yr.foldersError)} You can still scan the whole store.`)
+          : (yr.foldersFor === yr.store ? "" : `<div class="muted" style="font-size:12px;">Loading folders...</div>`)}
+        <label class="checkbox-row" style="flex-direction:row;">
+          <input id="chkYearSub" type="checkbox" ${yr.folder === "" || yr.includeSub ? "checked" : ""} ${yr.folder === "" ? "disabled" : ""} />
+          Include subfolders
+        </label>
+      </div>
+      <div class="muted" style="font-size:12px;">Scanning only reads dates and sizes. It does not move anything.</div>`;
+  }
+
+  function yearJobHtml() {
+    const job = state.year.job;
+    if (!job) return `<div role="status">⏳ Starting...</div>`;
+    if (job.stalled) {
+      return noteHtml("error", `Lost contact with the app: ${esc(job.stalled)} The ${job.kind === "move" ? "move" : "scan"} may still be running.`, "alert");
+    }
+    return `
+      <div role="status">${job.kind === "move" ? "Moving mail from" : "Scanning"} <strong>${yearPlace()}</strong></div>
+      <progress id="yearProgress" class="job-progress" aria-label="${job.kind === "move" ? "Move" : "Scan"} progress"></progress>
+      <div id="yearProgressText"></div>
+      <div class="muted" style="font-size:12px;">${job.kind === "move"
+        ? "You can close this window. The move goes on until it is done or you stop it."
+        : "You can close this window and come back later."}</div>`;
+  }
+
+  function updateYearProgress() {
+    const job = state.year.job;
+    const bar = document.getElementById("yearProgress");
+    if (!job || !bar) return;
+    if (job.total > 0) {
+      bar.max = job.total;
+      bar.value = Math.min(job.processed, job.total);
+    } else {
+      bar.removeAttribute("value");
+    }
+    document.getElementById("yearProgressText").textContent = job.total > 0
+      ? `${job.processed.toLocaleString("en-US")} of ${plural(job.total, "email")}`
+      : `${plural(job.processed, "email")} so far`;
+    const stop = document.getElementById("btnYearStop");
+    if (stop) {
+      stop.disabled = job.stopping;
+      stop.textContent = job.stopping ? "Stopping..." : (job.kind === "move" ? "Stop" : "Cancel scan");
+    }
+  }
+
+  function yearReviewHtml() {
+    const yr = state.year;
+    const scan = yr.scan;
+    const years = scan.years || [];
+    const stores = yearPstStores();
+    const active = state.full.stores_info.policy.active_store?.name || "";
+    const undated = scan.undated
+      ? noteHtml("info", `${plural(scan.undated, "email")} without a sent or received date ${scan.undated === 1 ? "stays" : "stay"} in place.`) : "";
+    const warnings = (scan.warnings || []).length
+      ? noteHtml("warning", `⚠ The scan is not complete:${listHtml(scan.warnings)}`) : "";
+    if (!years.length) return `${warnings}<div>No dated mail found in <strong>${yearPlace()}</strong>.</div>${undated}`;
+
+    const rows = years.map((y) => {
+      const form = yr.create && yr.create.year === y.year ? yr.create : null;
+      return `
+        <tr>
+          <th scope="row">${esc(y.year)}${y.is_current_year ? ` <span class="badge badge-muted">Current year</span>` : ""}</th>
+          <td class="num">${Number(y.count).toLocaleString("en-US")}</td>
+          <td class="num">${yearSize(y.size_bytes)}</td>
+          <td><select id="selYearTarget${esc(y.year)}" data-year-target="${esc(y.year)}" aria-label="Where to put mail sent in ${esc(y.year)}">
+            <option value="">Keep in place</option>
+            ${stores.map((s) => `<option value="${esc(s.name)}" ${yr.targets[y.year] === s.name ? "selected" : ""}>${esc(s.name)}${s.status === "over_limit" ? " (over its size limit)" : ""}</option>`).join("")}
+          </select></td>
+          <td><button type="button" class="btn btn-xs btn-secondary" data-year-create="${esc(y.year)}" aria-label="Create new PST for ${esc(y.year)}" aria-expanded="${Boolean(form)}">Create new PST...</button></td>
+        </tr>
+        ${form ? `
+        <tr class="new-pst-row"><td colspan="5">
+          <div class="form-grid" id="yearCreateForm">
+            <strong>New PST for ${esc(y.year)}</strong>
+            <div class="form-row-2">
+              <label>Name in Outlook <input id="inpYearPstName" type="text" value="${esc(form.name)}" ${form.busy ? "disabled" : ""} /></label>
+              <label>File path <input id="inpYearPstPath" type="text" value="${esc(form.path)}" ${form.busy ? "disabled" : ""} /></label>
+            </div>
+            <div style="font-size:12px;">This creates an empty file and opens it in Outlook. ${active ? `New mail keeps going to your active store, <strong>${esc(active)}</strong>.` : "Your active store setting does not change."}</div>
+            ${form.error ? noteHtml("error", esc(form.error), "alert") : ""}
+            <div class="action-row">
+              <button type="button" id="btnYearCreateOk" class="btn btn-sm btn-primary" ${form.busy ? "disabled" : ""}>${form.busy ? "Creating..." : "Create this PST"}</button>
+              <button type="button" id="btnYearCreateCancel" class="btn btn-sm btn-secondary" ${form.busy ? "disabled" : ""}>Cancel</button>
+            </div>
+          </div>
+        </td></tr>` : ""}`;
+    }).join("");
+
+    return `
+      ${warnings}
+      <div>Found <strong>${plural(scan.total, "email")}</strong> in <strong>${yearPlace()}</strong>. Choose where each year goes.</div>
+      <table class="data-table">
+        <thead><tr><th scope="col">Sent in</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th><th scope="col">Move to</th><th scope="col">New file</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      ${undated}`;
+  }
+
+  function yearConfirmHtml() {
+    const plan = yearMovePlan();
+    const stores = state.full.stores_info.stores || [];
+    const sourceType = stores.find((s) => s.name.toLowerCase() === (state.year.scan.store || "").toLowerCase())?.store_type;
+    const full = plan.rows.map((r) => {
+      const s = stores.find((x) => x.name === r.store);
+      const after = (s?.size_gb || 0) + r.bytes / 1024 ** 3;
+      return s?.max_size_gb && after > s.max_size_gb
+        ? `${r.store} would grow to about ${after.toFixed(1)} GB, over your limit of ${s.max_size_gb} GB.` : "";
+    }).filter(Boolean);
+    return `
+      <div>From <strong>${yearPlace()}</strong>:</div>
+      <table class="data-table">
+        <thead><tr><th scope="col">To PST</th><th scope="col">Years</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th></tr></thead>
+        <tbody>${plan.rows.map((r) => `
+          <tr><th scope="row" class="wrap-anywhere">${esc(r.store)}</th><td>${esc(r.years.join(", "))}</td><td class="num">${r.count.toLocaleString("en-US")}</td><td class="num">${yearSize(r.bytes)}</td></tr>`).join("")}
+          <tr><th scope="row">Total</th><td></td><td class="num"><strong>${plan.count.toLocaleString("en-US")}</strong></td><td class="num"><strong>${yearSize(plan.bytes)}</strong></td></tr>
+        </tbody>
+      </table>
+      ${full.length ? noteHtml("warning", `⚠ Size limit${listHtml(full)}`) : ""}
+      ${sourceType === "pst"
+        ? noteHtml("warning", "⚠ Both the source and the target are files on this computer only. Mail in them is not on the mail server, in webmail or on phones. Keep a backup of the PST files.", "alert")
+        : noteHtml("warning", `<strong>⚠ Moved mail leaves the mail server.</strong>
+          It will exist only in the PST file on this computer. You will no longer see it in webmail or on phones. Keep a backup of the PST files.`, "alert")}`;
+  }
+
+  function yearResultHtml() {
+    const { status, error, result } = state.year.move;
+    const errors = result?.errors || [];
+    const clean = yearMoveIsClean(status, result);
+    const title = { done: clean ? "Move finished" : "Not all mail was moved", cancelled: "Move stopped", error: "Move failed" }[status] || "Move ended";
+    return `
+      ${noteHtml(clean ? "info" : (status === "error" ? "error" : "warning"), `
+        <strong>${clean ? "✓" : "⚠"} ${title}.</strong> ${esc(error || (clean ? "" : errors[0]))}
+        ${result ? `<div>Moved: ${countOf(result.moved).toLocaleString("en-US")} · Skipped: ${countOf(result.skipped).toLocaleString("en-US")} · Not moved: ${countOf(result.remaining).toLocaleString("en-US")}</div>` : ""}`, "status")}
+      ${errors.length ? `<div class="card"><div class="card-title"><span>Problems (${errors.length})</span></div>${listHtml(errors.slice(0, 50))}${errors.length > 50 ? `<div class="muted">...and ${errors.length - 50} more</div>` : ""}</div>` : ""}
+      ${state.year.undo === "busy" ? noteHtml("info", "⏳ Undoing. A large move can take a long time.", "status") : ""}
+      ${state.year.undo === "unknown" ? noteHtml("warning", "⚠ Lost contact during the undo. It may still be running. Refresh the page and check History before you try again.", "alert") : ""}
+      ${state.year.undo === "done" ? noteHtml("info", "✓ Undone. The mail is back where it was.", "status") : ""}
+      ${result?.run_id && countOf(result.moved) ? `<div class="muted" style="font-size:12px;">You can also undo this later in the History tab.</div>` : ""}`;
+  }
+
+  function renderYearSplit() {
+    const yr = state.year;
+    const body = document.getElementById("yearSplitBody");
+    const footer = document.getElementById("yearSplitFooter");
+    const views = { setup: yearSetupHtml, starting: yearJobHtml, job: yearJobHtml, review: yearReviewHtml, confirm: yearConfirmHtml, result: yearResultHtml };
+    body.innerHTML = (yr.error ? noteHtml("error", esc(yr.error), "alert") : "")
+      + (yr.notice ? noteHtml("info", esc(yr.notice), "status") : "")
+      + views[yr.phase]();
+
+    const button = (id, label, cls = "btn-secondary", disabled = false) =>
+      `<button type="button" id="${id}" class="btn ${cls}" ${disabled ? "disabled" : ""}>${label}</button>`;
+    const plan = yearMovePlan();
+    const canUndo = Boolean(yr.move?.result?.run_id) && countOf(yr.move?.result?.moved) > 0 && yr.undo !== "done" && yr.undo !== "unknown";
+    footer.innerHTML = button("btnYearClose", "Close") + ({
+      setup: () => button("btnYearScan", "Scan", "btn-primary", !yr.store),
+      starting: () => "",
+      job: () => (yr.job.stalled ? button("btnYearRetry", "Check again", "btn-primary") : button("btnYearStop", "Stop", "btn-danger")),
+      review: () => button("btnYearBack", "Change folder") + button("btnYearReview", "Review move...", "btn-primary", !plan.count),
+      confirm: () => button("btnYearToReview", "Back") + button("btnYearMove", `Move ${plural(plan.count, "email")}`, "btn-danger"),
+      result: () => (canUndo ? button("btnYearUndo", yr.undo === "busy" ? "Undoing..." : "↩ Undo", "btn-secondary", yr.undo === "busy") : "")
+        + button("btnYearAgain", "Scan again", "btn-primary", yr.undo === "busy"),
+    }[yr.phase])();
+    updateYearProgress();
+    bindYearSplit();
+  }
+
+  function bindYearSplit() {
+    const yr = state.year;
+    const on = (id, fn, event = "onclick") => { const el = document.getElementById(id); if (el) el[event] = fn; };
+    const go = (phase) => {
+      yr.phase = phase;
+      yr.error = yr.notice = "";
+      renderYearSplit();
+      document.querySelector("#yearSplitModal .modal").focus();
+    };
+    const toSetup = () => {
+      Object.assign(yr, { scan: null, scanJobId: "", create: null, move: null, targets: {} });
+      saveYearSession();
+      go("setup");
+      if (yr.store && yr.foldersFor !== yr.store) loadYearFolders();
+    };
+
+    on("btnYearClose", () => closeModal("yearSplitModal"));
+    on("selYearStore", (e) => { yr.store = e.target.value; loadYearFolders(); document.getElementById("selYearStore").focus(); }, "onchange");
+    on("selYearFolder", (e) => { yr.folder = e.target.value; renderYearSplit(); document.getElementById("selYearFolder").focus(); }, "onchange");
+    on("chkYearSub", (e) => { yr.includeSub = e.target.checked; }, "onchange");
+    on("btnYearScan", startYearScan);
+    on("btnYearStop", cancelYearJob);
+    on("btnYearRetry", () => { yr.job.stalled = ""; yr.job.failures = 0; renderYearSplit(); scheduleYearPoll(0); });
+    on("btnYearBack", toSetup);
+    on("btnYearReview", () => { yr.create = null; go("confirm"); });
+    on("btnYearToReview", () => go("review"));
+    on("btnYearMove", startYearMove);
+    on("btnYearAgain", toSetup);
+    on("btnYearUndo", async () => {
+      yr.undo = "busy";
+      renderYearSplit();
+      const res = await undoRun(yr.move.result.run_id);
+      yr.undo = res?.unknown ? "unknown" : (res && !(res.failed || []).length ? "done" : "");
+      if (state.year === yr && yr.phase === "result") renderYearSplit();
+    });
+
+    const body = document.getElementById("yearSplitBody");
+    body.querySelectorAll("[data-year-target]").forEach((sel) => {
+      sel.onchange = () => {
+        if (sel.value) yr.targets[sel.dataset.yearTarget] = sel.value;
+        else delete yr.targets[sel.dataset.yearTarget];
+        document.getElementById("btnYearReview").disabled = !yearMovePlan().count;
+      };
+    });
+    body.querySelectorAll("[data-year-create]").forEach((btn) => {
+      btn.onclick = () => {
+        const year = Number(btn.dataset.yearCreate);
+        if (yr.create?.busy) return;
+        const suggested = (yr.scan.years.find((y) => y.year === year) || {}).suggested_new || {};
+        yr.create = { year, name: suggested.name || "", path: suggested.path || "", busy: false, error: "" };
+        renderYearSplit();
+        document.getElementById("inpYearPstName").focus();
+      };
+    });
+    on("btnYearCreateOk", createYearStore);
+    const cancelCreate = () => {
+      const year = yr.create?.year;
+      yr.create = null;
+      renderYearSplit();
+      body.querySelector(`[data-year-create="${year}"]`)?.focus();
+    };
+    on("btnYearCreateCancel", cancelCreate);
+    on("yearCreateForm", (e) => {
+      if (e.key === "Enter" && e.target.tagName === "INPUT") {
+        e.preventDefault();
+        createYearStore();
+      } else if (e.key === "Escape" && !yr.create?.busy) {
+        e.stopPropagation(); // closes this form, not the whole window
+        cancelCreate();
+      }
+    }, "onkeydown");
+  }
+
+  // -------------------------------------------------------------------------
+  // PST reminders and attach problems (shared by Settings and Store Manager)
+  // -------------------------------------------------------------------------
+  function storeReminders() {
+    const info = state.full.stores_info;
+    const active = (info.stores || []).find((s) => s.is_active);
+    const name = active?.name || info.policy.active_store?.name || "";
+    const out = [];
+    if (active && (active.status === "warning_size" || active.status === "over_limit")) {
+      out.push({
+        reason: "size_limit_rotation",
+        text: `Reminder: active store '${name}' is at ${active.size_gb} of ${active.max_size_gb} GB (${active.usage_pct}%). You can set up another PST when you are ready.`,
+      });
+    }
+    if (info.year_rollover_needed) {
+      out.push({
+        reason: "yearly_rotation",
+        text: `Reminder: a new year has started and active store '${name}' is from an earlier year. You can set up a new PST when you are ready.`,
+      });
+    }
+    return out;
+  }
+
+  // The last save knows whether the file is gone; the workspace warnings only say that it is not open
+  function currentAttachIssue() {
+    if (state.attachIssue) return state.attachIssue;
+    const active = state.full.stores_info.policy.active_store;
+    const open = (state.full.stores_info.stores || []).some((s) => s.is_active);
+    if (!active?.path || open) return null;
+    const message = (state.full.warnings || []).find((w) => w.includes(active.path) && /not open/i.test(w));
+    return message ? { message, name: active.name, path: active.path, missing: null, saved: false } : null;
+  }
+
+  function storeNoticesHtml() {
+    const issue = currentAttachIssue();
+    return (issue
+      ? noteHtml("error", `
+          <strong>⚠ ${issue.saved ? "Your settings are saved, but the" : "The"} active PST could not be opened.</strong>
+          <div class="wrap-anywhere">${esc(issue.message)}</div>
+          <div class="wrap-anywhere">File: <code>${esc(issue.path)}</code></div>
+          ${issue.missing === false ? "" : `
+            <div style="margin:6px 0;">If you moved the file, choose it again below. ${issue.missing
+              ? "To start with a new, empty file at this path, create it."
+              : "This button opens the file, or creates a new, empty one if it is gone."}</div>
+            <button type="button" class="btn btn-sm btn-primary" data-create-missing-pst>${issue.missing ? "Create this PST" : "Open or create this PST"}</button>`}`, "alert")
+      : "")
+      + storeReminders().map((r) => noteHtml("warning", `
+          <div class="action-row" style="justify-content:space-between;">
+            <span style="flex:1;">📅 ${esc(r.text)}</span>
+            <button type="button" class="btn btn-xs btn-secondary" data-store-reminder="${r.reason}">Set up a new PST...</button>
+          </div>`)).join("");
+  }
+
+  function bindStoreNotices(el, rerender) {
+    el.querySelectorAll("[data-store-reminder]").forEach((btn) => {
+      btn.onclick = () => {
+        closeModal("settingsModal");
+        openStoreModal("store-overview", btn.dataset.storeReminder);
+      };
+    });
+    const create = el.querySelector("[data-create-missing-pst]");
+    if (!create) return;
+    create.onclick = async () => {
+      const issue = currentAttachIssue();
+      if (!issue) return;
+      create.disabled = true;
+      create.textContent = "Opening...";
+      try {
+        const res = await api("/api/stores/attach", {
+          method: "POST",
+          body: JSON.stringify({ file_path: issue.path, display_name: issue.name, set_active: true, provision_folders: true }),
+        });
+        state.attachIssue = null;
+        await loadAll(true, true);
+        toast(res.message || `Created '${issue.name}'.`, "success");
+      } catch (err) {
+        toast(`Could not create the PST: ${err.message}`, "error");
+      }
+      rerender();
+    };
+  }
+
+  async function saveStorePolicy(payload) {
+    const res = await api("/api/stores/policy", { method: "PUT", body: JSON.stringify(payload) });
+    const active = res.state?.storage_config?.store_policy?.active_store;
+    state.attachIssue = res.auto_attach_error && active?.path
+      ? {
+          message: res.auto_attach_error,
+          name: active.name,
+          path: active.path,
+          missing: /not found|not exist|missing|no such file/i.test(res.auto_attach_error),
+          saved: true,
+        }
+      : null;
+    return res;
+  }
+
+  // -------------------------------------------------------------------------
   // Helpers & Event Wiring
   // -------------------------------------------------------------------------
+  // Rules, scans and PST problems belong to one connector and mean nothing for the other
+  function resetConnectorState() {
+    Object.assign(state.outlook, { status: null, capabilities: null, preview: null, phase: "idle", run: { phase: "idle" } });
+    state.attachIssue = null;
+    if (state.year.job?.kind !== "move") {
+      state.year = newYearState();
+      saveYearSession();
+    }
+  }
+
   async function mutateAndReload(fn, okMsg = "", selectPath = null) {
     try {
       await fn();
@@ -2571,8 +3565,47 @@
     }
   }
 
-  function openModal(id) { document.getElementById(id).classList.remove("hidden"); }
-  function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
+  const modalOpeners = new Map();
+
+  function isModalOpen(id) { return !document.getElementById(id).classList.contains("hidden"); }
+
+  function openModal(id) {
+    const backdrop = document.getElementById(id);
+    if (!isModalOpen(id)) modalOpeners.set(id, document.activeElement);
+    backdrop.classList.remove("hidden");
+    const dialog = backdrop.querySelector('[role="dialog"]');
+    if (dialog) dialog.focus();
+  }
+
+  function closeModal(id) {
+    const wasOpen = isModalOpen(id);
+    document.getElementById(id).classList.add("hidden");
+    const opener = modalOpeners.get(id);
+    modalOpeners.delete(id);
+    if (wasOpen && opener && opener.isConnected) opener.focus();
+  }
+
+  // Keyboard handling for the dialogs that declare themselves as such
+  function handleDialogKeys(e) {
+    const dialog = [...document.querySelectorAll('.modal-backdrop:not(.hidden) [role="dialog"]')].pop();
+    if (!dialog) return;
+    if (e.key === "Escape") {
+      closeModal(dialog.parentElement.id);
+    } else if (e.key === "Tab") {
+      const items = [...dialog.querySelectorAll("button, select, input, a[href]")].filter((x) => !x.disabled && x.offsetParent);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const at = document.activeElement;
+      if (!dialog.contains(at) || (e.shiftKey && (at === first || at === dialog))) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (!e.shiftKey && at === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
 
   function switchRightTab(tabName) {
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
@@ -2590,7 +3623,7 @@
       btn.onclick = () => closeModal(btn.dataset.close);
     });
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
-      bd.addEventListener("click", (e) => { if (e.target === bd) bd.classList.add("hidden"); });
+      bd.addEventListener("click", (e) => { if (e.target === bd) closeModal(bd.id); });
     });
 
     document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -2668,6 +3701,7 @@
           method: "POST",
           body: JSON.stringify({ connector: next }),
         });
+        resetConnectorState();
         await loadAll(false);
         if (next === "outlook_com" && !res.status.connected) {
           toast(`Could not connect to Outlook Classic: ${res.status.error || "Please open Outlook Classic first."}`, "warning");
@@ -2690,6 +3724,15 @@
     };
     document.getElementById("btnConflictPill").onclick = () => switchRightTab("dryrun");
     document.getElementById("btnRunRules").onclick = executeRulesNow;
+    document.getElementById("btnApplyOutlook").onclick = openOutlookRulesModal;
+    document.getElementById("btnOutlookApply").onclick = applyOutlookRules;
+    document.getElementById("btnOutlookRepreview").onclick = () => {
+      loadOutlookStatus();
+      previewOutlookRules();
+    };
+    document.getElementById("btnSplitByYear").onclick = openYearSplitModal;
+    document.addEventListener("keydown", handleDialogKeys);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleYearPoll(0); });
 
     document.getElementById("btnGrabSelected").onclick = async () => {
       try {
@@ -2733,10 +3776,7 @@
       const val = e.target.value;
       if (!val || !val.includes("||")) return;
       const [sStore, sPath] = val.split("||");
-      await mutateAndReload(() => api("/api/stores/policy", {
-        method: "PUT",
-        body: JSON.stringify({ source_store: sStore, source_path: sPath }),
-      }), `Switched source Inbox to '${sStore} / ${sPath}'`);
+      await mutateAndReload(() => saveStorePolicy({ source_store: sStore, source_path: sPath }), `Switched source Inbox to '${sStore} / ${sPath}'`);
     };
 
     const copyPathChip = async (el) => {
@@ -2810,6 +3850,7 @@
     document.getElementById("chkMoveIncludeInbox").onchange = refreshMoveRulePreview;
   }
 
+  state.year = newYearState();
   bindGlobalEvents();
-  loadAll(false);
+  loadAll(false).then(() => { if (state.full) restoreYearSession(); });
 })();

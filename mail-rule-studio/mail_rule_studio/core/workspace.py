@@ -34,6 +34,7 @@ from .models import (
     RulesDocument,
     SourceFolderConfig,
     StorageLocalConfig,
+    StoreHealthInfo,
     StorePolicy,
     StoreRef,
     SuggestedRuleOption,
@@ -50,6 +51,7 @@ from .store_manager import (
     scan_disk_pst_files,
     suggest_next_store,
 )
+from .year_split import YearSplitManager
 from .yaml_store import (
     add_folder,
     apply_import_yaml,
@@ -146,7 +148,18 @@ tree: {}
 
 DEMO_ME_EMAIL = "nguyenvana@company.com"
 DETAILS_CACHE_MAX = 3000
-RUN_BUSY_MESSAGE = "Một lượt chạy khác đang di chuyển mail, hãy đợi nó xong."
+RUN_BUSY_MESSAGE = "Another job is scanning or moving mail. Wait for it to finish, or cancel it."
+
+
+class MissingStoreFileError(ValueError):
+    """The active PST file is gone. Only the user may decide to create a new one."""
+
+
+class RunBusyError(ValueError):
+    """Another job already holds the run lock."""
+
+    def __init__(self) -> None:
+        super().__init__(RUN_BUSY_MESSAGE)
 
 
 @dataclass
@@ -157,6 +170,8 @@ class MoveJob:
     matched_folder: str
     rule_label: str
     summary: str
+    # "" = the store active when the run starts
+    target_store: str = ""
 
 
 def _locked(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -200,6 +215,8 @@ class WorkspaceManager:
         self._dropped_mail_cache: dict[str, MailMessage] = {}
         self._inbox_cache: Optional[tuple[float, str, str, int, list[MailMessage]]] = None
         self._inbox_cache_ttl_s: float = 15.0
+
+        self.year_split = YearSplitManager(self)
 
         self._active_mode: str = "demo" if mode == "demo" else "real"
         self._bind_profile_dir()
@@ -472,10 +489,10 @@ class WorkspaceManager:
         return self.get_connector().open_mail_in_client(entry_id=entry_id, store_id=store_id)
 
     @_locked
-    def ensure_active_store_attached(self, create_missing: bool = True) -> Optional[dict[str, Any]]:
-        """Auto-attach the configured active .pst file into Outlook if auto_attach_pst is enabled and unmounted.
+    def ensure_active_store_attached(self) -> Optional[dict[str, Any]]:
+        """Re-open the existing active .pst in Outlook if auto_attach_pst is enabled and it is not open.
 
-        With `create_missing=False` a file that is gone from disk is not recreated as an empty PST.
+        Never creates a file: raises MissingStoreFileError, so the user can decide to create it.
         """
         cfg = self.storage_config
         active = cfg.store_policy.active_store
@@ -494,13 +511,25 @@ class WorkspaceManager:
             or (s.file_path and s.file_path.strip().lower() == want_path)
             for s in mounted
         )
-        if already or (not create_missing and not Path(active.path).exists()):
+        if already:
             return None
-        info = conn.create_and_mount_store(active.name or Path(active.path).stem, active.path)
+        if not Path(active.path).is_file():
+            raise MissingStoreFileError(
+                f"PST file '{active.path}' does not exist, so '{active.name}' could not be opened. "
+                "Reconnect its drive, choose another store, or create the file in Settings."
+            )
+        info = conn.attach_existing_store(active.path, fallback_name=active.name)
         if info.name != active.name:
             active.name = info.name
             self.save_storage(cfg)
         return info.model_dump()
+
+    @staticmethod
+    def _open_or_create_store(conn: MailConnector, name: str, path: str) -> StoreHealthInfo:
+        """For explicit user actions only: this one does create a missing file."""
+        if Path(path).is_file():
+            return conn.attach_existing_store(path, fallback_name=name)
+        return conn.create_and_mount_store(name, path)
 
     def _active_store_is_mounted(self, stores: list[Any]) -> bool:
         active = self.storage_config.store_policy.active_store
@@ -560,7 +589,7 @@ class WorkspaceManager:
         set_active: bool = True,
         provision_folders: bool = True,
     ) -> dict[str, Any]:
-        """Attach an existing .pst file (or create & attach a new Unicode .pst) into Outlook."""
+        """Attach a .pst file, creating it if missing. An existing file keeps its own name in Outlook."""
         raw_fp = (file_path or "").strip()
         if not raw_fp:
             raise ValueError("PST file path cannot be empty.")
@@ -574,7 +603,7 @@ class WorkspaceManager:
         final_name = (display_name or "").strip() or p.stem
 
         conn = self.get_connector()
-        mounted = conn.create_and_mount_store(final_name, str(p))
+        mounted = self._open_or_create_store(conn, final_name, str(p))
 
         if set_active:
             cfg.store_policy.active_store = StoreRef(
@@ -667,8 +696,10 @@ class WorkspaceManager:
                 raw_stores = conn.list_stores()
                 if self._active_mode == "real":
                     try:
-                        if self.ensure_active_store_attached(create_missing=False):
+                        if self.ensure_active_store_attached():
                             raw_stores = conn.list_stores()
+                    except MissingStoreFileError:
+                        pass  # covered by the "not open in Outlook" warning below
                     except Exception as exc:
                         warnings.append(f"Could not attach the active PST: {exc}")
                 source_folders = conn.list_source_folders()
@@ -1139,7 +1170,7 @@ class WorkspaceManager:
             return self.personal_doc, None
 
         if migrate_existing and self._run_lock.locked():
-            raise ValueError(RUN_BUSY_MESSAGE)
+            raise RunBusyError()
 
         # Resolve rule & optional migration candidates BEFORE mutating YAML
         eff, src_node, rule_snapshot = self._find_effective_rule(src_norm, rule_id)
@@ -1257,11 +1288,17 @@ class WorkspaceManager:
         )
         self.save_personal_doc(updated)
         provisioned: list[str] = []
+        provision_error = None
         if provision_folders:
-            provisioned = self.provision_active_store_folders()
+            try:
+                provisioned = self.provision_active_store_folders()
+            except MissingStoreFileError as exc:
+                # The rules are already saved, so this must not look like a failed import
+                provision_error = str(exc)
         return {
             "diff": diff.model_dump(),
             "provisioned_folders": provisioned,
+            "provision_error": provision_error,
         }
 
     # -----------------------------------------------------------------------
@@ -1288,7 +1325,7 @@ class WorkspaceManager:
     @contextmanager
     def _exclusive_run(self) -> Iterator[None]:
         if not self._run_lock.acquire(blocking=False):
-            raise ValueError(RUN_BUSY_MESSAGE)
+            raise RunBusyError()
         try:
             yield
         finally:
@@ -1301,8 +1338,16 @@ class WorkspaceManager:
         source_folder: str,
         total_scanned: int,
         errors: Optional[list[str]] = None,
+        root_subfolder: Optional[str] = None,
+        store_label: str = "",
+        on_progress: Optional[Callable[[MoveJob, bool], None]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> ExecutionRunSummary:
-        """Move/copy mails one by one, persisting each undo record as soon as the mail has moved."""
+        """Move/copy mails one by one, persisting each undo record as soon as the mail has moved.
+
+        `root_subfolder=None` means the one configured for the active store. `store_label` is the store shown in
+        the history when jobs carry their own `target_store`. `on_progress` gets each job and whether it moved.
+        """
         conn = self.get_connector()
         audit = self.audit
         errors = list(errors or [])
@@ -1311,7 +1356,7 @@ class WorkspaceManager:
             timestamp=datetime.now().isoformat(timespec="seconds"),
             connector=self.storage_config.connector,
             source_folder=source_folder,
-            active_store=self.active_store_name(),
+            active_store=store_label or self.active_store_name(),
             total_scanned=total_scanned,
             total_moved=0,
             status="running",
@@ -1343,13 +1388,17 @@ class WorkspaceManager:
                 audit.add_record(_record(job, fut.result()))
                 self.invalidate_inbox_cache()
 
-        root_sub = self.active_root_subfolder()
+        root_sub = self.active_root_subfolder() if root_subfolder is None else root_subfolder
+        stopped = False
         for job in jobs:
+            if should_stop is not None and should_stop():
+                stopped = True
+                break
             where = f"'{job.mail.subject}' -> '{job.target_folder_path}'"
             try:
                 result = conn.move_mail(
                     mail=job.mail,
-                    target_store_name=summary.active_store,
+                    target_store_name=job.target_store or summary.active_store,
                     target_folder_path=job.target_folder_path,
                     actions=job.actions,
                     root_subfolder=root_sub,
@@ -1361,6 +1410,8 @@ class WorkspaceManager:
                 break
             except Exception as exc:
                 errors.append(f"{where}: {exc}")
+                if on_progress is not None:
+                    on_progress(job, False)
                 continue
             rec = _record(job, result)
             audit.add_record(rec)
@@ -1370,11 +1421,13 @@ class WorkspaceManager:
                 errors.append(f"{where}: {warning}")
             if rec.operation == "move":
                 self._dropped_mail_cache.pop(job.mail.entry_id, None)
+            if on_progress is not None:
+                on_progress(job, True)
 
         summary.total_moved = len(summary.records)
         summary.total_errors = len(errors)
         summary.errors = errors
-        summary.status = "completed_with_errors" if errors else "completed"
+        summary.status = "stopped" if stopped else ("completed_with_errors" if errors else "completed")
         audit.finish_run(summary.run_id, summary.status, summary.total_errors)
         self.invalidate_inbox_cache()
         return summary
@@ -1386,7 +1439,7 @@ class WorkspaceManager:
         only_entry_ids: Optional[list[str]] = None,
     ) -> ExecutionRunSummary:
         with self._exclusive_run():
-            self.ensure_active_store_attached(create_missing=False)
+            self.ensure_active_store_attached()
             active_store = self.active_store_name()
             if not self._active_store_is_mounted(self.get_connector().list_stores()):
                 raise ValueError(f"Store đích '{active_store or '(chưa chọn)'}' chưa được mở trong Outlook.")
@@ -1455,27 +1508,41 @@ class WorkspaceManager:
             conn = self.get_connector()
             restored = 0
             failed: list[str] = []
+            audit = self.audit
+
+            def _mark_late(record_id: Optional[int], fut: Any) -> None:
+                if record_id is not None and not fut.cancelled() and fut.exception() is None:
+                    audit.mark_record_undone(record_id)
+                    self.invalidate_inbox_cache()
+
             for rec in run.records:
                 if rec.undone:
                     continue
-                if rec.operation == "copy":
-                    # The original never left its folder, so undoing means removing the copy
-                    ok = conn.delete_copied_mail(rec.new_entry_id, rec.new_store_id)
-                else:
-                    ok = conn.undo_move(
-                        new_entry_id=rec.new_entry_id,
-                        new_store_id=rec.new_store_id,
-                        old_store_id=rec.old_store_id,
-                        old_folder_path=rec.old_folder_path,
-                    )
-                if ok:
-                    if rec.id is not None:
-                        self.audit.mark_record_undone(rec.id)
-                    restored += 1
-                else:
-                    failed.append(f"Không tìm thấy mail '{rec.subject}' tại '{rec.new_folder_path}'.")
+                try:
+                    if rec.operation == "copy":
+                        # The original never left its folder, so undoing means removing the copy
+                        if not conn.delete_copied_mail(rec.new_entry_id, rec.new_store_id):
+                            raise ValueError("the copy was not found")
+                    else:
+                        conn.restore_moved_mail(
+                            new_entry_id=rec.new_entry_id,
+                            new_store_id=rec.new_store_id,
+                            old_store_id=rec.old_store_id,
+                            old_folder_path=rec.old_folder_path,
+                        )
+                except OperationPendingError as exc:
+                    # Outlook is stuck on this mail: stop, but still log it as restored if it completes later
+                    exc.future.add_done_callback(functools.partial(_mark_late, rec.id))
+                    failed.append(f"'{rec.subject}' in '{rec.new_folder_path}': {exc} Undo stopped.")
+                    break
+                except Exception as exc:
+                    failed.append(f"'{rec.subject}' in '{rec.new_folder_path}' was not restored: {exc}")
+                    continue
+                if rec.id is not None:
+                    audit.mark_record_undone(rec.id)
+                restored += 1
             if restored > 0 and not failed:
-                self.audit.mark_run_undone(run_id)
+                audit.mark_run_undone(run_id)
             self.invalidate_inbox_cache()
             return {
                 "run_id": run_id,
@@ -1524,7 +1591,7 @@ class WorkspaceManager:
         final_path = (new_store_path or "").strip() or suggested_path
 
         # 1. Create & mount new Unicode PST store
-        mounted = conn.create_and_mount_store(final_name, final_path)
+        mounted = self._open_or_create_store(conn, final_name, final_path)
 
         # 2. Update local storage config (old active -> archive_stores)
         updated_cfg = record_rotation_in_config(
@@ -1636,5 +1703,6 @@ class WorkspaceManager:
         return mail
 
     def close(self) -> None:
+        self.year_split.close()
         if self._outlook is not None:
             self._outlook.close()

@@ -17,12 +17,20 @@
 3. **Quản lý Vòng đời File Store (`.pst`) cho Outlook Classic**:
    - Theo dõi dung lượng thực tế và sức khỏe từng file `.pst` đang gắn trong Outlook.
    - Thiết lập **mỗi năm 1 file `.pst`** (`Mail_2027_01.pst`) — tự động gợi ý & **1-Click tách thêm file mới** (`Mail_2027_02.pst`) khi file gần đầy dung lượng hoặc gặp lỗi (Emergency Failover), tự tạo/mount `.pst` Unicode, tự dựng lại 100% cây thư mục từ YAML và chuyển đích rule ngay lập tức.
-   - **Quét & Cứu từ các Store cũ**: quét cây thư mục từ file `.pst` cũ ra YAML; đọc & khôi phục các rule Outlook cũ bị lỗi/gãy đích.
-4. **Thực thi an toàn (Hybrid Engine)**:
-   - **Dry-Run** + phát hiện xung đột/trùng lặp trước khi chạy.
-   - **Local Rule Runner** (hoạt động ổn định kể cả với tài khoản **IMAP** trong Outlook Classic di chuyển sang `.pst`) kèm **lịch sử SQLite & 1-Click Undo**.
-   - **Native Outlook Rules Sync** (tiền tố `[MRS:...]`, không đụng vào rule tự tạo của người dùng).
-   - **Chế độ Sandbox Offline**: thử nghiệm toàn bộ tính năng (kể cả xoay vòng Store ảo và cứu rule cũ) ngay mà không cần mở Outlook.
+   - **Quét & Cứu từ các Store cũ**: quét cây thư mục từ file `.pst` cũ ra YAML; dùng lại làm cây thư mục rule.
+4. **Quản lý rule của Outlook (Apply to Outlook)**:
+   - YAML là bản gốc; app ghi **một chiều** sang Outlook khi bấm **Apply to Outlook**. Outlook tự chạy rule khi có mail mới.
+   - App chỉ đọc và sửa rule có tiền tố `[MRS:`. Rule bạn tự tạo trong Outlook không hiển thị và không bị sửa; rule của app được xếp phía trên.
+   - Mỗi thư mục có trạng thái: đã áp dụng, chưa áp dụng, bị sửa trong Outlook, không hỗ trợ.
+   - Xem trước thay đổi, sao lưu vào `data/rule-backups` (giữ 20 bản gần nhất), và không lưu gì nếu có rule không tạo được.
+   - Outlook không hỗ trợ: regex, loại file đính kèm, "không có file đính kèm", đánh dấu đã đọc. Các rule này được liệt kê kèm lý do.
+   - **Run on existing mail** nhờ Outlook chạy rule trên mail cũ; thao tác này **không hoàn tác được** trong app.
+5. **Tách mail theo năm gửi (Split by Year)**:
+   - Chỉ chạy khi bạn yêu cầu: quét, xem số mail từng năm, chọn PST đích rồi xác nhận. Có tiến độ, nút dừng và Undo.
+   - Chỉ tạo file PST mới khi bạn bấm tạo; việc này không làm đổi PST đang dùng.
+   - **Mail chuyển vào PST sẽ rời máy chủ** và chỉ còn trên máy này. Hãy sao lưu các file PST.
+6. **Run Rules in App (cách cũ)**: app tự di chuyển mail trong Inbox một lần, hỗ trợ mọi loại điều kiện, có Dry-Run và Undo.
+7. **Chế độ Sandbox Offline**: thử các tính năng mà không cần Outlook.
 
 ## Cách cài đặt & khởi chạy
 

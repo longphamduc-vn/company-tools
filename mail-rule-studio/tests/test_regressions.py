@@ -90,7 +90,6 @@ def _mail(eid: str, sender: str = "x@c.com", **kw: Any) -> MailMessage:
     "rule",
     [
         "{has_attachment: false}",
-        '{any: [{from: "a@b.c"}, {subject: "foo"}]}',
         '{all: [{subject: "foo"}, {subject: "bar"}]}',
         '{from: "a@b.c", subject: "$missing"}',
         '{to: "a@b.c"}',
@@ -103,7 +102,7 @@ def test_rules_that_would_change_meaning_stay_on_the_runner(rule: str) -> None:
     assert len(plan["runner_only_rules"]) == 1
 
 
-def test_native_rules_follow_runner_order_and_keep_flag_actions_local() -> None:
+def test_native_rules_follow_runner_order_and_keep_mark_read_local() -> None:
     plan = compile_native_rules_plan(
         parse_rules_yaml(
             """
@@ -113,51 +112,16 @@ tree:
   High:
     _priority: 1
     _rule: ["a@b.c"]
-  Flagged:
+  MarkedRead:
     _priority: 2
-    _actions: {flag: true}
+    _actions: {mark_read: true}
     _rule: ["f@b.c"]
 """
         )
     )
     assert [c["folder_path"] for c in plan["compiled_rules"]] == ["High", "Low"]
-    assert [r["folder_path"] for r in plan["runner_only_rules"]] == ["Flagged"]
+    assert [r["folder_path"] for r in plan["runner_only_rules"]] == ["MarkedRead"]
     assert "Low" in plan["precedence_warning"] and "High" not in plan["precedence_warning"]
-
-
-class _FakeRules:
-    def __init__(self, fail_on: str = "") -> None:
-        self.items = [SimpleNamespace(Name="[MRS:old]"), SimpleNamespace(Name="user rule")]
-        self.saved = False
-        self.fail_on = fail_on
-
-    @property
-    def Count(self) -> int:
-        return len(self.items)
-
-    def Item(self, idx: int) -> Any:
-        return self.items[idx - 1]
-
-    def Remove(self, name: str) -> None:
-        self.items = [r for r in self.items if r.Name != name]
-
-    def Create(self, name: str, _kind: int) -> Any:
-        if self.fail_on and self.fail_on in name:
-            raise RuntimeError("boom")
-        part = lambda: SimpleNamespace(Enabled=False)  # noqa: E731
-        rule = SimpleNamespace(
-            Name=name,
-            ExecutionOrder=1,
-            Conditions=SimpleNamespace(
-                SenderAddress=part(), Subject=part(), Body=part(), RecipientAddress=part(), HasAttachment=part()
-            ),
-            Actions=SimpleNamespace(MoveToFolder=part(), MarkAsRead=part(), Stop=part()),
-        )
-        self.items.insert(0, rule)
-        return rule
-
-    def Save(self) -> None:
-        self.saved = True
 
 
 class _FakeFolders(list):
@@ -165,26 +129,6 @@ class _FakeFolders(list):
         folder = SimpleNamespace(Name=name, Folders=_FakeFolders())
         self.append(folder)
         return folder
-
-
-@pytest.mark.parametrize("fail_on", ["", "B"])
-def test_native_sync_sets_order_and_saves_all_or_nothing(fail_on: str) -> None:
-    rules = _FakeRules(fail_on)
-    root = SimpleNamespace(Name="Work", Folders=_FakeFolders())
-    store = SimpleNamespace(DisplayName="Work", GetRootFolder=lambda: root)
-    ns = SimpleNamespace(Stores=[store], DefaultStore=SimpleNamespace(GetRules=lambda: rules))
-    conn = OutlookCOMConnector()
-    conn._worker.submit = lambda fn, timeout=30.0: fn(None, ns)  # type: ignore[method-assign]
-    doc = parse_rules_yaml('tree:\n  A:\n    _rule: ["a@b.c"]\n  B:\n    _rule: ["b@b.c"]\n')
-
-    res = conn.sync_native_rules(doc, "Work")
-    if fail_on:
-        assert not rules.saved
-        assert res["synced_count"] == 0 and res["errors"]
-    else:
-        assert rules.saved and res["synced_count"] == 2
-        order = {r.Name: r.ExecutionOrder for r in rules.items if r.Name.startswith("[MRS:")}
-        assert order == {"[MRS:A]": 1, "[MRS:B]": 2}
 
 
 # --- 2. Conditions that need the full mail ---------------------------------

@@ -34,8 +34,12 @@
 
     <div class="toolbar-actions">
       <button id="btnGrabSelected" class="btn btn-secondary" title="Grab currently selected emails in Outlook Classic">📥 Grab Selected</button>
+      <button id="btnApplyOutlook" class="btn btn-primary" title="Write your folder rules to Outlook, so Outlook itself files new mail">
+        Apply to Outlook <span id="applyOutlookBadge" class="btn-count hidden"></span>
+      </button>
+      <button id="btnSplitByYear" class="btn btn-secondary" title="Move old mail into one PST per year, based on the date it was sent">📅 Split by Year</button>
       <button id="btnDryRun" class="btn btn-secondary">🧪 Dry-Run</button>
-      <button id="btnRunRules" class="btn btn-primary">▶ Run Rules</button>
+      <button id="btnRunRules" class="btn btn-secondary" title="This app moves the matching Inbox mail itself, once, now. It does not use Outlook rules. You can undo it in History.">▶ Run Rules in App</button>
       <button id="btnOpenStoreModal" class="btn btn-secondary">🔄 Stores &amp; Rescue</button>
       <button id="btnOpenYamlModal" class="btn btn-secondary">⇄ YAML &amp; Share</button>
       <button id="btnOpenSettingsModal" class="btn btn-secondary" title="Workspace, Outlook Inbox, and PST storage settings">⚙ Settings</button>
@@ -43,6 +47,7 @@
   </header>
 
   <div id="warningBanner" class="warning-banner hidden"></div>
+  <div id="outlookRulesBanner" class="warning-banner hidden" role="status"></div>
 
   <main class="workspace">
     <!-- COLUMN 1: SOURCE MAILS -->
@@ -178,14 +183,14 @@
       <div class="modal-header">
         <div>
           <h3>PST Store Lifecycle, Rotation &amp; Rescue</h3>
-          <div class="modal-sub">Configure yearly PST stores, split on size/error failover, auto-provision folders, and rescue legacy rules</div>
+          <div class="modal-sub">Configure yearly PST stores, split on size/error failover, auto-provision folders, and import the folder tree of an old PST</div>
         </div>
         <button class="modal-close" data-close="storeModal">×</button>
       </div>
       <div class="modal-tabs">
         <button class="subtab-btn active" data-subtab="store-overview">Stores &amp; Rotation</button>
-        <button class="subtab-btn" data-subtab="store-rescue">Rescue Old Stores &amp; Rules</button>
-        <button class="subtab-btn" data-subtab="store-native">Native Outlook Rules Sync</button>
+        <button class="subtab-btn" data-subtab="store-rescue">Import Old Store Folders</button>
+        <button class="subtab-btn" data-subtab="store-native">Outlook Rules</button>
       </div>
       <div class="modal-body">
         <div id="subtab-store-overview" class="subtab-content active"></div>
@@ -247,14 +252,16 @@
           <label>Subject contains
             <input id="advSubject" type="text" placeholder="e.g. [Part 1]" />
           </label>
-          <label>Subject Regex (Local Runner)
-            <input id="advRegex" type="text" placeholder="e.g. \[(WARN|ALARM)\]" />
+          <label>Subject Regex
+            <input id="advRegex" type="text" placeholder="e.g. \[(WARN|ALARM)\]" aria-describedby="capNoteRegex" />
+            <span id="capNoteRegex" class="cap-note"></span>
           </label>
           <label>Recipient To / CC contains
             <input id="advToCc" type="text" placeholder="e.g. team1@company.com or {{ME}}" />
           </label>
-          <label>Attachment extensions (comma-separated, Local Runner)
-            <input id="advAttachExt" type="text" placeholder="e.g. .pdf, .xlsx" />
+          <label>Attachment extensions (comma-separated)
+            <input id="advAttachExt" type="text" placeholder="e.g. .pdf, .xlsx" aria-describedby="capNoteAttachExt" />
+            <span id="capNoteAttachExt" class="cap-note"></span>
           </label>
           <label>Exception — Ignore if subject contains (Except)
             <input id="advExceptSubject" type="text" placeholder="e.g. [Draft]" />
@@ -327,8 +334,42 @@
     </div>
   </div>
 
+  <!-- MODAL 7: APPLY RULES TO OUTLOOK -->
+  <div id="outlookRulesModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="outlookRulesTitle" tabindex="-1">
+      <div class="modal-header">
+        <div>
+          <h3 id="outlookRulesTitle">Apply Rules to Outlook</h3>
+          <div class="modal-sub">Outlook files new mail with these rules, even when this app is closed, as long as Outlook is open. Only rules created by this app are changed.</div>
+        </div>
+        <button class="modal-close" data-close="outlookRulesModal" aria-label="Close">×</button>
+      </div>
+      <div id="outlookRulesBody" class="modal-body stack"></div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-close="outlookRulesModal">Close</button>
+        <button id="btnOutlookRepreview" class="btn btn-secondary">↻ Preview again</button>
+        <button id="btnOutlookApply" class="btn btn-primary" disabled>Apply to Outlook</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 8: SPLIT MAIL BY SENT YEAR -->
+  <div id="yearSplitModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="yearSplitTitle" tabindex="-1">
+      <div class="modal-header">
+        <div>
+          <h3 id="yearSplitTitle">Split Mail by Year</h3>
+          <div class="modal-sub">This app moves mail by the year it was sent, because Outlook rules cannot. Nothing moves until you confirm.</div>
+        </div>
+        <button class="modal-close" data-close="yearSplitModal" aria-label="Close">×</button>
+      </div>
+      <div id="yearSplitBody" class="modal-body stack"></div>
+      <div id="yearSplitFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
   <!-- TOAST CONTAINER -->
-  <div id="toastStack" class="toast-stack"></div>
+  <div id="toastStack" class="toast-stack" role="status" aria-live="polite"></div>
 
   <script src="/static/app.js"></script>
 </body>

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
+from pathlib import Path
 from typing import Any
 
 from ..core.models import (
     ActionConfig,
     MailDetail,
+    MailHeader,
     MailMessage,
     RescuedOutlookRule,
     RulesDocument,
@@ -126,6 +128,52 @@ class MailConnector(ABC):
     def pop_move_warning(self) -> str:
         """Return and clear the non-fatal problem of the last `move_mail` (mail moved, extra action failed)."""
         return ""
+
+    # --- Split mail by sent year -------------------------------------------
+
+    def list_mail_folders(self, store_name: str) -> list[str]:
+        """Mail folder paths relative to the store root, without Drafts, Outbox, Deleted, Junk and search folders."""
+        raise NotImplementedError
+
+    def iter_folder_headers(
+        self, store_name: str, folder_path: str, start: int, count: int
+    ) -> tuple[list[MailHeader], bool]:
+        """Read rows `start`..`start + count` of one folder; the bool says whether more rows remain.
+
+        Non-mail and unsent items are left out, so a batch may hold fewer than `count` headers.
+        """
+        raise NotImplementedError
+
+    def restore_moved_mail(
+        self, new_entry_id: str, new_store_id: str, old_store_id: str, old_folder_path: str
+    ) -> None:
+        """Move a mail back to its exact original store and folder, or raise with the reason."""
+        if not self.undo_move(new_entry_id, new_store_id, old_store_id, old_folder_path):
+            raise ValueError("the mail or its original store was not found")
+
+    def attach_existing_store(self, file_path: str, fallback_name: str = "") -> StoreHealthInfo:
+        """Open an existing PST under its own name. `fallback_name` is for connectors that cannot read it."""
+        return self.create_and_mount_store(fallback_name or Path(file_path).stem, file_path)
+
+    # --- Managed Outlook rules ---------------------------------------------
+
+    def read_managed_rules(self) -> list[dict[str, Any]]:
+        """Rules named `[MRS:...]` with normalised conditions, actions, enabled flag and order."""
+        raise NotImplementedError
+
+    def apply_managed_rules(
+        self, compiled: list[dict[str, Any]], target_store_name: str, root_subfolder: str
+    ) -> dict[str, Any]:
+        """Replace the managed rules with `compiled`; rules made by the user are never touched."""
+        raise NotImplementedError
+
+    def run_managed_rules(self, rule_names: list[str], store_name: str, folder_path: str) -> dict[str, Any]:
+        """Let Outlook run the named managed rules on existing mail."""
+        raise NotImplementedError
+
+    def backup_managed_rules(self) -> list[dict[str, Any]]:
+        """Serialisable copy of the managed rules, taken before they are changed."""
+        raise NotImplementedError
 
     def ingest_mail_file(self, filename: str, raw_bytes: bytes) -> MailMessage:
         from .mail_parser import parse_mail_file

@@ -593,18 +593,21 @@ def test_mail_detail_viewer_and_auto_attach_pst(tmp_path: Path) -> None:
     disk_item2 = next(x for x in st_info2["disk_psts"] if x["filename"] == "Archive_Old_2024.pst")
     assert disk_item2["mounted"] is True
 
-    # 4. Auto-attach when setting an unmounted .pst path via PUT /api/stores/policy
+    # 4. Setting an unmounted .pst path via PUT /api/stores/policy attaches an existing file, never creates one
     new_pst = pst_dir / "Auto_2027_03.pst"
-    res = client.put(
-        "/api/stores/policy",
-        json={
-            "auto_attach_pst": True,
-            "active_store_name": "Auto_2027_03",
-            "active_store_path": str(new_pst),
-        },
-    )
+    policy = {
+        "auto_attach_pst": True,
+        "active_store_name": "Auto_2027_03",
+        "active_store_path": str(new_pst),
+    }
+    res = client.put("/api/stores/policy", json=policy)
     assert res.status_code == 200
-    assert res.json()["auto_attached"] is not None
+    assert res.json()["auto_attached"] is None
+    assert str(new_pst) in res.json()["auto_attach_error"]
+
+    new_pst.write_bytes(b"pst-dummy-bytes")
+    res = client.put("/api/stores/policy", json=policy)
+    assert res.json()["auto_attach_error"] is None
     assert res.json()["auto_attached"]["name"] == "Auto_2027_03"
 
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from typing import Any
 
 from .inference import PUBLIC_DOMAINS
@@ -113,14 +116,126 @@ def detect_conflicts(doc: RulesDocument, dry_run: DryRunReport | None = None) ->
     return conflicts
 
 
-_NATIVE_GROUPS = {
-    "from": "sender",
-    "from_domain": "sender",
-    "subject": "subject",
-    "body": "body",
-    "to_cc": "recipient",
-    "has_attachment": "attachment",
+# Conditions the Outlook object model can create, in the order they are written.
+# compiled key -> RuleConditions property
+OUTLOOK_CONDITIONS = {
+    "from": "From",
+    "sender_address": "SenderAddress",
+    "subject": "Subject",
+    "body": "Body",
+    "recipient_address": "RecipientAddress",
+    "message_header": "MessageHeader",
 }
+MAX_RULE_NAME = 120
+_FULL_ADDRESS = re.compile(r"^[^@\s<>;,]+@[^@\s<>;,]+$")
+_BUCKET_KINDS = {
+    "from": ("senders", "Senders"),
+    "sender_address": ("senders", "Domains"),
+    "subject": ("subject", "Subject"),
+    "body": ("body", "Body"),
+    "recipient_address": ("recipients", "Recipients"),
+    "message_header": ("combined", "Header"),
+    "has_attachment": ("combined", "Attachment"),
+}
+
+
+class _NotExpressible(Exception):
+    """The YAML rule has no Outlook rule with the same meaning."""
+
+
+def _atom_to_outlook(atom: ConditionAtom, variables: dict[str, Any], me_email: str) -> tuple[str, list[str]]:
+    """Return (compiled condition key, values) or raise _NotExpressible."""
+    if atom.op == "regex":
+        raise _NotExpressible("Outlook rules do not support regular expressions.")
+    if atom.field == "attachment_ext":
+        raise _NotExpressible("Outlook rules cannot check attachment file types.")
+    if atom.field == "has_attachment":
+        if not atom.value:
+            raise _NotExpressible("Outlook rules cannot check for 'no attachment'.")
+        return "has_attachment", []
+    if atom.field in ("to", "cc"):
+        raise _NotExpressible(f"Outlook rules cannot check '{atom.field}' alone; use 'to_cc' (To or Cc).")
+    if atom.field == "header" and atom.header_name:
+        raise _NotExpressible(
+            "Outlook rules search all message headers together and cannot check one named header; "
+            f"use plain header text such as '{atom.header_name}: value'."
+        )
+    if atom.case_sensitive:
+        raise _NotExpressible("Outlook rules ignore upper/lower case.")
+
+    is_list = atom.op in ("in", "in_var")
+    if isinstance(atom.value, list) and not is_list:
+        raise _NotExpressible(f"'{atom.op}' needs a single value, not a list.")
+    values = _expand_atom_values(atom.value, atom.op, variables, me_email)
+    if not values:
+        raise _NotExpressible("Condition has no value (empty or undefined variable).")
+    if any(not v.strip() for v in values):
+        raise _NotExpressible("Condition contains an empty value.")
+    if any("{{ME}}" in v for v in values):
+        raise _NotExpressible("{{ME}} is not configured.")
+
+    if atom.field == "from":
+        # Lists compare full addresses for equality, exactly like the rule engine does
+        if atom.op == "equals" or (is_list and all("@" in v for v in values)):
+            values = [v.strip() for v in values]
+            if any(v.startswith("@") for v in values):
+                raise _NotExpressible("'from' needs a full address; use 'from_domain' for a domain.")
+            if any(not _FULL_ADDRESS.match(v) for v in values):
+                raise _NotExpressible("Outlook rules match sender addresses, not display names.")
+            return "from", values
+        if any("@" not in v for v in values):
+            raise _NotExpressible("Outlook rules match sender addresses, not display names.")
+        if atom.op == "contains":
+            return "sender_address", values
+    elif atom.field == "from_domain":
+        if atom.op == "equals" or is_list:
+            return "sender_address", [v if v.startswith("@") else f"@{v}" for v in (x.strip() for x in values)]
+        if atom.op == "contains" and all(v.startswith("@") for v in values):
+            return "sender_address", values
+    elif atom.op == "contains" or is_list:
+        return {"to_cc": "recipient_address", "header": "message_header"}.get(atom.field, atom.field), values
+    raise _NotExpressible(f"Outlook rules do not support '{atom.op}' on '{atom.field}'.")
+
+
+def _add_condition(target: dict[str, list[str]], key: str, values: list[str]) -> None:
+    target[key] = _dedupe_preserve([*target.get(key, []), *values])
+
+
+def _compile_entry(
+    entry: RuleEntry, variables: dict[str, Any], me_email: str
+) -> tuple[list[dict[str, list[str]]], dict[str, list[str]]]:
+    """Return (alternatives, exceptions). Every alternative becomes a rule or joins a merged one.
+
+    Outlook ORs the values of one condition, ANDs different conditions, and blocks on any exception.
+    An ANY group is therefore split into one alternative per Outlook condition.
+    """
+    if not entry.all and not entry.any:
+        raise _NotExpressible("Empty rule.")
+
+    required: dict[str, list[str]] = {}
+    for atom in entry.all:
+        key, values = _atom_to_outlook(atom, variables, me_email)
+        if key in required and key != "has_attachment":
+            raise _NotExpressible("ALL on the same field would become OR in Outlook.")
+        required[key] = values
+
+    optional: dict[str, list[str]] = {}
+    for atom in entry.any:
+        key, values = _atom_to_outlook(atom, variables, me_email)
+        if key in required and key != "has_attachment":
+            raise _NotExpressible("The same field in ALL and ANY would become OR in Outlook.")
+        _add_condition(optional, key, values)
+
+    exceptions: dict[str, list[str]] = {}
+    for atom in entry.except_any:
+        try:
+            key, values = _atom_to_outlook(atom, variables, me_email)
+        except _NotExpressible as exc:
+            raise _NotExpressible(f"Exception: {exc}") from None
+        _add_condition(exceptions, key, values)
+
+    alternatives = [{**required, key: values} for key, values in optional.items()] or [required]
+    return alternatives, exceptions
 
 
 def check_rule_native_compatibility(
@@ -129,62 +244,24 @@ def check_rule_native_compatibility(
     variables: dict[str, Any] | None = None,
     me_email: str = "",
 ) -> tuple[bool, str]:
-    """Check whether a RuleEntry keeps its meaning as an Outlook Native Rule.
-
-    Outlook ORs the values inside one condition and ANDs different conditions. Anything that does
-    not fit that shape must stay on the Local Rule Runner, otherwise it would catch unrelated mail.
-    """
+    """Check whether a RuleEntry keeps its meaning as Outlook rules."""
     if inherit_parent:
-        return False, "Uses _inherit_parent (Local Rule Runner only)."
-    if entry.except_any:
-        return False, "Uses complex exception criteria (Local Rule Runner only)."
-    if entry.all and entry.any:
-        return False, "Combines both ALL and ANY groups (Local Rule Runner only)."
-
-    atoms = entry.all or entry.any
-    if not atoms:
-        return False, "Empty rule."
-
-    for atom in atoms:
-        if atom.op == "regex":
-            return False, "Outlook Native Rules do not support regex."
-        if atom.field not in _NATIVE_GROUPS:
-            return False, f"Outlook Native Rules do not support field '{atom.field}'."
-        if atom.case_sensitive:
-            return False, "Outlook Native Rules are case-insensitive."
-        if atom.field == "has_attachment":
-            if not atom.value:
-                return False, "Outlook Native Rules cannot express 'has no attachment'."
-            continue
-        allowed_ops = {"in", "in_var", "equals"} if atom.field == "from_domain" else {"in", "in_var", "contains"}
-        if atom.field == "from":
-            allowed_ops = allowed_ops | {"equals"}
-        if atom.op not in allowed_ops:
-            return False, f"Outlook Native Rules do not support '{atom.op}' on '{atom.field}'."
-        if atom.op == "in_var" and variables is None:
-            continue
-        values = _expand_atom_values(atom.value, atom.op, variables or {}, me_email)
-        if not values:
-            return False, "Condition has no value (empty or undefined variable)."
-        if any("{{ME}}" in v for v in values):
-            return False, "{{ME}} is not configured."
-        if atom.field == "from" and any("@" not in v for v in values):
-            return False, "Outlook Native Rules match sender addresses, not display names."
-
-    groups = [_NATIVE_GROUPS[a.field] for a in atoms]
-    if entry.any and len(set(groups)) > 1:
-        return False, "ANY across different fields would become AND in Outlook."
-    if entry.all and len(set(groups)) < len(groups):
-        return False, "ALL on the same field would become OR in Outlook."
-
-    return True, "Compatible with Outlook Native Rules (if account supports GetRules)."
+        return False, "Uses _inherit_parent; Outlook rules cannot depend on another rule."
+    try:
+        _compile_entry(entry, variables or {}, me_email)
+    except _NotExpressible as exc:
+        return False, str(exc)
+    return True, "Can be created as an Outlook rule (if the account supports rules)."
 
 
 def _check_node_rule(entry: RuleEntry, node: TreeNode, variables: dict[str, Any], me_email: str) -> tuple[bool, str]:
-    if node.actions.copy_instead:
-        return False, "copy_instead runs via Local Rule Runner."
-    if node.actions.flag or node.actions.category:
-        return False, "Flag/Category actions run via Local Rule Runner."
+    actions = node.actions
+    if entry.invalid_raw is not None:
+        return False, "The rule is invalid in YAML."
+    if actions.mark_read:
+        return False, "Outlook does not let programs create rules that mark mail as read."
+    if actions.copy_instead and (actions.flag or actions.category):
+        return False, "Outlook would also flag/categorize the original mail, not only the copy."
     return check_rule_native_compatibility(entry, node.inherit_parent, variables, me_email)
 
 
@@ -213,21 +290,8 @@ def _expand_atom_values(val: Any, op: str, variables: dict[str, Any], me_email: 
         items = val
     else:
         items = [val]
-    out: list[str] = []
-    for item in items:
-        s = str(item or "").strip()
-        if "{{ME}}" in s and me_email:
-            s = s.replace("{{ME}}", me_email)
-        if s:
-            out.append(s)
-    return out
-
-
-def _sender_values(atom: ConditionAtom, variables: dict[str, Any], me_email: str) -> list[str]:
-    values = _expand_atom_values(atom.value, atom.op, variables, me_email)
-    if atom.field == "from_domain":
-        return [v if v.startswith("@") else f"@{v}" for v in values]
-    return values
+    values = ["" if item is None else str(item) for item in items]
+    return [v.replace("{{ME}}", me_email) if me_email else v for v in values]
 
 
 def _dedupe_preserve(items: list[str]) -> list[str]:
@@ -241,202 +305,140 @@ def _dedupe_preserve(items: list[str]) -> list[str]:
     return out
 
 
+def _unique_rule_name(prefix: str, folder_path: str, suffix: str, used: set[str]) -> str:
+    """Build '[MRS:folder] suffix' within Outlook's length limit, unique even after truncation."""
+    suffix = " ".join(suffix.split())
+    full = f"{prefix}{folder_path}]" + (f" {suffix}" if suffix else "")
+    name = full
+    if len(full) > MAX_RULE_NAME:
+        tag = f"~{hashlib.sha1(full.encode('utf-8')).hexdigest()[:8]}"
+        name = full[: MAX_RULE_NAME - len(tag)] + tag
+    counter = 2
+    unique = name
+    while unique.lower() in used:
+        tail = f" ({counter})"
+        unique = name[: MAX_RULE_NAME - len(tail)] + tail
+        counter += 1
+    used.add(unique.lower())
+    return unique
+
+
+def _condition_block(values: dict[str, list[str]]) -> dict[str, Any]:
+    block: dict[str, Any] = {key: list(values.get(key, [])) for key in OUTLOOK_CONDITIONS}
+    block["has_attachment"] = "has_attachment" in values
+    return block
+
+
+def _build_compiled_rule(draft: dict[str, Any], name: str, folder_path: str, target_path: str, node: TreeNode) -> dict[str, Any]:
+    conditions = _condition_block(draft["conditions"])
+    actions = node.actions
+    rule = CompiledNativeRule(
+        rule_name=name,
+        folder_path=folder_path,
+        target_folder_path=target_path,
+        kind=draft["kind"],
+        senders=[*conditions["from"], *conditions["sender_address"]],
+        subject_terms=conditions["subject"],
+        body_terms=conditions["body"],
+        recipient_addrs=conditions["recipient_address"],
+        has_attachment=conditions["has_attachment"],
+        source_rule_ids=draft["ids"],
+        source_labels=draft["labels"],
+        actions=actions.model_copy(deep=True),
+    ).model_dump()
+    rule["conditions"] = conditions
+    rule["exceptions"] = _condition_block(draft["exceptions"])
+    rule["outlook_actions"] = {
+        "move_to_folder": actions.move_to_folder and not actions.copy_instead,
+        "copy_to_folder": actions.copy_instead,
+        "categories": [c.strip() for c in (actions.category or "").split(",") if c.strip()],
+        "flag": actions.flag,
+    }
+    return rule
+
+
 def compile_native_rules_plan(
     doc: RulesDocument,
     me_email: str = "",
     prefix: str = "[MRS:",
 ) -> dict[str, Any]:
-    """Consolidate compatible conditions inside each folder into minimal Outlook Native Rules.
+    """Compile YAML into Outlook rules that keep their meaning, in the evaluation order of the rule engine.
 
-    Within one folder:
-      - All sender/domain-only conditions merge into 1 Outlook rule (SenderAddress OR list).
-      - All subject-only conditions merge into 1 Outlook rule (Subject OR list).
-      - All body-only conditions merge into 1 Outlook rule (Body OR list).
-      - All recipient-only conditions merge into 1 Outlook rule (RecipientAddress OR list).
-      - Multi-field combined conditions (e.g. From AND Subject) compile individually to preserve AND semantics.
+    Inside one folder (same actions), single-condition rules on the same Outlook condition and with the same
+    exceptions merge into one Outlook rule. Multi-condition rules stay separate to preserve AND.
     """
-    compiled: list[CompiledNativeRule] = []
+    compiled: list[dict[str, Any]] = []
     runner_only: list[NativeCompatItem] = []
     per_folder: dict[str, dict[str, Any]] = {}
     preempted: list[str] = []
+    used_names: set[str] = set()
 
-    # Same order as the Local Rule Runner (priority, then deepest-first): the first rule wins
     for fpath, target_path, node, _, _, _ in ordered_evaluation_nodes(doc):
         earlier_runner_only = bool(runner_only)
-
-        # Buckets for OR-mergeable pure conditions
-        sender_vals: list[str] = []
-        sender_ids: list[str] = []
-        sender_labels: list[str] = []
-
-        subject_vals: list[str] = []
-        subject_ids: list[str] = []
-        subject_labels: list[str] = []
-
-        body_vals: list[str] = []
-        body_ids: list[str] = []
-        body_labels: list[str] = []
-
-        recip_vals: list[str] = []
-        recip_ids: list[str] = []
-        recip_labels: list[str] = []
-
-        combined_entries: list[CompiledNativeRule] = []
+        buckets: dict[str, dict[str, Any]] = {}
+        combined: list[dict[str, Any]] = []
         folder_runner_count = 0
         folder_compat_count = 0
 
         for entry in node.rules:
             if not entry.enabled:
                 continue
-            ok, reason = _check_node_rule(entry, node, doc.variables, me_email)
             lbl = rule_display_label(entry)
+            ok, reason = _check_node_rule(entry, node, doc.variables, me_email)
             if not ok:
                 folder_runner_count += 1
                 runner_only.append(
                     NativeCompatItem(
-                        folder_path=fpath,
-                        rule_id=entry.id,
-                        rule_label=lbl,
-                        compatible=False,
-                        reason=reason,
+                        folder_path=fpath, rule_id=entry.id, rule_label=lbl, compatible=False, reason=reason
                     )
                 )
                 continue
 
-            atoms = entry.all or entry.any
-            fields = {a.field for a in atoms}
-
-            # Pure sender/domain (can safely merge into 1 OR SenderAddress list)
-            if fields <= {"from", "from_domain"} and (len(atoms) == 1 or bool(entry.any)):
-                for a in atoms:
-                    sender_vals.extend(_sender_values(a, doc.variables, me_email))
-                sender_ids.append(entry.id)
-                sender_labels.append(lbl)
-                folder_compat_count += 1
-            elif fields == {"subject"} and (len(atoms) == 1 or bool(entry.any)):
-                for a in atoms:
-                    subject_vals.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
-                subject_ids.append(entry.id)
-                subject_labels.append(lbl)
-                folder_compat_count += 1
-            elif fields == {"body"} and (len(atoms) == 1 or bool(entry.any)):
-                for a in atoms:
-                    body_vals.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
-                body_ids.append(entry.id)
-                body_labels.append(lbl)
-                folder_compat_count += 1
-            elif fields <= {"to", "cc", "to_cc"} and (len(atoms) == 1 or bool(entry.any)):
-                for a in atoms:
-                    recip_vals.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
-                recip_ids.append(entry.id)
-                recip_labels.append(lbl)
-                folder_compat_count += 1
-            else:
-                # Combined AND rule (e.g. From + Subject + HasAttachment)
-                c_senders: list[str] = []
-                c_subj: list[str] = []
-                c_body: list[str] = []
-                c_recip: list[str] = []
-                c_att = False
-                for a in atoms:
-                    if a.field in ("from", "from_domain"):
-                        c_senders.extend(_sender_values(a, doc.variables, me_email))
-                    elif a.field == "subject":
-                        c_subj.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
-                    elif a.field == "body":
-                        c_body.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
-                    elif a.field in ("to", "cc", "to_cc"):
-                        c_recip.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
-                    elif a.field == "has_attachment" and bool(a.value):
-                        c_att = True
-                combined_entries.append(
-                    CompiledNativeRule(
-                        rule_name=f"{prefix}{fpath}] {lbl}"[:120],
-                        folder_path=fpath,
-                        target_folder_path=target_path,
-                        kind="combined",
-                        senders=_dedupe_preserve(c_senders),
-                        subject_terms=_dedupe_preserve(c_subj),
-                        body_terms=_dedupe_preserve(c_body),
-                        recipient_addrs=_dedupe_preserve(c_recip),
-                        has_attachment=c_att,
-                        source_rule_ids=[entry.id],
-                        source_labels=[lbl],
-                        actions=node.actions.model_copy(deep=True),
+            folder_compat_count += 1
+            alternatives, exceptions = _compile_entry(entry, doc.variables, me_email)
+            for conditions in alternatives:
+                if len(conditions) > 1:
+                    combined.append(
+                        {
+                            "conditions": conditions,
+                            "exceptions": exceptions,
+                            "kind": "combined",
+                            "suffix": lbl,
+                            "ids": [entry.id],
+                            "labels": [lbl],
+                        }
                     )
+                    continue
+                key, values = next(iter(conditions.items()))
+                normalized = {k: sorted(v.lower() for v in vals) for k, vals in exceptions.items()}
+                bucket_key = json.dumps([key, normalized], sort_keys=True)
+                kind, title = _BUCKET_KINDS[key]
+                bucket = buckets.setdefault(
+                    bucket_key,
+                    {
+                        "conditions": {},
+                        "exceptions": exceptions,
+                        "kind": kind,
+                        "suffix": f"{title}: {lbl}" if exceptions else title,
+                        "ids": [],
+                        "labels": [],
+                    },
                 )
-                folder_compat_count += 1
+                _add_condition(bucket["conditions"], key, values)
+                bucket["ids"].append(entry.id)
+                bucket["labels"].append(lbl)
 
-        folder_compiled: list[CompiledNativeRule] = []
-        bucket_count = (
-            int(bool(sender_vals))
-            + int(bool(subject_vals))
-            + int(bool(body_vals))
-            + int(bool(recip_vals))
-            + len(combined_entries)
-        )
-
-        if sender_vals:
-            deduped = _dedupe_preserve(sender_vals)
-            rname = f"{prefix}{fpath}]" if bucket_count == 1 else f"{prefix}{fpath}] Senders ({len(deduped)})"
-            folder_compiled.append(
-                CompiledNativeRule(
-                    rule_name=rname[:120],
-                    folder_path=fpath,
-                    target_folder_path=target_path,
-                    kind="senders",
-                    senders=deduped,
-                    source_rule_ids=sender_ids,
-                    source_labels=sender_labels,
-                    actions=node.actions.model_copy(deep=True),
-                )
+        drafts = [*buckets.values(), *combined]
+        folder_compiled = [
+            _build_compiled_rule(
+                draft,
+                _unique_rule_name(prefix, fpath, "" if len(drafts) == 1 else draft["suffix"], used_names),
+                fpath,
+                target_path,
+                node,
             )
-        if subject_vals:
-            deduped = _dedupe_preserve(subject_vals)
-            rname = f"{prefix}{fpath}]" if bucket_count == 1 else f"{prefix}{fpath}] Subject ({len(deduped)})"
-            folder_compiled.append(
-                CompiledNativeRule(
-                    rule_name=rname[:120],
-                    folder_path=fpath,
-                    target_folder_path=target_path,
-                    kind="subject",
-                    subject_terms=deduped,
-                    source_rule_ids=subject_ids,
-                    source_labels=subject_labels,
-                    actions=node.actions.model_copy(deep=True),
-                )
-            )
-        if body_vals:
-            deduped = _dedupe_preserve(body_vals)
-            rname = f"{prefix}{fpath}]" if bucket_count == 1 else f"{prefix}{fpath}] Body ({len(deduped)})"
-            folder_compiled.append(
-                CompiledNativeRule(
-                    rule_name=rname[:120],
-                    folder_path=fpath,
-                    target_folder_path=target_path,
-                    kind="body",
-                    body_terms=deduped,
-                    source_rule_ids=body_ids,
-                    source_labels=body_labels,
-                    actions=node.actions.model_copy(deep=True),
-                )
-            )
-        if recip_vals:
-            deduped = _dedupe_preserve(recip_vals)
-            rname = f"{prefix}{fpath}]" if bucket_count == 1 else f"{prefix}{fpath}] Recipients ({len(deduped)})"
-            folder_compiled.append(
-                CompiledNativeRule(
-                    rule_name=rname[:120],
-                    folder_path=fpath,
-                    target_folder_path=target_path,
-                    kind="recipients",
-                    recipient_addrs=deduped,
-                    source_rule_ids=recip_ids,
-                    source_labels=recip_labels,
-                    actions=node.actions.model_copy(deep=True),
-                )
-            )
-        folder_compiled.extend(combined_entries)
+            for draft in drafts
+        ]
 
         compiled.extend(folder_compiled)
         if earlier_runner_only and folder_compiled:
@@ -445,16 +447,16 @@ def compile_native_rules_plan(
             "native_rule_count": len(folder_compiled),
             "consolidated_conditions": folder_compat_count,
             "runner_only_count": folder_runner_count,
-            "compiled_names": [c.rule_name for c in folder_compiled],
+            "compiled_names": [c["rule_name"] for c in folder_compiled],
         }
 
     return {
-        "compiled_rules": [c.model_dump() for c in compiled],
+        "compiled_rules": compiled,
         "runner_only_rules": [r.model_dump() for r in runner_only],
         "per_folder": per_folder,
         "precedence_warning": (
-            "Outlook applies native rules before the Local Runner, so these folders may receive mail meant for "
-            f"higher-priority runner-only rules: {', '.join(preempted)}."
+            "Some higher-priority rules cannot be created in Outlook, so these folders may receive their mail: "
+            f"{', '.join(preempted)}."
             if preempted
             else ""
         ),

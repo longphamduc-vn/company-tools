@@ -331,16 +331,17 @@ tree:
     )
     plan = compile_native_rules_plan(doc)
 
-    # team 1/part 1: 3 sender/domain conditions merge into 1 single Native Outlook Rule + 1 Runner-only
+    # team 1/part 1: full senders merge into 1 rule; a domain uses another Outlook condition, so it gets its own rule
     p1_info = plan["per_folder"]["team 1/part 1"]
-    assert p1_info["native_rule_count"] == 1
+    assert p1_info["native_rule_count"] == 2
     assert p1_info["consolidated_conditions"] == 3
     assert p1_info["runner_only_count"] == 1
 
     p1_compiled = [c for c in plan["compiled_rules"] if c["folder_path"] == "team 1/part 1"]
-    assert len(p1_compiled) == 1
-    assert p1_compiled[0]["rule_name"] == "[MRS:team 1/part 1]"
-    assert p1_compiled[0]["senders"] == ["nguoi_1@company.com", "nguoi_2@company.com", "@partner.com"]
+    assert [(c["rule_name"], c["senders"]) for c in p1_compiled] == [
+        ("[MRS:team 1/part 1] Senders", ["nguoi_1@company.com", "nguoi_2@company.com"]),
+        ("[MRS:team 1/part 1] Domains", ["@partner.com"]),
+    ]
 
     # team 1/part 2: 1 sender rule + 1 subject rule + 1 combined AND rule = 3 Native Rules
     p2_info = plan["per_folder"]["team 1/part 2"]
