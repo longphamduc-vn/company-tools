@@ -130,17 +130,42 @@
     }).join(" & ");
   }
 
+  /** "a@x.com; Lan <b@x.com>, @y.com, invoice" -> one term each. A mail is shown when any term matches. */
+  function searchTerms(text) {
+    const terms = [];
+    for (const part of (text || "").toLowerCase().split(/[;\n\r\t]+/)) {
+      const named = [...part.matchAll(/<([^<>\s]+@[^<>\s]+)>/g)].map((m) => m[1]);
+      terms.push(...(named.length ? named : part.split(",")));
+    }
+    return [...new Set(terms.map((t) => t.trim().replace(/^["']+|["']+$/g, "")).filter(Boolean))];
+  }
+
+  function mailMatchesTerm(m, term) {
+    const sender = (m.sender_email || "").toLowerCase();
+    if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(term)) return sender === term; // an@c.com must not find tuan@c.com
+    if (/^@[^@\s]+\.[^@\s]+$/.test(term)) return sender.endsWith(term);
+    return `${m.subject} ${sender} ${m.sender_name} ${m.body_preview}`.toLowerCase().includes(term);
+  }
+
+  function renderSearchInfo() {
+    const terms = searchTerms(state.mailSearch);
+    const bar = document.getElementById("mailSearchInfo");
+    bar.classList.toggle("hidden", terms.length < 2);
+    if (terms.length < 2) return;
+    const missing = terms.filter((t) => !(state.full?.mails || []).some((m) => mailMatchesTerm(m, t)));
+    const text = document.getElementById("mailSearchInfoText");
+    text.textContent = `List of ${terms.length}: ${state.mails.length} email(s)${missing.length ? ` · ${missing.length} without mail` : ""}`;
+    text.title = missing.length ? `No loaded email for:\n${missing.join("\n")}` : "";
+    document.getElementById("btnSelectShownMails").disabled = !state.mails.length;
+  }
+
   function filterLocalMails(allMails) {
-    const q = (state.mailSearch || "").trim().toLowerCase();
+    const terms = searchTerms(state.mailSearch);
     return (allMails || []).filter((m) => {
       const matched = Boolean(m.match_preview && m.match_preview.matched);
       if (state.mailFilter === "unmatched" && matched) return false;
       if (state.mailFilter === "matched" && !matched) return false;
-      if (q) {
-        const blob = `${m.subject} ${m.sender_email} ${m.sender_name} ${m.body_preview}`.toLowerCase();
-        if (!blob.includes(q)) return false;
-      }
-      return true;
+      return !terms.length || terms.some((t) => mailMatchesTerm(m, t));
     });
   }
 
@@ -347,6 +372,8 @@
     if (meta) {
       badge.textContent = `${meta.total} emails (${meta.unmatched_count} unmatched)`;
     }
+
+    renderSearchInfo();
 
     const selBar = document.getElementById("mailSelectionBar");
     if (state.selectedMailIds.size > 0) {
@@ -3774,6 +3801,20 @@
         reloadMailsOnly();
       }, 180);
     });
+    // A one-line box drops line breaks, which would glue together a column copied from Excel
+    document.getElementById("mailSearch").addEventListener("paste", (e) => {
+      const text = e.clipboardData?.getData("text/plain") || "";
+      if (!/[\n\r\t]/.test(text.trim())) return;
+      e.preventDefault();
+      const inp = e.target;
+      const list = text.split(/[\n\r\t]+/).map((t) => t.trim()).filter(Boolean).join("; ");
+      inp.setRangeText(list, inp.selectionStart, inp.selectionEnd, "end");
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    document.getElementById("btnSelectShownMails").onclick = () => {
+      state.selectedMailIds = new Set(state.mails.map((m) => m.entry_id));
+      renderMails();
+    };
     document.getElementById("btnRefreshMails").onclick = () => loadAll(true, true);
     document.getElementById("btnResetSandbox").onclick = async () => {
       await api("/api/sandbox/reset", { method: "POST" });

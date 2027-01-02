@@ -61,7 +61,11 @@
           <div id="sourceFilePathBar" class="path-chip hidden" title="Click to copy source store file path"></div>
         </div>
         <div class="mail-controls">
-          <input id="mailSearch" type="search" placeholder="Search sender, subject..." />
+          <input id="mailSearch" type="search" placeholder="Search, or paste a list: a@x.com; @y.com; ..." title="Separate with ; or , or paste a column from Excel. Shows mail matching any entry." />
+          <div id="mailSearchInfo" class="selection-bar hidden">
+            <span id="mailSearchInfoText"></span>
+            <button id="btnSelectShownMails" class="btn-link">Select all</button>
+          </div>
           <div class="filter-group">
             <button class="chip-filter active" data-filter="all">All</button>
             <button class="chip-filter" data-filter="unmatched">Unmatched</button>
