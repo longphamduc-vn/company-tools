@@ -47,6 +47,16 @@ def register_outlook_rules_routes(app: FastAPI, ws: WorkspaceManager) -> None:
     def api_outlook_rules_run_now(req: RunRulesReq) -> dict[str, Any]:
         return _call(outlook_rules.run_rules_now, ws, req.rule_names, req.store, req.folder_path)
 
+    # Neither of these waits for Outlook
+    @app.get("/api/outlook-rules/progress")
+    def api_outlook_rules_progress() -> dict[str, Any]:
+        return {"progress": ws.get_connector().rules_progress}
+
+    @app.post("/api/outlook-rules/stop")
+    def api_outlook_rules_stop() -> dict[str, Any]:
+        ws.get_connector().rules_stop = True
+        return {"ok": True}
+
     @app.get("/api/outlook-rules/capabilities")
     def api_outlook_rules_capabilities() -> dict[str, Any]:
         return outlook_rules.get_capabilities()

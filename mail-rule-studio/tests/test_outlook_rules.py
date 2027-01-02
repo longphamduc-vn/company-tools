@@ -769,6 +769,28 @@ def test_run_now_uses_only_managed_rules(tmp_path: Path) -> None:
     assert outlook_rules.run_rules_now(ws, ["[MRS:gone]"])["errors"]
 
 
+def test_run_now_can_be_stopped_and_shows_progress(tmp_path: Path) -> None:
+    ws, ns = make_ws(tmp_path, AB)
+    apply(ws)
+    conn = ws.get_connector()
+    submit, seen = conn._worker.submit, []
+
+    def watch(fn: Any, timeout: float = 30.0) -> Any:
+        result = submit(fn, timeout)
+        if conn.rules_progress:
+            seen.append((conn.rules_progress["done"], conn.rules_progress["total"], ws.rules_running))
+            conn.rules_stop = True
+        return result
+
+    conn._worker.submit = watch
+    res = outlook_rules.run_rules_now(ws, [])
+    assert res["stopped"] and res["ok"] and res["executed"] == ["[MRS:A]"]
+    assert seen == [(0, 2, True)]
+    assert conn.rules_progress is None and not ws.rules_running
+    conn._worker.submit = submit
+    assert outlook_rules.run_rules_now(ws, [])["executed"] == ["[MRS:A]", "[MRS:B]"]  # the stop is not remembered
+
+
 def _undo(old_store_id: str, old_path: str) -> tuple[bool, Any, Namespace]:
     conn, ns = make_connector()
     moved: list[Any] = []

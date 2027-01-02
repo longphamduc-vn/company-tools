@@ -1141,3 +1141,70 @@ def test_mail_bodies_are_loaded_in_the_background(monkeypatch: pytest.MonkeyPatc
     loader.retry_failed()
     loader.want(mails[10:])
     assert loader._idle.wait(5) and loaded[7:] == ["10", "11"]
+
+
+def test_folders_are_created_in_one_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ComStore("New")
+    old = ComFolder("Team", store.root)
+    conn, _ = _com(store)
+    listed: list[str] = []
+    real_iter = ComFolders.__iter__
+    monkeypatch.setattr(ComFolders, "__iter__", lambda self: (listed.append(self.parent.Name), real_iter(self))[1])
+    paths = ["team/A", "Team/B", "Team/A/X", "Inbox", "Cost%2FTax"]
+    assert conn.ensure_folder_paths("New", paths) == paths
+    assert sorted(listed) == ["A", "New", "Team"]  # each folder's subfolders are read once
+    monkeypatch.undo()
+    assert [f.Name for f in store.root.Folders] == ["Team", "Inbox", "Cost/Tax"]
+    assert [f.Name for f in old.Folders] == ["A", "B"]
+    conn.ensure_folder_paths("New", paths)
+    assert len(store.root.Folders) == 3 and len(old.Folders) == 2
+
+
+def test_tree_stays_editable_while_import_creates_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, fake = _ws(tmp_path)
+    entered, gate = threading.Event(), threading.Event()
+    real = fake.ensure_folder_path
+
+    def ensure(*args: Any, **kw: Any) -> str:
+        entered.set()
+        assert gate.wait(5)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(fake, "ensure_folder_path", ensure)
+    job = threading.Thread(target=ws.apply_import, args=("schema_version: 1\ntree:\n  A: {}\n",))
+    job.start()
+    try:
+        assert entered.wait(5)
+        assert ws.lock.acquire(timeout=1)  # RLock: another thread holding it would time out here
+        ws.lock.release()
+        assert not ws._may_read.is_set()  # background reading waits
+    finally:
+        gate.set()
+        job.join(5)
+    assert ws._may_read.is_set()
+
+
+def test_import_is_kept_when_folders_cannot_be_created(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, fake = _ws(tmp_path)
+    monkeypatch.setattr(fake, "ensure_folder_path", lambda *a, **k: (_ for _ in ()).throw(TimeoutError("busy")))
+    res = ws.apply_import("schema_version: 1\ntree:\n  A: {}\n")
+    assert res["provision_error"] == "busy"
+    assert [n.name for n in ws.personal_doc.tree] == ["A"]
+
+
+def test_move_target_is_looked_up_again_after_a_failure() -> None:
+    store = ComStore("New")
+    conn, ns = _com(store)
+    ids = ("a", "b")
+    for eid in ids:
+        conn.move_mail(MailMessage(entry_id=eid), "New", "T", ActionConfig())
+    first = store.root.Folders[0]
+    assert [i.EntryID for i in first.items] == ["a", "b"]
+    store.root.Folders.clear()
+    good = ns.GetItemFromID
+    ns.GetItemFromID = lambda *_a: (_ for _ in ()).throw(RuntimeError("gone"))
+    with pytest.raises(RuntimeError):
+        conn.move_mail(MailMessage(entry_id="c"), "New", "T", ActionConfig())
+    ns.GetItemFromID = good
+    conn.move_mail(MailMessage(entry_id="d"), "New", "T", ActionConfig())
+    assert [i.EntryID for i in store.root.Folders[0].items] == ["d"]

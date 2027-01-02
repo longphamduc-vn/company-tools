@@ -34,7 +34,7 @@
     if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
-    const endWait = showWhenSlow();
+    const endWait = options.quiet ? () => {} : showWhenSlow(); // quiet: has its own progress display
     let resp;
     let data;
     try {
@@ -559,6 +559,7 @@
     if (!pr) return;
     bar.textContent = pr.finished
       ? `⚠ ${pr.error}`
+      : pr.paused ? "Reading is paused while Outlook creates folders, moves mail or runs rules."
       : pr.step === "details" ? "Opening mails to check rules on their content..."
       : pr.total === 1 ? "Reading mail from Outlook... You can keep working."
       : (pr.total ? `Reading folders: ${pr.done} of ${pr.total}. Newest mail so far is shown.` : "Looking up folders...");
@@ -2965,10 +2966,11 @@
     ol.phase = "applying";
     renderOutlookModal();
     try {
-      const res = await api("/api/outlook-rules/apply", {
+      const res = await withRulesProgress(api("/api/outlook-rules/apply", {
         method: "POST",
+        quiet: true,
         body: JSON.stringify({ token: ol.preview.token }),
-      });
+      }));
       ol.result = res;
       ol.phase = "result";
       const clean = res.ok !== false && !countOf(res.errors);
@@ -3054,7 +3056,7 @@
     const changes = ol.preview?.changes || [];
     let main = "";
     if (ol.phase === "previewing") main = `<div role="status">⏳ Comparing your rules with Outlook...</div>`;
-    else if (ol.phase === "applying") main = `<div role="status">⏳ Outlook is saving the rules. Do not edit rules in Outlook until this finishes.</div>`;
+    else if (ol.phase === "applying") main = `<div role="status">⏳ Outlook is saving the rules. Do not edit rules in Outlook until this finishes.<div id="outlookProgress" class="muted"></div></div>`;
     else if (ol.phase === "error") main = noteHtml("error", esc(ol.error), "alert");
     else if (ol.phase === "result") main = outlookResultHtml(ol.result);
     else if (ol.preview) main = outlookPreviewHtml(ol.preview);
@@ -3090,7 +3092,8 @@
 
     let inner = "";
     if (run.phase === "running") {
-      inner = `<div role="status">⏳ Outlook is running ${plural(run.ruleNames.length, "rule")} on <strong>${esc(run.source.label)}</strong>. This can take several minutes.</div>`;
+      inner = `<div role="status">⏳ Outlook is running ${plural(run.ruleNames.length, "rule")} on <strong>${esc(run.source.label)}</strong>. This can take several minutes, and Outlook itself may not respond meanwhile. You can close this window and keep working here.<div id="outlookProgress" class="muted"></div></div>
+        <div style="margin-top:6px;"><button type="button" id="btnRunNowStop" class="btn btn-sm btn-secondary" ${run.stopping ? "disabled" : ""}>${run.stopping ? "Stopping after this rule..." : "Stop after this rule"}</button></div>`;
     } else if (run.phase === "confirm") {
       inner = noteHtml("warning", `
         <strong>⚠ This cannot be undone in this app.</strong>
@@ -3147,6 +3150,34 @@
       document.getElementById("btnRunNow")?.focus();
     });
     bind("btnRunNowConfirm", runOutlookRulesNow);
+    bind("btnRunNowStop", async () => {
+      run.stopping = true;
+      renderRunNow();
+      try {
+        await api("/api/outlook-rules/stop", { method: "POST" });
+      } catch (err) {
+        run.stopping = false;
+        toast(`Could not stop: ${err.message}`, "error");
+        renderRunNow();
+      }
+    });
+  }
+
+  /** Shows which rule Outlook is working on while `promise` is pending. */
+  async function withRulesProgress(promise) {
+    const timer = setInterval(async () => {
+      const el = document.getElementById("outlookProgress");
+      if (!el) return;
+      try {
+        const { progress } = await api("/api/outlook-rules/progress");
+        if (progress) el.textContent = `Rule ${progress.done + 1} of ${progress.total}: ${progress.rule}`;
+      } catch { /* the request itself reports problems */ }
+    }, 1000);
+    try {
+      return await promise;
+    } finally {
+      clearInterval(timer);
+    }
   }
 
   async function runOutlookRulesNow() {
@@ -3155,10 +3186,11 @@
     ol.run = { phase: "running", ruleNames, source };
     renderRunNow();
     try {
-      const res = await api("/api/outlook-rules/run-now", {
+      const res = await withRulesProgress(api("/api/outlook-rules/run-now", {
         method: "POST",
+        quiet: true,
         body: JSON.stringify({ rule_names: ruleNames, store: source.store, folder_path: source.path }),
-      });
+      }));
       ol.run = { phase: "done", result: res };
       if (!isModalOpen("outlookRulesModal")) toast(res.message || "Outlook ran the rules.", countOf(res.errors) ? "warning" : "success");
     } catch (err) {

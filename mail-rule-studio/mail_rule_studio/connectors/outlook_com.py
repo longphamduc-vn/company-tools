@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
@@ -31,6 +32,8 @@ from .base import MailConnector, OperationPendingError
 from .outlook_rules import OutlookRulesMixin
 from .outlook_year_split import (
     INBOX_NAMES,
+    WALK_STEP_S,
+    FolderFinder,
     OutlookYearSplitMixin,
     _child_by_name,
     _resolve_folder,
@@ -46,6 +49,8 @@ class SameNameStoresError(ValueError):
 PR_DISPLAY_NAME = "http://schemas.microsoft.com/mapi/proptag/0x3001001F"
 OL_STORE_UNICODE = 2
 OL_MSG_UNICODE = 9
+# Short, so that a folder deleted in Outlook during a long move is noticed
+MOVE_TARGET_TTL_S = 5.0
 PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
 PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
 PR_SENDER_EMAIL_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F"
@@ -220,6 +225,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
         self._worker = _OutlookSTAWorker()
         self._mail_folder_ids: dict[tuple[str, str], str] = {}
         self._move_warning = ""
+        self._move_targets: dict[tuple[str, str], tuple[float, Any, str]] = {}
 
     def close(self) -> None:
         self._worker.stop()
@@ -926,6 +932,35 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
         return self._worker.submit(_run, timeout=20.0)
 
+    def ensure_folder_paths(self, store_name: str, folder_paths: list[str], root_subfolder: str = "") -> list[str]:
+        full = [normalize_folder_path(f"{root_subfolder}/{p}" if root_subfolder else p) for p in folder_paths]
+        todo = list(reversed(full))
+        finder: Optional[FolderFinder] = None
+
+        def _run(app: Any, ns: Any) -> bool:
+            nonlocal finder
+            if finder is None:
+                finder = FolderFinder(self._find_store(ns, store_name).GetRootFolder())
+            # Small steps: other requests get their turn in between
+            until = time.monotonic() + WALK_STEP_S
+            while todo and time.monotonic() < until:
+                finder.find_or_create(todo.pop())
+            return bool(todo)
+
+        while todo and self._worker.submit(_run, timeout=60.0):
+            pass
+        return full
+
+    def _move_target(self, ns: Any, store_name: str, full: str) -> tuple[Any, str]:
+        """Target folder and store id, remembered for a moment because mails of one folder are moved in a row."""
+        key = (store_name.casefold(), full.casefold())
+        known = self._move_targets.get(key)
+        if known is None or time.monotonic() - known[0] > MOVE_TARGET_TTL_S:
+            store = self._find_store(ns, store_name)
+            folder = self._find_folder(store.GetRootFolder(), full, create_missing=True)
+            known = self._move_targets[key] = (time.monotonic(), folder, str(store.StoreID))
+        return known[1], known[2]
+
     def move_mail(
         self,
         mail: MailMessage,
@@ -1001,24 +1036,27 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
         def _run(app: Any, ns: Any) -> tuple[str, str, str]:
             item = ns.GetItemFromID(mail.entry_id, mail.store_id) if mail.store_id else ns.GetItemFromID(mail.entry_id)
-            target_store = self._find_store(ns, target_store_name)
-            target_folder = self._find_folder(target_store.GetRootFolder(), full, create_missing=True)
+            target_folder, target_store_id = self._move_target(ns, target_store_name, full)
 
             if actions.copy_instead:
                 moved = _copy_without_draft(ns, item, target_folder)
                 _apply_post_actions_safely(moved)
-                return str(moved.EntryID), str(target_store.StoreID), full
+                return str(moved.EntryID), target_store_id, full
 
             if actions.move_to_folder:
                 # ALWAYS Move BEFORE modifying/saving so Outlook IMAP never re-saves source as [Draft]
                 moved = item.Move(target_folder)
                 _apply_post_actions_safely(moved)
-                return str(moved.EntryID), str(target_store.StoreID), full
+                return str(moved.EntryID), target_store_id, full
 
             _apply_post_actions(item)
             return str(item.EntryID), mail.store_id, mail.folder_path
 
-        return self._worker.submit(_run, timeout=30.0)
+        try:
+            return self._worker.submit(_run, timeout=30.0)
+        except Exception:
+            self._move_targets.clear()  # the folder may be gone, or Outlook was restarted
+            raise
 
     def pop_move_warning(self) -> str:
         warning, self._move_warning = self._move_warning, ""

@@ -79,6 +79,31 @@ def _child_by_name(folder: Any, part: str) -> Any:
     return None
 
 
+class FolderFinder:
+    """Finds or creates many folders of one store, reading the subfolders of each folder only once."""
+
+    def __init__(self, root: Any) -> None:
+        self._found: dict[str, Any] = {"": root}
+        self._children: dict[str, dict[str, Any]] = {}
+
+    def find_or_create(self, folder_path: str) -> Any:
+        key = ""
+        for part in (p for p in normalize_folder_path(folder_path).split("/") if p):
+            parent = self._found[key]
+            if key not in self._children:
+                by_name: dict[str, Any] = {}
+                for sub in parent.Folders:
+                    by_name.setdefault(escape_folder_name(str(sub.Name)).casefold(), sub)
+                self._children[key] = by_name
+            name = escape_folder_name(part).casefold()
+            folder = self._children[key].get(name)
+            if folder is None:
+                folder = self._children[key][name] = parent.Folders.Add(_unescape_folder_name(part))
+            key = f"{key}/{name}"
+            self._found[key] = folder
+        return self._found[key]
+
+
 def _resolve_folder(store: Any, folder_path: str, create_missing: bool = False) -> tuple[Any, str]:
     """Return the folder and its real path. "Inbox" also finds an inbox with a localised name."""
     current = store.GetRootFolder()

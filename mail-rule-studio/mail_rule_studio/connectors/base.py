@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from ..core.models import (
     ActionConfig,
@@ -78,6 +78,14 @@ class MailConnector(ABC):
     @abstractmethod
     def ensure_folder_path(self, store_name: str, folder_path: str, root_subfolder: str = "") -> str:
         """Ensure nested folder path exists inside target store; returns normalized path."""
+
+    def ensure_folder_paths(self, store_name: str, folder_paths: list[str], root_subfolder: str = "") -> list[str]:
+        """Create all missing folders; returns their full paths."""
+        return [self.ensure_folder_path(store_name, path, root_subfolder=root_subfolder) for path in folder_paths]
+
+    # Progress of a running apply or rule run, and the request to stop the run after the current rule
+    rules_progress: Optional[dict[str, Any]] = None
+    rules_stop: bool = False
 
     @abstractmethod
     def move_mail(

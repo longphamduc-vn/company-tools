@@ -18,7 +18,7 @@ from ..core.outlook_rules import (
     verify_rule,
 )
 from .base import OperationPendingError
-from .outlook_year_split import escape_folder_name
+from .outlook_year_split import FolderFinder, escape_folder_name
 
 DISPATCH_PROPERTYPUT = 4
 DISPATCH_PROPERTYPUTREF = 8
@@ -298,6 +298,8 @@ class OutlookRulesMixin:
     """Needs `_worker`, `_find_store`, `_find_folder` and `_open_folder` from the COM connector."""
 
     _worker: Any
+    rules_progress: Any = None
+    rules_stop: bool = False
 
     def read_managed_rules(self) -> list[dict[str, Any]]:
         return self._worker.submit(lambda app, ns: _read_managed(_get_rules(ns)), timeout=60.0)
@@ -317,17 +319,14 @@ class OutlookRulesMixin:
             folders: list[Any] = []
             try:
                 store = self._find_store(ns, target_store_name) if compiled else None  # type: ignore[attr-defined]
+                finder = FolderFinder(store.GetRootFolder()) if store is not None else None
                 for order, item in enumerate(compiled, start=1):
                     rule = desired_rule(
                         item, order, str(store.DisplayName), _store_path(store), root_subfolder
                     )
                     target = rule["actions"]["move_to"] or rule["actions"]["copy_to"]
                     wanted.append(rule)
-                    folders.append(
-                        self._find_folder(store.GetRootFolder(), target["path"], create_missing=True)  # type: ignore[attr-defined]
-                        if target
-                        else None
-                    )
+                    folders.append(finder.find_or_create(target["path"]) if target and finder else None)
             except Exception as exc:
                 return failed_apply([str(exc)], [])
 
@@ -343,6 +342,7 @@ class OutlookRulesMixin:
             created: list[Any] = [None] * len(wanted)
             # Backwards, because Rules.Create puts every new rule first
             for i in range(len(wanted) - 1, -1, -1):
+                self.rules_progress = {"done": len(wanted) - 1 - i, "total": len(wanted), "rule": wanted[i]["name"]}
                 try:
                     created[i] = _create_rule(rules, wanted[i], folders[i])
                 except Exception as exc:
@@ -386,7 +386,11 @@ class OutlookRulesMixin:
                 "rules": found,
             }
 
-        return self._worker.submit(_run, timeout=180.0)
+        self.rules_progress = None
+        try:
+            return self._worker.submit(_run, timeout=180.0)
+        finally:
+            self.rules_progress = None
 
     def run_managed_rules(self, rule_names: list[str], store_name: str, folder_path: str) -> dict[str, Any]:
         existing = self._worker.submit(
@@ -397,14 +401,22 @@ class OutlookRulesMixin:
         # Always in Outlook's own order, so the first matching rule wins
         todo = [name for name, enabled in existing if (name in rule_names if rule_names else enabled)]
         executed: list[str] = []
+        # Reading all rules again for each one takes longer than running it
+        loaded: dict[str, Any] = {}
 
-        for name in todo:
+        for number, name in enumerate(todo):
+            if self.rules_stop:
+                break
+            self.rules_progress = {"done": number, "total": len(todo), "rule": name}
+
             def _run(app: Any, ns: Any, name: str = name) -> None:
                 store = self._find_store(ns, store_name) if store_name else ns.DefaultStore  # type: ignore[attr-defined]
                 folder = self._open_folder(store, folder_path or "Inbox")  # type: ignore[attr-defined]
-                rules = _get_rules(ns)
-                position = _rule_names(rules).index(name) + 1
-                rules.Item(position).Execute(False, folder, False, OL_RULE_EXECUTE_ALL_MESSAGES)
+                if not loaded:
+                    rules = _get_rules(ns)
+                    loaded.update(rules=rules, names=_rule_names(rules))
+                position = loaded["names"].index(name) + 1
+                loaded["rules"].Item(position).Execute(False, folder, False, OL_RULE_EXECUTE_ALL_MESSAGES)
 
             try:
                 self._worker.submit(_run, timeout=300.0)
@@ -413,5 +425,7 @@ class OutlookRulesMixin:
                 errors.append(f"{name}: Outlook is still running this rule; the remaining rules were not started.")
                 break
             except Exception as exc:
+                loaded.clear()  # Outlook may have been restarted
                 errors.append(f"{name}: {exc}")
-        return {"executed": executed, "errors": errors}
+        stopped = self.rules_stop and len(executed) + len(errors) < len(todo)
+        return {"executed": executed, "errors": errors, "stopped": stopped}

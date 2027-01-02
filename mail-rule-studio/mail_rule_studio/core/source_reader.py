@@ -31,8 +31,10 @@ def folders_to_read(path: str, folders: list[str]) -> list[str]:
 
 class FolderReader:
     def __init__(
-        self, conn: MailConnector, store: str, path: str, limit: int, list_folders: Callable[[str], list[str]]
+        self, conn: MailConnector, store: str, path: str, limit: int, list_folders: Callable[[str], list[str]],
+        may_read: Optional[threading.Event] = None,
     ) -> None:
+        self._may_read = may_read
         self.key = (store.casefold(), path.casefold(), limit)
         self._conn, self._store, self._path, self._limit, self._list_folders = conn, store, path, limit, list_folders
         self._lock = threading.Lock()
@@ -80,6 +82,8 @@ class FolderReader:
             with self._lock:
                 self._total = len(todo)
             for start in range(0, len(todo), READ_FOLDERS_BATCH):
+                while self._may_read is not None and not self._may_read.wait(0.5) and not self._cancelled:
+                    pass  # the user's own work in Outlook goes first
                 if self._cancelled:
                     return
                 batch = todo[start : start + READ_FOLDERS_BATCH]
@@ -138,7 +142,10 @@ class SingleFolderReader(FolderReader):
 class DetailsLoader:
     """Opens mails in Outlook for rules on body, headers or attachments, a few at a time."""
 
-    def __init__(self, load: Callable[[list[MailMessage]], None]) -> None:
+    def __init__(
+        self, load: Callable[[list[MailMessage]], None], may_read: Optional[threading.Event] = None
+    ) -> None:
+        self._may_read = may_read
         self._load = load
         self._lock = threading.Lock()
         self._wanted: list[MailMessage] = []
@@ -167,6 +174,8 @@ class DetailsLoader:
 
     def _run(self) -> None:
         while True:
+            if self._may_read is not None:
+                self._may_read.wait()
             with self._lock:
                 batch, self._wanted = self._wanted[:DETAILS_BATCH], self._wanted[DETAILS_BATCH:]
                 if not batch:

@@ -527,7 +527,7 @@ def create_app(
                 strategy=req.strategy,
                 provision_folders=req.provision_folders,
             )
-            res["state"] = ws.get_full_state()
+            res["state"] = ws.get_edit_state()
             return res
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

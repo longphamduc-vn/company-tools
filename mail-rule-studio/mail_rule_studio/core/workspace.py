@@ -218,10 +218,16 @@ class WorkspaceManager:
         self._outlook_snapshot: Optional[dict[str, Any]] = None
         self._outlook_generation = 0
         self._reader_lock = threading.Lock()
+        # Cleared while folders are created or mail is moved, so background reading does not slow that down
+        self._may_read = threading.Event()
+        self._may_read.set()
+        self._outlook_jobs = 0
+        self._outlook_jobs_lock = threading.Lock()
+        self.rules_running = False
         self._reader: Optional[FolderReader] = None
         self._folder_lists: dict[str, list[str]] = {}
         self._folder_list_locks: dict[str, threading.Lock] = {}
-        self._details_loader = DetailsLoader(self._load_details)
+        self._details_loader = DetailsLoader(self._load_details, self._may_read)
         # (path, error) of the last automatic PST creation, so a blocked folder is not retried on every refresh
         self._auto_create_failure: Optional[tuple[str, str]] = None
 
@@ -235,6 +241,20 @@ class WorkspaceManager:
         self._outlook_snapshot = None
         self._outlook_generation += 1
         self._stop_reader()
+
+    @contextmanager
+    def outlook_first(self) -> Iterator[None]:
+        """Pause background reading while Outlook creates folders, moves mail or runs rules."""
+        with self._outlook_jobs_lock:
+            self._outlook_jobs += 1
+            self._may_read.clear()
+        try:
+            yield
+        finally:
+            with self._outlook_jobs_lock:
+                self._outlook_jobs -= 1
+                if not self._outlook_jobs:
+                    self._may_read.set()
 
     def _stop_reader(self) -> None:
         with self._reader_lock:
@@ -791,7 +811,7 @@ class WorkspaceManager:
                 if reader is not None:
                     reader.cancel()
                 reader = self._reader = FolderReader(
-                    self.get_connector(), store, path, limit, self.list_source_mail_folders
+                    self.get_connector(), store, path, limit, self.list_source_mail_folders, self._may_read
                 )
                 started = True
             else:
@@ -833,7 +853,7 @@ class WorkspaceManager:
         reader = self._reader
         progress = None
         if reader is not None and (is_multi_folder(self.active_source_folder()[1]) or not reader.finished.is_set()):
-            progress = reader.progress()
+            progress = {**reader.progress(), "paused": not self._may_read.is_set()}
         if self._details_loader.busy and (progress is None or progress["finished"]):
             return {"done": 0, "total": 0, "finished": False, "error": "", "step": "details"}
         return progress
@@ -873,7 +893,8 @@ class WorkspaceManager:
         return self.get_full_state(reuse_outlook=True)
 
     def get_full_state(self, force_refresh_mails: bool = False, reuse_outlook: bool = False) -> dict[str, Any]:
-        snap = self._outlook_snapshot if reuse_outlook else None
+        # While Outlook runs rules it answers nothing else; waiting for it would end in "not connected"
+        snap = self._outlook_snapshot if reuse_outlook or self.rules_running else None
         if snap is not None and snap["key"] != self._snapshot_key():
             snap = None
         conn = self.get_connector()
@@ -1347,7 +1368,6 @@ class WorkspaceManager:
         eff_doc, _ = self.effective_doc()
         return preview_import_yaml(eff_doc, yaml_text, mount_under=mount_under)
 
-    @_locked
     def apply_import(
         self,
         yaml_text: str,
@@ -1355,19 +1375,21 @@ class WorkspaceManager:
         strategy: str = "merge",
         provision_folders: bool = True,
     ) -> dict[str, Any]:
-        updated, diff = apply_import_yaml(
-            self.personal_doc,
-            yaml_text,
-            mount_under=mount_under,
-            strategy=strategy,
-        )
-        self.save_personal_doc(updated)
+        with self.lock:
+            updated, diff = apply_import_yaml(
+                self.personal_doc,
+                yaml_text,
+                mount_under=mount_under,
+                strategy=strategy,
+            )
+            self.save_personal_doc(updated)
+        # Without the lock: the tree stays editable while Outlook creates the folders
         provisioned: list[str] = []
         provision_error = None
         if provision_folders:
             try:
                 provisioned = self.provision_active_store_folders()
-            except MissingStoreFileError as exc:
+            except Exception as exc:
                 # The rules are already saved, so this must not look like a failed import
                 provision_error = str(exc)
         return {
@@ -1448,39 +1470,40 @@ class WorkspaceManager:
 
         root_sub = self.active_root_subfolder() if root_subfolder is None else root_subfolder
         stopped = False
-        for job in jobs:
-            if should_stop is not None and should_stop():
-                stopped = True
-                break
-            where = f"'{job.mail.subject}' -> '{job.target_folder_path}'"
-            try:
-                result = conn.move_mail(
-                    mail=job.mail,
-                    target_store_name=job.target_store or summary.active_store,
-                    target_folder_path=job.target_folder_path,
-                    actions=job.actions,
-                    root_subfolder=root_sub,
-                )
-            except OperationPendingError as exc:
-                # Outlook is stuck on this mail: stop here, but still log the move if it completes later
-                exc.future.add_done_callback(functools.partial(_record_late, job))
-                errors.append(f"{where}: {exc} Run stopped.")
-                break
-            except Exception as exc:
-                errors.append(f"{where}: {exc}")
+        with self.outlook_first():
+            for job in jobs:
+                if should_stop is not None and should_stop():
+                    stopped = True
+                    break
+                where = f"'{job.mail.subject}' -> '{job.target_folder_path}'"
+                try:
+                    result = conn.move_mail(
+                        mail=job.mail,
+                        target_store_name=job.target_store or summary.active_store,
+                        target_folder_path=job.target_folder_path,
+                        actions=job.actions,
+                        root_subfolder=root_sub,
+                    )
+                except OperationPendingError as exc:
+                    # Outlook is stuck on this mail: stop here, but still log the move if it completes later
+                    exc.future.add_done_callback(functools.partial(_record_late, job))
+                    errors.append(f"{where}: {exc} Run stopped.")
+                    break
+                except Exception as exc:
+                    errors.append(f"{where}: {exc}")
+                    if on_progress is not None:
+                        on_progress(job, False)
+                    continue
+                rec = _record(job, result)
+                audit.add_record(rec)
+                summary.records.append(rec)
+                warning = conn.pop_move_warning()
+                if warning:
+                    errors.append(f"{where}: {warning}")
+                if rec.operation == "move":
+                    self._dropped_mail_cache.pop(job.mail.entry_id, None)
                 if on_progress is not None:
-                    on_progress(job, False)
-                continue
-            rec = _record(job, result)
-            audit.add_record(rec)
-            summary.records.append(rec)
-            warning = conn.pop_move_warning()
-            if warning:
-                errors.append(f"{where}: {warning}")
-            if rec.operation == "move":
-                self._dropped_mail_cache.pop(job.mail.entry_id, None)
-            if on_progress is not None:
-                on_progress(job, True)
+                    on_progress(job, True)
 
         summary.total_moved = len(summary.records)
         summary.total_errors = len(errors)
@@ -1491,7 +1514,7 @@ class WorkspaceManager:
         return summary
 
     def undo_run(self, run_id: str) -> dict[str, Any]:
-        with self._exclusive_run():
+        with self._exclusive_run(), self.outlook_first():
             run = self.audit.get_run(run_id)
             if run is None:
                 raise ValueError(f"Không tìm thấy lịch sử chạy '{run_id}'.")
@@ -1551,13 +1574,9 @@ class WorkspaceManager:
         conn = self.get_connector()
         target_store = store_name or self.active_store_name()
         root_sub = self.active_root_subfolder()
-        created: list[str] = []
-        for fpath, node, _, _ in iter_tree(eff_doc.tree):
-            if not node.enabled:
-                continue
-            resolved = conn.ensure_folder_path(target_store, node.remapped_folder or fpath, root_subfolder=root_sub)
-            created.append(resolved)
-        return created
+        paths = [node.remapped_folder or fpath for fpath, node, _, _ in iter_tree(eff_doc.tree) if node.enabled]
+        with self.outlook_first():
+            return conn.ensure_folder_paths(target_store, paths, root_subfolder=root_sub)
 
     @_locked
     def rotate_store(

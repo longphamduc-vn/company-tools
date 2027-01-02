@@ -556,7 +556,10 @@ def apply_rules(ws: "WorkspaceManager", token: str) -> dict[str, Any]:
                 _save_snapshot(ctx, outcome["rules"])
 
         try:
-            outcome = ctx.conn.apply_managed_rules(ctx.plan["compiled_rules"], ctx.target_name, ctx.root_subfolder)
+            with ws.outlook_first():
+                outcome = ctx.conn.apply_managed_rules(
+                    ctx.plan["compiled_rules"], ctx.target_name, ctx.root_subfolder
+                )
         except OperationPendingError as exc:
             exc.future.add_done_callback(lambda fut: None if fut.exception() else finish(fut.result()))
             message = "Outlook is still saving the rules. Refresh the status in a moment."
@@ -584,7 +587,9 @@ def run_rules_now(
     if any(not name.startswith(MRS_PREFIX) for name in rule_names):
         raise ValueError("Only rules created by this app can be run here.")
     conn = ws.get_connector()
-    with ws._exclusive_run():
+    with ws._exclusive_run(), ws.outlook_first():
+        conn.rules_stop = False
+        ws.rules_running = True
         try:
             outcome = conn.run_managed_rules(rule_names, store, folder_path)
         except RulesNotSupportedError as exc:
@@ -592,15 +597,20 @@ def run_rules_now(
         except NotImplementedError:
             outcome = {"executed": [], "errors": ["This mail connector does not support Outlook rules."]}
         finally:
+            ws.rules_running = False
+            conn.rules_progress = None
             ws.invalidate_inbox_cache()
     executed, errors = outcome["executed"], outcome["errors"]
-    if errors:
+    stopped = bool(outcome.get("stopped"))
+    if stopped and not errors:
+        message = f"Stopped after {len(executed)} rule(s). Mail they filed stays there; this cannot be undone here."
+    elif errors:
         message = f"Ran {len(executed)} rule(s), {len(errors)} problem(s): {errors[0]}"
     elif executed:
         message = f"Outlook ran {len(executed)} rule(s). This cannot be undone here."
     else:
         message = "There are no applied rules to run."
-    return {"ok": not errors, "executed": executed, "errors": errors, "message": message}
+    return {"ok": not errors, "executed": executed, "errors": errors, "stopped": stopped, "message": message}
 
 
 def get_capabilities() -> dict[str, Any]:
