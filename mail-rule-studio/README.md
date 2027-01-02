@@ -36,7 +36,11 @@
    - Sau khi quét, app tự chọn PST có năm trong tên cho từng năm, hoặc đề xuất file mới. Năm trùng với tên file nguồn được giữ nguyên. Bạn vẫn đổi được từng năm.
    - Chỉ tạo file PST mới khi bạn xác nhận chuyển hoặc bấm tạo; việc này không làm đổi PST đang dùng.
    - **Mail chuyển vào PST sẽ rời máy chủ** và chỉ còn trên máy này. Hãy sao lưu các file PST.
-6. **Chế độ Sandbox Offline**: thử các tính năng mà không cần Outlook.
+6. **Dọn dẹp (Clean Up)**:
+   - Xem số mail, dung lượng, mail cũ nhất và mới nhất của từng thư mục trong một file PST hoặc hộp thư.
+   - Xóa thư mục rỗng trong các PST lưu trữ, chỉ khi bạn chọn và xác nhận. Mỗi thư mục được kiểm tra lại ngay trước khi xóa. Không xóa mail.
+   - Hộp thư, PST đang nhận mail, thư mục mặc định của Outlook và thư mục có trong cây rule chỉ được xem.
+7. **Chế độ Sandbox Offline**: thử các tính năng mà không cần Outlook.
 
 ## Cách cài đặt & khởi chạy
 

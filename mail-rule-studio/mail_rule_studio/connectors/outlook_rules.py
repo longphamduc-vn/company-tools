@@ -302,7 +302,7 @@ class OutlookRulesMixin:
     rules_stop: bool = False
 
     def read_managed_rules(self) -> list[dict[str, Any]]:
-        return self._worker.submit(lambda app, ns: _read_managed(_get_rules(ns)), timeout=60.0)
+        return self._worker.submit(lambda app, ns: _read_managed(_get_rules(ns)), timeout=self._status_timeout(60.0))
 
     def backup_managed_rules(self) -> list[dict[str, Any]]:
         return self.read_managed_rules()

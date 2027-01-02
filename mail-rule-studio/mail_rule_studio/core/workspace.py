@@ -226,6 +226,7 @@ class WorkspaceManager:
         self._outlook_jobs_lock = threading.Lock()
         self.rules_running = False
         self._reader: Optional[FolderReader] = None
+        self._loading = 0  # full loads that are waiting for Outlook right now
         # Mails last read per source, listed while the source is read again so that the list never goes blank
         self._seen_mails: dict[tuple[Any, ...], list[MailMessage]] = {}
         # Kept when the snapshot is dropped, for the time Outlook is too busy to answer
@@ -246,6 +247,9 @@ class WorkspaceManager:
         self._outlook_snapshot = None
         self._outlook_generation += 1
         self._stop_reader()
+
+    def forget_folder_lists(self) -> None:
+        self._folder_lists.clear()
 
     @contextmanager
     def outlook_first(self) -> Iterator[None]:
@@ -914,7 +918,22 @@ class WorkspaceManager:
 
     def get_edit_state(self) -> dict[str, Any]:
         """Full state after a YAML-only edit: reuses what was last read from Outlook, so the UI never waits for it."""
-        return self.get_full_state(reuse_outlook=True)
+        if self._loading and self._outlook_snapshot is None:
+            return self.get_local_state()  # Outlook is being read for the first time
+        return self._build_state(reuse_outlook=True)
+
+    def get_local_state(self) -> dict[str, Any]:
+        """The rule tree at once, to show while Outlook is still being reached."""
+        return self._build_state(reuse_outlook=True, local_only=True)
+
+    def get_full_state(self, force_refresh_mails: bool = False, reuse_outlook: bool = False) -> dict[str, Any]:
+        with self._outlook_jobs_lock:
+            self._loading += 1
+        try:
+            return self._build_state(force_refresh_mails, reuse_outlook)
+        finally:
+            with self._outlook_jobs_lock:
+                self._loading -= 1
 
     def _last_known_state(self) -> Optional[dict[str, Any]]:
         """State for a busy Outlook: what was read last, instead of an empty list and "not connected"."""
@@ -926,13 +945,20 @@ class WorkspaceManager:
         state["warnings"].insert(0, "Outlook is busy, so this shows what was read last. Press ↻ again in a moment.")
         return state
 
-    def get_full_state(self, force_refresh_mails: bool = False, reuse_outlook: bool = False) -> dict[str, Any]:
+    def _build_state(
+        self, force_refresh_mails: bool = False, reuse_outlook: bool = False, local_only: bool = False
+    ) -> dict[str, Any]:
         # While Outlook runs rules it answers nothing else; waiting for it would end in "not connected"
         snap = self._outlook_snapshot if reuse_outlook or self.rules_running else None
         if snap is not None and snap["key"] != self._snapshot_key():
             snap = None
         conn = self.get_connector()
-        status = snap["status"] if snap else conn.get_status()
+        if snap:
+            status = snap["status"]
+        elif local_only and self._active_mode == "real":
+            status = {"connector": "outlook_com", "connected": False, "connecting": True}
+        else:
+            status = conn.get_status()
         if status.get("busy") and (state := self._last_known_state()):
             return state
         eff_doc, warnings = self.effective_doc()
@@ -963,6 +989,8 @@ class WorkspaceManager:
                             raw_stores = conn.list_stores()
                     except MissingStoreFileError:
                         pass  # covered by the "not open in Outlook" warning below
+                    except TimeoutError:
+                        raise  # the calls below would wait behind the one that is stuck
                     except Exception as exc:
                         warnings.append(f"Could not attach the active PST: {exc}")
                 source_folders = conn.list_source_folders()
@@ -977,11 +1005,15 @@ class WorkspaceManager:
                         if done:
                             warnings.append(done)
                             raw_stores = conn.list_stores()
+                    except TimeoutError:
+                        raise
                     except Exception as exc:
                         warnings.append(str(exc))
                     try:
                         if self._name_target_pst(raw_stores):
                             raw_stores = conn.list_stores()
+                    except TimeoutError:
+                        raise
                     except Exception:
                         pass  # only the shown name; everything works under the default one
                 limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
@@ -1014,6 +1046,8 @@ class WorkspaceManager:
             except Exception as exc:
                 if isinstance(exc, TimeoutError) and (state := self._last_known_state()):
                     return state
+                if isinstance(exc, TimeoutError) and not raw_stores:
+                    status = {**status, "connected": False, "busy": True, "error": str(exc)}
                 warnings.append(f"Connector read warning: {exc}")
 
         cfg = self.storage_config

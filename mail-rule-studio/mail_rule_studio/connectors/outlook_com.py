@@ -47,6 +47,11 @@ OL_FOLDER_INBOX = 6
 class SameNameStoresError(ValueError):
     """Several open data files have the requested name, so only a file path can tell them apart."""
 PR_DISPLAY_NAME = "http://schemas.microsoft.com/mapi/proptag/0x3001001F"
+# Outlook did not start, usually because only one of the two programs runs as administrator
+CO_E_SERVER_EXEC_FAILURE = -2146959355
+CO_E_CLASSSTRING = -2147221005
+# A call that takes longer than this is probably stuck, so asking for the status does not wait behind it
+STUCK_CALL_S = 10.0
 OL_STORE_UNICODE = 2
 OL_MSG_UNICODE = 9
 # Short, so that a folder deleted in Outlook during a long move is noticed
@@ -131,6 +136,12 @@ class _OutlookSTAWorker:
         self._queue: queue.Queue[tuple[Optional[Callable[[Any, Any], Any]], Optional[Future[Any]]]] = queue.Queue()
         self._thread = threading.Thread(target=self._loop, name="OutlookCOM-STA", daemon=True)
         self._started = False
+        self._call_started = 0.0  # when the call Outlook is working on now was sent; 0 when idle
+
+    def busy_seconds(self) -> float:
+        """How long Outlook has been working on its current call."""
+        started = self._call_started
+        return time.monotonic() - started if started else 0.0
 
     def start(self) -> None:
         if not self._started:
@@ -188,6 +199,7 @@ class _OutlookSTAWorker:
                     break
                 if fut is not None and not fut.set_running_or_notify_cancel():
                     continue
+                self._call_started = time.monotonic()
                 try:
                     if app is None or ns is None:
                         app = win32com.client.Dispatch("Outlook.Application")
@@ -201,8 +213,29 @@ class _OutlookSTAWorker:
                     ns = None
                     if fut is not None:
                         fut.set_exception(exc)
+                finally:
+                    self._call_started = 0.0
         finally:
             pythoncom.CoUninitialize()
+
+
+def _connection_problem(exc: Exception, busy_seconds: float) -> str:
+    """What the user can do about an Outlook that does not answer."""
+    if isinstance(exc, TimeoutError):
+        return (
+            f"Outlook has not answered for {max(1, round(busy_seconds))} seconds. Look for an open message, password "
+            "or profile window in Outlook and close it. If there is none, it may still be reading a large file: wait "
+            "a moment, or close Outlook and open it again"
+        )
+    code = exc.args[0] if exc.args else None
+    if code == CO_E_SERVER_EXEC_FAILURE:
+        return (
+            "Outlook could not be started from this app. Open Outlook yourself, and start both Outlook and this app "
+            "without 'Run as administrator'"
+        )
+    if code == CO_E_CLASSSTRING:
+        return "Classic Outlook is not installed, or not registered. The new Outlook cannot be used by this app"
+    return str(exc)
 
 
 def _set_store_name(store: Any, display_name: str) -> None:
@@ -229,6 +262,9 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
     def close(self) -> None:
         self._worker.stop()
+
+    def _status_timeout(self, normal: float) -> float:
+        return 0.5 if self._worker.busy_seconds() > STUCK_CALL_S else normal
 
     def get_status(self) -> dict[str, Any]:
         if sys.platform != "win32":
@@ -263,13 +299,13 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                     "primary_smtp": primary_smtp,
                 }
 
-            return self._worker.submit(_probe, timeout=15.0)
+            return self._worker.submit(_probe, timeout=self._status_timeout(15.0))
         except Exception as exc:
             return {
                 "connector": "outlook_com",
                 "connected": False,
                 "mode_label": "Outlook Classic (Disconnected)",
-                "error": str(exc),
+                "error": _connection_problem(exc, self._worker.busy_seconds()),
                 "busy": isinstance(exc, TimeoutError),
             }
 

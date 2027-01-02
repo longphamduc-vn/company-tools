@@ -215,6 +215,21 @@ class MailHeader:
     archive_path: str = ""
 
 
+@dataclass
+class FolderStat:
+    """A folder and what is directly in it, subfolders not included."""
+
+    path: str
+    entry_id: str = ""
+    # Why the folder must stay, "" when it is an ordinary mail folder
+    protected: str = ""
+    items: int = 0
+    size_bytes: int = 0
+    oldest: str = ""
+    newest: str = ""
+    error: str = ""
+
+
 class MailAttachmentInfo(BaseModel):
     name: str
     size_bytes: int = 0

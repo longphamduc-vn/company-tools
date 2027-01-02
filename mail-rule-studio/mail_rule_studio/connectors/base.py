@@ -5,10 +5,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..core.models import (
     ActionConfig,
+    FolderStat,
     MailDetail,
     MailHeader,
     MailMessage,
@@ -164,6 +165,20 @@ class MailConnector(ABC):
 
     def rename_store(self, file_path: str, display_name: str) -> str:
         """Change the name Outlook shows for an open PST; returns the name it has afterwards."""
+        raise NotImplementedError
+
+    # --- Folder sizes and empty folders --------------------------------------
+
+    def list_all_folders(self, store_name: str) -> list[FolderStat]:
+        """Every folder of the store, parents first, not measured yet. Search folders are left out."""
+        raise NotImplementedError
+
+    def measure_folder(self, store_name: str, folder: FolderStat, should_stop: Callable[[], bool]) -> None:
+        """Fill in the number, size and dates of all items directly in the folder, of any type."""
+        raise NotImplementedError
+
+    def remove_empty_folder(self, store_name: str, folder: FolderStat) -> None:
+        """Delete the folder, or raise when it holds anything or is not the folder that was listed."""
         raise NotImplementedError
 
     # --- Managed Outlook rules ---------------------------------------------

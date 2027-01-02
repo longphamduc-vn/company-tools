@@ -38,6 +38,7 @@
         Apply to Outlook <span id="applyOutlookBadge" class="btn-count hidden"></span>
       </button>
       <button id="btnSplitByYear" class="btn btn-secondary" title="Move old mail into one PST per year, based on the date it was sent">📅 Split by Year</button>
+      <button id="btnCleanup" class="btn btn-secondary" title="See which folders are large, and remove empty ones">🧹 Clean Up</button>
       <button id="btnDryRun" class="btn btn-secondary" title="See which Inbox emails match your rules. Nothing is moved.">🧪 Match Preview</button>
       <button id="btnOpenStoreModal" class="btn btn-secondary">🔄 Stores &amp; Rescue</button>
       <button id="btnOpenYamlModal" class="btn btn-secondary">⇄ YAML &amp; Share</button>
@@ -356,6 +357,20 @@
       </div>
       <div id="yearSplitBody" class="modal-body stack"></div>
       <div id="yearSplitFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <div id="cleanupModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="cleanupTitle" tabindex="-1">
+      <div class="modal-header">
+        <div>
+          <h3 id="cleanupTitle">Clean Up</h3>
+          <div class="modal-sub">See how much each folder holds and remove empty folders. Mail is never deleted here.</div>
+        </div>
+        <button class="modal-close" data-close="cleanupModal" aria-label="Close">×</button>
+      </div>
+      <div id="cleanupBody" class="modal-body stack"></div>
+      <div id="cleanupFooter" class="modal-footer"></div>
     </div>
   </div>
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
@@ -251,6 +252,61 @@ def test_worker_cancels_queued_calls_and_reports_running_ones(monkeypatch: pytes
     with pytest.raises(OperationPendingError):
         worker.submit(lambda a, n: None, timeout=0.3)
     thread.join()
+
+
+def _stuck_outlook(monkeypatch: pytest.MonkeyPatch, busy: float) -> OutlookCOMConnector:
+    """Outlook works on a call that does not return, for `busy` seconds already."""
+    conn = OutlookCOMConnector()
+    monkeypatch.setattr(conn._worker, "start", lambda: None)
+    conn._worker._call_started = time.monotonic() - busy
+    return conn
+
+
+def test_stuck_outlook_is_reported_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mail_rule_studio.connectors.outlook_com.sys.platform", "win32")
+    conn = _stuck_outlook(monkeypatch, 40)
+    started = time.monotonic()
+    status = conn.get_status()
+    with pytest.raises(TimeoutError):
+        conn.read_managed_rules()
+    assert time.monotonic() - started < 3
+    assert status["busy"] and not status["connected"] and "password" in status["error"]
+
+
+def test_tree_is_shown_and_edited_while_outlook_does_not_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = WorkspaceManager(tmp_path / "data", mode="real")
+    release, asked = threading.Event(), []
+
+    class Stuck(OutlookCOMConnector):
+        def get_status(self) -> dict[str, Any]:
+            return {"connector": "outlook_com", "connected": True}
+
+        def list_stores(self) -> Any:
+            asked.append("stores")
+            release.wait(10)
+            raise TimeoutError("Outlook is busy")
+
+        def list_source_folders(self) -> Any:
+            asked.append("sources")
+            return []
+
+    ws._outlook = Stuck()
+    result: list[dict[str, Any]] = []
+    loading = threading.Thread(target=lambda: result.append(ws.get_full_state()))
+    loading.start()
+    while not asked:
+        time.sleep(0.005)
+    started = time.monotonic()
+    assert ws.get_local_state()["status"]["connecting"]
+    ws.create_folder_node("", "Team")
+    state = ws.get_edit_state()
+    assert time.monotonic() - started < 2
+    assert [n["name"] for n in state["effective_doc"]["tree"]] == ["Team"] and state["status"]["connecting"]
+    release.set()
+    loading.join()
+    # It says so, and does not ask for more behind the call that is stuck
+    assert not result[0]["status"]["connected"] and result[0]["status"]["error"] == "Outlook is busy"
+    assert asked == ["stores"]
 
 
 def test_failed_post_action_does_not_lose_the_move() -> None:

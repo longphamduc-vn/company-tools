@@ -5,10 +5,11 @@ from __future__ import annotations
 import copy
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 from ..core.models import (
     ActionConfig,
+    FolderStat,
     MailAttachmentInfo,
     MailDetail,
     MailHeader,
@@ -474,6 +475,27 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
 
     def list_mail_folders(self, store_name: str) -> list[str]:
         return [p for p in self.list_store_folder_tree(store_name, max_depth=99) if p != "Drafts"]
+
+    def list_all_folders(self, store_name: str) -> list[FolderStat]:
+        return [
+            FolderStat(path=p, protected="Outlook needs this folder." if p.casefold() in ("inbox", "drafts") else "")
+            for p in self.list_store_folder_tree(store_name, max_depth=99)
+        ]
+
+    def measure_folder(self, store_name: str, folder: FolderStat, should_stop: Callable[[], bool]) -> None:
+        headers, _ = self.iter_folder_headers(store_name, folder.path, 0, 1_000_000)
+        dates = sorted(h.received_at for h in headers if h.received_at)
+        folder.items, folder.size_bytes = len(headers), sum(h.size_bytes for h in headers)
+        folder.oldest, folder.newest = (dates[0], dates[-1]) if dates else ("", "")
+
+    def remove_empty_folder(self, store_name: str, folder: FolderStat) -> None:
+        name = next(n for n in self._store_folders if n.lower() == store_name.strip().lower())
+        inside = f"{folder.path}/".casefold()
+        if any(p.casefold().startswith(inside) for p in self._store_folders[name]):
+            raise ValueError("The folder has subfolders.")
+        if self.iter_folder_headers(store_name, folder.path, 0, 1)[0]:
+            raise ValueError("The folder is no longer empty.")
+        self._store_folders[name].discard(folder.path)
 
     def iter_folder_headers(
         self, store_name: str, folder_path: str, start: int, count: int

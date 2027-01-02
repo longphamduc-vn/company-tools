@@ -21,6 +21,7 @@ from ..core.models import (
 )
 from ..core.workspace import WorkspaceManager
 from .outlook_rules_routes import register_outlook_rules_routes
+from .cleanup_routes import register_cleanup_routes
 from .year_split_routes import register_year_split_routes
 
 
@@ -209,8 +210,13 @@ def create_app(
     # -------------------------------------------------------------------
 
     @app.get("/api/state")
-    def get_state(refresh: bool = False, reuse: bool = False) -> dict[str, Any]:
-        """`reuse` keeps what was last read from Outlook; used to follow a source that is still being read."""
+    def get_state(refresh: bool = False, reuse: bool = False, local: bool = False) -> dict[str, Any]:
+        """`reuse` keeps what was last read from Outlook; used to follow a source that is still being read.
+
+        `local` answers at once, without waiting for Outlook.
+        """
+        if local:
+            return ws.get_local_state()
         if reuse:
             return ws.get_edit_state()
         return ws.get_full_state(force_refresh_mails=refresh)
@@ -669,6 +675,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     register_year_split_routes(app, ws)
+    register_cleanup_routes(app, ws)
     register_outlook_rules_routes(app, ws)
 
     # -------------------------------------------------------------------

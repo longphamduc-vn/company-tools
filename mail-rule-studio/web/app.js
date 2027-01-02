@@ -255,6 +255,7 @@
     renderInspector();
     renderDryRunTab();
     renderHistoryTab();
+    if (fullState.status.connecting) return;
     loadOutlookStatus();
     followSource();
   }
@@ -619,12 +620,19 @@
     const { status, stores_info } = state.full;
     const dot = document.getElementById("connectorDot");
     const lbl = document.getElementById("connectorLabel");
-    dot.className = "dot" + (status.connected ? (status.connector === "sandbox" ? " warn" : "") : " err");
+    dot.className = "dot" + (status.connected ? (status.connector === "sandbox" ? " warn" : "") : (status.connecting ? " warn" : " err"));
     lbl.textContent = status.connector === "sandbox"
       ? "Sandbox Demo (Sample Data)"
-      : (status.connected ? "Outlook Classic (Real Data)" : "Outlook Classic (Not Connected)");
+      : (status.connected ? "Outlook Classic (Real Data)" : (status.connecting ? "Connecting to Outlook..." : "Outlook Classic (Not Connected)"));
 
     document.getElementById("btnResetSandbox").classList.toggle("hidden", status.connector !== "sandbox");
+    // These need the list of data files, which is not known yet
+    if (status.connecting || state.waitingForOutlook) {
+      for (const id of ["btnGrabSelected", "btnApplyOutlook", "btnSplitByYear", "btnCleanup", "btnDryRun", "btnOpenStoreModal", "btnOpenSettingsModal", "btnStorePill"]) {
+        document.getElementById(id).disabled = Boolean(status.connecting);
+      }
+      state.waitingForOutlook = Boolean(status.connecting);
+    }
 
     const fp = state.full.file_paths || {};
     const activeStore = (stores_info.stores || []).find((s) => s.is_active)
@@ -681,7 +689,7 @@
     const banner = document.getElementById("warningBanner");
     const { status, stores_info } = state.full;
 
-    if (status.connector === "outlook_com" && !status.connected) {
+    if (status.connector === "outlook_com" && !status.connected && !status.connecting) {
       banner.classList.remove("hidden");
       banner.innerHTML = `
         <span>⚠ Outlook Classic is not connected (${esc(status.error || "please open Outlook Classic first")}). Your real <code>data/</code> stays clean and untouched.</span>
@@ -748,6 +756,10 @@
     }
 
     if (!state.mails.length) {
+      if (state.full?.status.connecting) {
+        list.innerHTML = `<div class="empty-state"><div class="empty-icon">📂</div><p>Connecting to Outlook...</p><p class="muted" style="font-size:12px;">You can already edit the folder tree.</p></div>`;
+        return;
+      }
       if (state.full && state.full.status.connector === "outlook_com" && !state.full.status.connected) {
         list.innerHTML = `
           <div class="empty-state">
@@ -893,7 +905,7 @@
         state.selectedFolderPath = res.folder_path || parentPath;
         // Keep inline add open under the same parent for rapid-fire folder creation!
         state.addingSubfolderUnder = parentPath;
-        await loadAll(true);
+        showEdit(res);
         toast(`Created folder '${res.folder_path || val}'`, "success");
       } catch (err) {
         toast(err.message, "error");
@@ -2362,7 +2374,7 @@
           }),
         });
         closeModal("yamlModal");
-        await loadAll(true);
+        showEdit(res);
         toast(`Imported +${res.diff.new_rules_count} rule(s) and provisioned ${res.provisioned_folders.length} folder(s).`, "success");
         if (res.provision_error) toast(`The rules are saved, but folders were not created in the PST: ${res.provision_error}`, "warning");
       } catch (err) {
@@ -2463,11 +2475,10 @@
     };
     document.getElementById("btnSaveRawYaml").onclick = async () => {
       try {
-        await api("/api/yaml", {
+        showEdit(await api("/api/yaml", {
           method: "PUT",
           body: JSON.stringify({ yaml_text: document.getElementById("txtRawYamlEditor").value }),
-        });
-        await loadAll(true);
+        }));
         toast("YAML saved successfully.", "success");
       } catch (err) {
         toast(err.message, "error");
@@ -3827,6 +3838,280 @@
   }
 
   // -------------------------------------------------------------------------
+  // Clean Up: folder sizes, then removal of empty folders
+  // -------------------------------------------------------------------------
+  const newCleanup = () => ({
+    phase: "setup", // setup | job | result | confirm | done
+    store: "", job: null, scanJobId: "", usage: null, open: new Set(), chosen: new Set(),
+    sort: "size", removed: null, removeJobId: "", error: "", busy: false,
+  });
+  state.cleanup = newCleanup();
+
+  function openCleanupModal() {
+    if (!state.full) return;
+    const cl = state.cleanup;
+    const stores = state.full.stores_info.stores || [];
+    if (!stores.some((s) => yearStoreId(s) === cl.store)) {
+      const source = currentSource().store.toLowerCase();
+      const first = stores.find((s) => [s.name, s.file_path].some((v) => v && v.toLowerCase() === source)) || stores[0];
+      cl.store = first ? yearStoreId(first) : "";
+    }
+    openModal("cleanupModal");
+    renderCleanup();
+  }
+
+  /** Rows by parent path. A branch that is empty as a whole is chosen at its top folder. */
+  function cleanupTree() {
+    const kids = new Map();
+    const byPath = new Map(state.cleanup.usage.folders.map((f) => [f.path, f]));
+    for (const f of byPath.values()) {
+      const cut = f.path.lastIndexOf("/");
+      const up = cut < 0 ? "" : f.path.slice(0, cut);
+      if (!kids.has(up)) kids.set(up, []);
+      kids.get(up).push(f);
+      f.top = f.empty && !byPath.get(up)?.empty;
+    }
+    const order = state.cleanup.sort === "name"
+      ? (a, b) => naturalOrder.compare(a.path, b.path)
+      : (a, b) => b.total_bytes - a.total_bytes || b.total_items - a.total_items || naturalOrder.compare(a.path, b.path);
+    for (const list of kids.values()) list.sort(order);
+    return kids;
+  }
+
+  const cleanupChosen = () => {
+    const tops = [...state.cleanup.chosen];
+    return state.cleanup.usage.folders.filter((f) => f.empty && tops.some((t) => f.path === t || f.path.startsWith(`${t}/`)));
+  };
+
+  function cleanupRowsHtml() {
+    const cl = state.cleanup;
+    const kids = cleanupTree();
+    const most = Math.max(1, ...(kids.get("") || []).map((f) => f.total_bytes));
+    const rows = [];
+    const add = (up, level) => {
+      for (const f of kids.get(up) || []) {
+        const open = cl.open.has(f.path);
+        const name = shownFolderName(f.path.slice(up ? up.length + 1 : 0));
+        const dates = f.oldest ? `${f.oldest.slice(0, 10)} – ${f.newest.slice(0, 10)}` : "";
+        rows.push(`<tr>
+          <td>${f.top ? `<input type="checkbox" data-cleanup-pick="${esc(f.path)}" aria-label="Remove ${esc(shownFolderName(f.path))}" ${cl.chosen.has(f.path) ? "checked" : ""} />` : ""}</td>
+          <td><div class="usage-name" style="padding-left:${level * 16}px">
+            ${kids.has(f.path) ? `<button type="button" class="usage-toggle" data-cleanup-open="${esc(f.path)}" aria-expanded="${open}" aria-label="Subfolders of ${esc(name)}">${open ? "▾" : "▸"}</button>` : `<span style="flex:0 0 22px;"></span>`}
+            <span class="wrap-anywhere" title="${esc(shownFolderName(f.path))}">${esc(name)}</span>
+            ${f.empty ? `<span class="badge badge-muted">Empty</span>` : ""}
+            ${f.note ? `<span class="badge badge-muted" title="${esc(f.note)}">ⓘ</span>` : ""}</div></td>
+          <td class="num">${f.total_items.toLocaleString("en-US")}</td>
+          <td class="num">${formatBytes(f.total_bytes) || "0 B"}<div class="usage-bar" style="width:${Math.round(100 * f.total_bytes / most)}%"></div></td>
+          <td class="num">${esc(dates)}</td></tr>`);
+        if (open) add(f.path, level + 1);
+      }
+    };
+    add("", 0);
+    return rows.join("");
+  }
+
+  function cleanupResultHtml() {
+    const cl = state.cleanup;
+    const u = cl.usage;
+    const empties = u.folders.filter((f) => f.empty).length;
+    const unread = u.folders.filter((f) => f.note.startsWith("Could not be read")).length;
+    const spare = u.file_bytes - u.total_bytes;
+    return `
+      <div><strong>${esc(shownStoreName(cl.store))}</strong>: ${plural(u.total_items, "item")}, ${formatBytes(u.total_bytes) || "0 B"}${u.file_bytes ? `. File size: ${formatBytes(u.file_bytes)}` : ""}. ${plural(empties, "empty folder")} can be removed.</div>
+      ${u.view_only ? noteHtml("info", esc(u.view_only)) : ""}
+      ${unread ? noteHtml("warning", `⚠ ${plural(unread, "folder")} could not be read. Point at ⓘ to see why. They are not offered for removal.`) : ""}
+      ${u.file_bytes && spare > u.file_bytes * 0.2 && spare > 200 * 1024 ** 2 ? noteHtml("info", `About ${formatBytes(spare)} of this file is not used by the items found. To shrink the file: in Outlook, right-click it → <strong>Data File Properties → Advanced → Compact Now</strong>. A large file can take hours.`) : ""}
+      <div class="action-row">
+        <button type="button" id="btnCleanupAll" class="btn btn-sm btn-secondary" ${empties ? "" : "disabled"}>Choose all empty folders</button>
+        <button type="button" id="btnCleanupNone" class="btn btn-sm btn-secondary" ${cl.chosen.size ? "" : "disabled"}>Choose none</button>
+        <button type="button" id="btnCleanupSort" class="btn btn-sm btn-secondary">${cl.sort === "size" ? "Sort by name" : "Sort by size"}</button>
+      </div>
+      <table class="data-table">
+        <thead><tr><th scope="col" aria-label="Remove"></th><th scope="col">Folder</th><th scope="col" class="num">Items</th><th scope="col" class="num">Size</th><th scope="col" class="num">Received</th></tr></thead>
+        <tbody>${cleanupRowsHtml()}</tbody>
+      </table>
+      <div class="muted" style="font-size:12px;">Items and size include subfolders.</div>`;
+  }
+
+  function renderCleanup() {
+    const cl = state.cleanup;
+    const stores = state.full.stores_info.stores || [];
+    const list = (paths) => listHtml(paths.slice(0, 200).map(shownFolderName)) + (paths.length > 200 ? `<div class="muted">...and ${paths.length - 200} more</div>` : "");
+    const views = {
+      setup: () => (stores.length ? `
+        <div class="form-grid"><label for="selCleanupStore">Data file
+          <select id="selCleanupStore">${stores.map((s) =>
+            `<option value="${esc(yearStoreId(s))}" ${yearStoreId(s) === cl.store ? "selected" : ""}>${esc(shownStoreName(s))}${s.size_gb ? ` (${s.size_gb} GB)` : ""}</option>`).join("")}</select>
+        </label></div>
+        <div class="muted" style="font-size:12px;">Scanning only reads sizes and dates. It does not change anything.</div>` : noteHtml("warning", "No store is open. Connect to Outlook first.")),
+      job: () => `
+        <div role="status">${cl.job.kind === "usage" ? "Measuring" : "Removing empty folders from"} <strong>${esc(shownStoreName(cl.store))}</strong></div>
+        <progress id="cleanupProgress" class="job-progress" aria-label="Progress"></progress>
+        <div id="cleanupProgressText">Looking up folders...</div>
+        <div class="muted" style="font-size:12px;">You can close this window and come back later.</div>`,
+      result: cleanupResultHtml,
+      confirm: () => {
+        const paths = cleanupChosen().map((f) => f.path);
+        return `<div>Remove ${plural(paths.length, "empty folder")} from <strong>${esc(shownStoreName(cl.store))}</strong>?</div>
+          ${noteHtml("warning", "Each folder is checked again and stays if it is no longer empty. If one of your own Outlook rules files mail into one of these folders, that rule stops working.", "alert")}
+          <div class="card">${list(paths)}</div>`;
+      },
+      done: () => {
+        const { removed, errors } = cl.removed;
+        return `${noteHtml(errors.length ? "warning" : "info", `<strong>${plural(removed.length, "empty folder")} removed.</strong>${errors.length ? ` ${plural(errors.length, "problem")}:${listHtml(errors)}` : ""}`, "status")}
+          ${removed.length ? `<div class="card">${list(removed)}</div><div class="muted" style="font-size:12px;">Outlook usually keeps removed folders in Deleted Items of the same file. "Create again" makes new empty folders with the same names.</div>` : ""}`;
+      },
+    };
+    const button = (id, label, cls = "btn-secondary", disabled = false) =>
+      `<button type="button" id="${id}" class="btn ${cls}" ${disabled ? "disabled" : ""}>${label}</button>`;
+    const scroll = document.getElementById("cleanupBody").scrollTop;
+    document.getElementById("cleanupBody").innerHTML = (cl.error ? noteHtml("error", esc(cl.error), "alert") : "") + views[cl.phase]();
+    document.getElementById("cleanupBody").scrollTop = scroll;
+    const count = cl.phase === "result" || cl.phase === "confirm" ? cleanupChosen().length : 0;
+    document.getElementById("cleanupFooter").innerHTML = button("btnCleanupClose", "Close") + {
+      setup: () => button("btnCleanupScan", "Scan", "btn-primary", !cl.store || cl.busy),
+      job: () => button("btnCleanupStop", cl.job.stopping ? "Stopping..." : "Stop", "btn-danger", cl.job.stopping),
+      result: () => button("btnCleanupBack", "Another file") + button("btnCleanupReview", `Remove ${plural(count, "empty folder")}...`, "btn-primary", !count),
+      confirm: () => button("btnCleanupToResult", "Back", "btn-secondary", cl.busy) + button("btnCleanupRemove", `Remove ${plural(count, "folder")}`, "btn-danger", cl.busy),
+      done: () => (cl.removed.removed.length ? button("btnCleanupRestore", cl.busy ? "Creating..." : "↩ Create again", "btn-secondary", cl.busy) : "") + button("btnCleanupAgain", "Scan again", "btn-primary", cl.busy),
+    }[cl.phase]();
+    updateCleanupProgress();
+    bindCleanup();
+  }
+
+  function updateCleanupProgress() {
+    const { job } = state.cleanup;
+    const bar = document.getElementById("cleanupProgress");
+    if (!bar || !job || !job.total) return;
+    bar.max = job.total;
+    bar.value = job.processed;
+    document.getElementById("cleanupProgressText").textContent = `${job.processed.toLocaleString("en-US")} of ${plural(job.total, "folder")}`;
+  }
+
+  function bindCleanup() {
+    const cl = state.cleanup;
+    const on = (id, fn, event = "onclick") => { const el = document.getElementById(id); if (el) el[event] = fn; };
+    const go = (phase) => {
+      cl.phase = phase;
+      cl.error = "";
+      renderCleanup();
+      document.querySelector("#cleanupModal .modal").focus();
+    };
+    const again = (id) => { renderCleanup(); document.getElementById(id)?.focus(); };
+    on("btnCleanupClose", () => closeModal("cleanupModal"));
+    on("selCleanupStore", (e) => { cl.store = e.target.value; }, "onchange");
+    on("btnCleanupScan", startCleanupScan);
+    on("btnCleanupAgain", startCleanupScan);
+    on("btnCleanupBack", () => { cl.usage = null; go("setup"); });
+    on("btnCleanupReview", () => go("confirm"));
+    on("btnCleanupToResult", () => go("result"));
+    on("btnCleanupAll", () => { cleanupTree(); cl.chosen = new Set(cl.usage.folders.filter((f) => f.top).map((f) => f.path)); again("btnCleanupAll"); });
+    on("btnCleanupNone", () => { cl.chosen.clear(); again("btnCleanupAll"); });
+    on("btnCleanupSort", () => { cl.sort = cl.sort === "size" ? "name" : "size"; again("btnCleanupSort"); });
+    on("btnCleanupRemove", () => runCleanupJob("cleanup", "/api/cleanup/remove-empty", { scan_job_id: cl.scanJobId, paths: [...cl.chosen] }, "confirm"));
+    on("btnCleanupStop", async () => {
+      const { job } = cl;
+      job.stopping = true;
+      renderCleanup();
+      try {
+        await api(`/api/year-split/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST" });
+      } catch (err) {
+        job.stopping = false;
+        toast(`Could not stop: ${err.message}`, "error");
+        renderCleanup();
+      }
+    });
+    on("btnCleanupRestore", async () => {
+      cl.busy = true;
+      renderCleanup();
+      try {
+        const res = await api("/api/cleanup/restore", { method: "POST", body: JSON.stringify({ job_id: cl.removeJobId }) });
+        cl.removed = { removed: [], errors: [] };
+        sourceFolderCache.clear();
+        toast(`Created ${plural(res.restored, "folder")} again.`, "success");
+        Object.assign(cl, { phase: "setup", error: "" });
+      } catch (err) {
+        cl.error = `The folders could not be created again: ${err.message}`;
+      }
+      cl.busy = false;
+      renderCleanup();
+    });
+    const body = document.getElementById("cleanupBody");
+    body.querySelectorAll("[data-cleanup-open]").forEach((btn) => {
+      btn.onclick = () => {
+        const path = btn.dataset.cleanupOpen;
+        if (!cl.open.delete(path)) cl.open.add(path);
+        renderCleanup();
+        [...body.querySelectorAll("[data-cleanup-open]")].find((b) => b.dataset.cleanupOpen === path)?.focus();
+      };
+    });
+    body.querySelectorAll("[data-cleanup-pick]").forEach((box) => {
+      box.onchange = () => {
+        const path = box.dataset.cleanupPick;
+        cl.chosen[box.checked ? "add" : "delete"](path);
+        renderCleanup();
+        [...body.querySelectorAll("[data-cleanup-pick]")].find((b) => b.dataset.cleanupPick === path)?.focus();
+      };
+    });
+  }
+
+  const startCleanupScan = () => runCleanupJob("usage", "/api/cleanup/scan", { store: state.cleanup.store }, "setup");
+
+  async function runCleanupJob(kind, url, body, backTo) {
+    const cl = state.cleanup;
+    if (cl.busy) return;
+    Object.assign(cl, { busy: true, error: "" });
+    renderCleanup();
+    try {
+      const res = await api(url, { method: "POST", body: JSON.stringify(body) });
+      Object.assign(cl, { phase: "job", job: { id: res.job_id, kind, processed: 0, total: 0, stopping: false } });
+    } catch (err) {
+      Object.assign(cl, { phase: backTo, error: err.message });
+    }
+    cl.busy = false;
+    renderCleanup();
+    if (cl.phase === "job") await followCleanupJob(backTo);
+  }
+
+  async function followCleanupJob(backTo) {
+    const cl = state.cleanup;
+    const { job } = cl;
+    let res = null;
+    for (let failures = 0; ;) {
+      await new Promise((resolve) => { setTimeout(resolve, 700); });
+      try {
+        res = await api(`/api/year-split/jobs/${encodeURIComponent(job.id)}`);
+        failures = 0;
+      } catch (err) {
+        failures += 1;
+        if (err.status !== 404 && failures < 5) continue;
+        Object.assign(cl, { job: null, phase: "setup", usage: null, error: `Lost contact with this job: ${err.message} Scan again to see the folders as they are now.` });
+        renderCleanup();
+        return;
+      }
+      Object.assign(job, { processed: res.processed, total: res.total });
+      if (res.status !== "running") break;
+      updateCleanupProgress();
+    }
+    cl.job = null;
+    if (job.kind === "usage") {
+      if (res.status === "done") {
+        const top = res.result.folders.filter((f) => !f.path.includes("/"));
+        Object.assign(cl, { phase: "result", usage: res.result, scanJobId: job.id, chosen: new Set(), open: new Set(top.length === 1 ? [top[0].path] : []) });
+      } else {
+        Object.assign(cl, { phase: "setup", error: res.status === "cancelled" ? "" : `The scan failed: ${res.error}` });
+      }
+    } else {
+      sourceFolderCache.clear();
+      if (res.result) Object.assign(cl, { phase: "done", removed: res.result, removeJobId: job.id, usage: null, chosen: new Set() });
+      else Object.assign(cl, { phase: backTo, error: res.error });
+      renderSourcePickers();
+    }
+    renderCleanup();
+    if (!isModalOpen("cleanupModal")) toast(job.kind === "usage" ? "Clean Up: the scan has finished." : "Clean Up: removing folders has finished.", "info");
+  }
+
+  // -------------------------------------------------------------------------
   // PST reminders and attach problems (shared by Settings and Store Manager)
   // -------------------------------------------------------------------------
   function storeReminders() {
@@ -3935,6 +4220,12 @@
       state.year = newYearState();
       saveYearSession();
     }
+  }
+
+  /** Show the state that came back with an edit; loading it again would wait for Outlook. */
+  function showEdit(res) {
+    editSeq += 1;
+    applyState(res.state);
   }
 
   let editSeq = 0;
@@ -4085,7 +4376,7 @@
         const createdPath = res.folder_path || raw;
         expandAncestors(createdPath);
         state.selectedFolderPath = createdPath;
-        await loadAll(true);
+        showEdit(res);
         quickFolderInp.focus();
         toast(`Created folder '${createdPath}'`, "success");
       } catch (err) {
@@ -4157,6 +4448,7 @@
       previewOutlookRules();
     };
     document.getElementById("btnSplitByYear").onclick = openYearSplitModal;
+    document.getElementById("btnCleanup").onclick = openCleanupModal;
     document.addEventListener("keydown", handleDialogKeys);
     document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleYearPoll(0); });
 
@@ -4291,5 +4583,10 @@
 
   state.year = newYearState();
   bindGlobalEvents();
-  loadAll(false).then(() => { if (state.full) restoreYearSession(); });
+  // The rule tree is shown at once; Outlook may need a while, or not answer at all
+  api("/api/state?local=true")
+    .then((full) => { if (!state.full) applyState(full, false); })
+    .catch(() => {}) // loadAll reports the problem
+    .then(() => loadAll(Boolean(state.full)))
+    .then(() => { if (state.full) restoreYearSession(); });
 })();

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from ..core.models import MailHeader, StoreHealthInfo
+from ..core.models import FolderStat, MailHeader, StoreHealthInfo
 from ..core.yaml_store import normalize_folder_path
 
 OL_FOLDER_INBOX = 6
@@ -32,6 +32,23 @@ EXCLUDED_FOLDER_NAMES = {
     "email rác",
     "thư rác",
 }
+# Sent Items, Inbox, RSS Feeds: shown with their mail, never removed
+KEPT_DEFAULT_FOLDERS = (5, 6, 25)
+KEPT_FOLDER_NAMES = {
+    "inbox",
+    "hộp thư đến",
+    "sent items",
+    "sent",
+    "sent mail",
+    "thư đã gửi",
+    "mục đã gửi",
+    "rss feeds",
+    "archive",
+    "[gmail]",
+    "[google mail]",
+}
+DELETED_FOLDER_NAMES = {"deleted items", "trash", "thư đã xóa", "thùng rác"}
+MEASURE_BATCH_SIZE = 500
 INBOX_NAMES = ("inbox", "hộp thư đến")
 IMAP_CONTAINERS = {"[gmail]", "[google mail]"}
 
@@ -240,6 +257,109 @@ class OutlookYearSplitMixin:
         while self._worker.submit(_run, timeout=60.0):
             pass
         return found
+
+    def list_all_folders(self, store_name: str) -> list[FolderStat]:
+        found: list[FolderStat] = []
+        # Folder, path of its parent, and the reason that protects everything in the branch
+        stack: list[tuple[Any, str, str]] = []
+        skipped_ids: set[str] = set()
+        needed_ids: set[str] = set()
+        deleted_id = ""
+        started = False
+
+        def _run(app: Any, ns: Any) -> bool:
+            nonlocal started, deleted_id
+            if not started:
+                started = True
+                store = self._find_store(ns, store_name)
+                deleted_id = _default_folder_id(store, 3)
+                needed_ids.update(_default_folder_id(store, kind) for kind in (*EXCLUDED_DEFAULT_FOLDERS, *KEPT_DEFAULT_FOLDERS))
+                try:
+                    skipped_ids.update(str(f.EntryID) for f in store.GetSearchFolders())
+                except Exception:
+                    pass
+                needed_ids.discard("")
+                stack.extend(reversed([(sub, "", "") for sub in store.GetRootFolder().Folders]))
+            until = time.monotonic() + WALK_STEP_S
+            while stack and time.monotonic() < until:
+                folder, parent, branch_reason = stack.pop()
+                entry_id = str(getattr(folder, "EntryID", "") or "")
+                if entry_id and entry_id in skipped_ids:
+                    continue
+                name = str(folder.Name)
+                known_name = name.strip().casefold() if not parent or parent.casefold() in IMAP_CONTAINERS else ""
+                reason = branch_reason
+                if (deleted_id and entry_id == deleted_id) or known_name in DELETED_FOLDER_NAMES:
+                    reason = branch_reason = "In Deleted Items. Empty that folder in Outlook."
+                elif entry_id in needed_ids or known_name in EXCLUDED_FOLDER_NAMES or known_name in KEPT_FOLDER_NAMES:
+                    reason = reason or "Outlook needs this folder."
+                elif int(getattr(folder, "DefaultItemType", OL_MAIL_ITEM)) != OL_MAIL_ITEM:
+                    reason = reason or "Not a mail folder."
+                elif not entry_id:
+                    reason = reason or "Outlook does not identify this folder."
+                path = f"{parent}/{escape_folder_name(name)}" if parent else escape_folder_name(name)
+                found.append(FolderStat(path=path, entry_id=entry_id, protected=reason))
+                stack.extend(reversed([(sub, path, branch_reason) for sub in folder.Folders]))
+            return bool(stack)
+
+        while self._worker.submit(_run, timeout=60.0):
+            pass
+        return found
+
+    def measure_folder(self, store_name: str, folder: FolderStat, should_stop: Callable[[], bool]) -> None:
+        table: Any = None
+        columns: dict[str, int] = {}
+        rows_read = count = size = 0
+        oldest = newest = ""
+
+        def _run(app: Any, ns: Any) -> bool:
+            nonlocal table, rows_read, count, size, oldest, newest
+            if table is None:
+                store = self._find_store(ns, store_name)
+                target = ns.GetFolderFromID(folder.entry_id, str(store.StoreID))
+                count = int(target.Items.Count)
+                table = target.GetTable()
+                for name in (PR_MESSAGE_SIZE, "ReceivedTime"):
+                    table.Columns.Add(name)
+                    columns[name] = int(table.Columns.Count) - 1
+            until = time.monotonic() + WALK_STEP_S
+            while not table.EndOfTable:
+                rows = table.GetArray(MEASURE_BATCH_SIZE)
+                if not rows:
+                    break
+                for row in rows:
+                    rows_read += 1
+                    size += int(row[columns[PR_MESSAGE_SIZE]] or 0)
+                    date = _local_iso(row[columns["ReceivedTime"]])
+                    if date:
+                        oldest = min(oldest or date, date)
+                        newest = max(newest, date)
+                if time.monotonic() > until:
+                    return True
+            return False
+
+        while self._worker.submit(_run, timeout=60.0):
+            if should_stop():
+                return
+        folder.items, folder.size_bytes, folder.oldest, folder.newest = max(rows_read, count), size, oldest, newest
+
+    def remove_empty_folder(self, store_name: str, folder: FolderStat) -> None:
+        if folder.protected or not folder.entry_id:
+            raise ValueError(folder.protected or "Outlook does not identify this folder.")
+
+        def _run(app: Any, ns: Any) -> None:
+            store = self._find_store(ns, store_name)
+            target = ns.GetFolderFromID(folder.entry_id, str(store.StoreID))
+            if escape_folder_name(str(target.Name)) != folder.path.rsplit("/", 1)[-1]:
+                raise ValueError("The folder was renamed. Scan again.")
+            # Checked in the same call that deletes, so no mail can arrive in between through this app
+            if int(target.Items.Count) != 0:
+                raise ValueError("The folder is no longer empty.")
+            if int(target.Folders.Count) != 0:
+                raise ValueError("The folder has subfolders.")
+            target.Delete()
+
+        self._worker.submit(_run, timeout=30.0)
 
     def iter_folder_headers(
         self, store_name: str, folder_path: str, start: int, count: int
