@@ -3366,18 +3366,21 @@
     await finishYearJob(job, res);
   }
 
+  // By file: Outlook may still show its default name for a new PST, and several files can share a name
+  const yearStoreId = (s) => (s.file_path || s.name).toLowerCase();
   const NEW_PST = "*new*"; // target value; "*" cannot be part of a name made here
 
   /** The PST named after each year, or a new one. Nothing is created or moved before the user confirms. */
   function chooseYearTargets() {
     const yr = state.year;
-    const names = new Map(yearPstStores().map((s) => [s.name.toLowerCase(), s.name]));
+    const open = new Set(yearPstStores().map(yearStoreId));
     const source = (state.full.stores_info.stores || []).find((s) => s.name.toLowerCase() === yr.scan.store.toLowerCase());
     yr.targets = {};
     for (const y of yr.scan.years || []) {
       // This year's mail stays in the mailbox, where it is still needed on other devices
       if (y.already_in_place || (y.is_current_year && source?.store_type !== "pst")) continue;
-      yr.targets[y.year] = names.get((y.suggested_store || "").toLowerCase()) || NEW_PST;
+      const fit = y.suggested_store ? yearStoreId({ name: y.suggested_store, file_path: y.suggested_path }) : "";
+      yr.targets[y.year] = open.has(fit) ? fit : NEW_PST;
     }
   }
 
@@ -3462,14 +3465,16 @@
     renderYearSplit();
     try {
       for (const y of yr.scan.years.filter((x) => yr.targets[x.year] === NEW_PST)) {
-        yr.step = `Creating ${y.suggested_new.name}...`;
+        yr.step = `${y.suggested_new.exists ? "Opening" : "Creating"} ${y.suggested_new.name}...`;
         renderYearSplit();
         const made = await api("/api/year-split/create-store", {
           method: "POST",
-          body: JSON.stringify({ year: y.year, name: y.suggested_new.name, path: y.suggested_new.path }),
+          body: JSON.stringify({
+            year: y.year, name: y.suggested_new.name, path: y.suggested_new.path, open_existing: Boolean(y.suggested_new.exists),
+          }),
         });
         addYearStore(made.store);
-        yr.targets[y.year] = made.store.name; // kept when a later step fails, so it is not created twice
+        yr.targets[y.year] = yearStoreId(made.store); // kept when a later step fails, so it is not created twice
       }
       yr.step = "";
       const res = await api("/api/year-split/move", {
@@ -3493,7 +3498,7 @@
   /** The new store must be selectable even if Outlook lists it a moment later. */
   function addYearStore(store) {
     const stores = state.full.stores_info.stores;
-    if (!stores.some((s) => s.name.toLowerCase() === store.name.toLowerCase())) {
+    if (!stores.some((s) => yearStoreId(s) === yearStoreId(store))) {
       stores.push({ store_type: "pst", status: "ok", size_gb: 0, ...store });
     }
   }
@@ -3519,7 +3524,7 @@
       });
       await loadAll(true);
       addYearStore(res.store);
-      yr.targets[form.year] = res.store.name;
+      yr.targets[form.year] = yearStoreId(res.store);
       if (yr.create === form) yr.create = null;
       toast(`Created '${res.store.name}'. Your active store did not change.`, "success");
       renderYearSplit();
@@ -3540,7 +3545,7 @@
       const isNew = store === NEW_PST;
       const key = isNew ? `${NEW_PST}${y.year}` : store;
       const row = byStore.get(key) || {
-        store: isNew ? y.suggested_new.name : store, newPath: isNew ? y.suggested_new.path : "", years: [], count: 0, bytes: 0,
+        store: isNew ? y.suggested_new.name : store, newPath: isNew ? y.suggested_new.path : "", exists: isNew && y.suggested_new.exists, years: [], count: 0, bytes: 0,
       };
       row.years.push(y.year);
       row.count += y.count;
@@ -3641,8 +3646,8 @@
           <td class="num">${yearSize(y.size_bytes)}</td>
           <td><select id="selYearTarget${esc(y.year)}" data-year-target="${esc(y.year)}" aria-label="Where to put mail sent in ${esc(y.year)}">
             <option value="">Keep in place${y.already_in_place ? " (this file is for this year)" : ""}</option>
-            ${y.suggested_new?.name ? `<option value="${NEW_PST}" ${yr.targets[y.year] === NEW_PST ? "selected" : ""}>➕ New file: ${esc(y.suggested_new.name)}</option>` : ""}
-            ${stores.map((s) => `<option value="${esc(s.name)}" title="${esc(s.file_path || "")}" ${yr.targets[y.year] === s.name ? "selected" : ""}>${esc(shownStoreName(s))}${s.status === "over_limit" ? " (over its size limit)" : ""}</option>`).join("")}
+            ${y.suggested_new?.name ? `<option value="${NEW_PST}" ${yr.targets[y.year] === NEW_PST ? "selected" : ""}>${y.suggested_new.exists ? "📂 Open file:" : "➕ New file:"} ${esc(y.suggested_new.name)}</option>` : ""}
+            ${stores.map((s) => `<option value="${esc(yearStoreId(s))}" title="${esc(s.file_path || "")}" ${yr.targets[y.year] === yearStoreId(s) ? "selected" : ""}>${esc(shownStoreName(s))}${s.status === "over_limit" ? " (over its size limit)" : ""}</option>`).join("")}
           </select></td>
           <td><button type="button" class="btn btn-xs btn-secondary" data-year-create="${esc(y.year)}" aria-label="Create new PST for ${esc(y.year)}" aria-expanded="${Boolean(form)}">Create new PST...</button></td>
         </tr>
@@ -3683,17 +3688,17 @@
     const stores = state.full.stores_info.stores || [];
     const sourceType = stores.find((s) => s.name.toLowerCase() === (state.year.scan.store || "").toLowerCase())?.store_type;
     const full = plan.rows.map((r) => {
-      const s = r.newPath ? { max_size_gb: state.full.stores_info.policy.max_size_gb } : stores.find((x) => x.name === r.store);
+      const s = r.newPath ? { max_size_gb: state.full.stores_info.policy.max_size_gb } : stores.find((x) => yearStoreId(x) === r.store);
       const after = (s?.size_gb || 0) + r.bytes / 1024 ** 3;
       return s?.max_size_gb && after > s.max_size_gb
-        ? `${r.store} would grow to about ${after.toFixed(1)} GB, over your limit of ${s.max_size_gb} GB.` : "";
+        ? `${shownStoreName(r.store)} would grow to about ${after.toFixed(1)} GB, over your limit of ${s.max_size_gb} GB.` : "";
     }).filter(Boolean);
     return `
       <div>From <strong>${yearPlace()}</strong>:</div>
       <table class="data-table">
         <thead><tr><th scope="col">To PST</th><th scope="col">Years</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th></tr></thead>
         <tbody>${plan.rows.map((r) => `
-          <tr><th scope="row" class="wrap-anywhere">${esc(shownStoreName(r.store))}${r.newPath ? ` <span class="badge badge-primary">New file</span><br/><span class="muted">${esc(r.newPath)}</span>` : ""}</th><td>${esc(r.years.join(", "))}</td><td class="num">${r.count.toLocaleString("en-US")}</td><td class="num">${yearSize(r.bytes)}</td></tr>`).join("")}
+          <tr><th scope="row" class="wrap-anywhere">${esc(shownStoreName(r.store))}${r.newPath ? ` <span class="badge badge-primary">${r.exists ? "Existing file, will be opened" : "New file"}</span><br/><span class="muted">${esc(r.newPath)}</span>` : ""}</th><td>${esc(r.years.join(", "))}</td><td class="num">${r.count.toLocaleString("en-US")}</td><td class="num">${yearSize(r.bytes)}</td></tr>`).join("")}
           <tr><th scope="row">Total</th><td></td><td class="num"><strong>${plan.count.toLocaleString("en-US")}</strong></td><td class="num"><strong>${yearSize(plan.bytes)}</strong></td></tr>
         </tbody>
       </table>

@@ -270,6 +270,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                 "connected": False,
                 "mode_label": "Outlook Classic (Disconnected)",
                 "error": str(exc),
+                "busy": isinstance(exc, TimeoutError),
             }
 
     @staticmethod

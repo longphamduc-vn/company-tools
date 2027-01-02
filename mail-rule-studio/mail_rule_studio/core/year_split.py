@@ -5,6 +5,7 @@ Runs only on explicit request: scan (read-only), then move. Jobs live in memory 
 
 from __future__ import annotations
 
+import ntpath
 import re
 import threading
 import uuid
@@ -16,7 +17,13 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..connectors.base import MailConnector
 from .models import ActionConfig, MailHeader, MailMessage, StoreHealthInfo, StorePolicy
-from .store_manager import default_pst_base_dir, evaluate_store_health, suggest_next_store
+from .store_manager import (
+    DEFAULT_PST_NAMES,
+    default_pst_base_dir,
+    evaluate_store_health,
+    find_year_store_file,
+    suggest_next_store,
+)
 from .yaml_store import normalize_folder_path
 
 if TYPE_CHECKING:
@@ -79,8 +86,27 @@ def name_has_year(name: str, year: int) -> bool:
     return bool(re.search(rf"(?<!\d){year}(?!\d)", name))
 
 
-def pick_store_for_year(stores: list[StoreHealthInfo], year: int, policy: StorePolicy) -> Optional[str]:
-    """Latest mounted PST whose name contains `year` and that is below the size limit."""
+def _file_stem(store: StoreHealthInfo) -> str:
+    return ntpath.splitext(ntpath.basename(store.file_path))[0]
+
+
+def store_has_year(store: StoreHealthInfo, year: int) -> bool:
+    """By its name, or by its file when Outlook still shows the default name of a new PST."""
+    name = store.name.strip()
+    return name_has_year(_file_stem(store) if name.casefold() in DEFAULT_PST_NAMES else name, year)
+
+
+def store_address(store: StoreHealthInfo, stores: list[StoreHealthInfo]) -> str:
+    """What to call a store in Outlook calls: the file path when the name is unclear or about to change."""
+    name = store.name.strip().casefold()
+    unclear = name in DEFAULT_PST_NAMES or sum(s.name.strip().casefold() == name for s in stores) > 1
+    return store.file_path if unclear and store.file_path else store.name
+
+
+def pick_store_for_year(
+    stores: list[StoreHealthInfo], year: int, policy: StorePolicy
+) -> Optional[StoreHealthInfo]:
+    """Latest mounted PST that belongs to `year` and is below the size limit."""
     pattern_names = set()
     for seq in range(1, 100):
         try:
@@ -89,18 +115,21 @@ def pick_store_for_year(stores: list[StoreHealthInfo], year: int, policy: StoreP
             break
 
     def rank(store: StoreHealthInfo) -> tuple[Any, ...]:
-        parts = [p for p in re.split(r"(\d+)", store.name.casefold()) if p]
+        label = store.name.strip().casefold()
+        if label in DEFAULT_PST_NAMES:
+            label = _file_stem(store).casefold()
+        parts = [p for p in re.split(r"(\d+)", label) if p]
         natural = tuple((0, int(p), "") if p.isdecimal() else (1, 0, p) for p in parts)
-        return store.name.casefold() in pattern_names, natural
+        return label in pattern_names, natural
 
     fits = [
         s
         for s in stores
         if s.store_type == "pst"
         and s.status in ("ok", "warning_size")
-        and name_has_year(s.name, year)
+        and store_has_year(s, year)
     ]
-    return max(fits, key=rank).name if fits else None
+    return max(fits, key=rank) if fits else None
 
 
 def _same_store(header: MailHeader, store: StoreHealthInfo) -> bool:
@@ -176,7 +205,10 @@ class YearSplitManager:
 
     @staticmethod
     def _require_store(stores: list[StoreHealthInfo], name: str) -> StoreHealthInfo:
-        found = [s for s in stores if s.name.strip().casefold() == name.strip().casefold()]
+        """`name` is a store name, or the file path, which stays clear when several stores share a name."""
+        wanted = name.strip().casefold()
+        found = [s for s in stores if s.file_path and s.file_path.strip().casefold() == wanted]
+        found = found or [s for s in stores if s.name.strip().casefold() == wanted]
         if not found:
             raise ValueError(f"Store '{name}' is not open in Outlook.")
         if len(found) > 1:
@@ -188,6 +220,14 @@ class YearSplitManager:
 
     def list_folders(self, store_name: str) -> list[str]:
         return self._ws.get_connector().list_mail_folders(store_name)
+
+    def open_store(self, path: str) -> dict[str, Any]:
+        """Open an existing PST in Outlook without touching the active store."""
+        with self._ws.lock:
+            self._ws._auto_discover_real_outlook_defaults()
+            opened = self._ws.get_connector().attach_existing_store(path.strip().strip('"'))
+            opened.is_active = False
+            return opened.model_dump()
 
     def create_store(self, year: int, name: str = "", path: str = "") -> dict[str, Any]:
         """Create and open a new PST for `year` without touching the active store."""
@@ -309,7 +349,9 @@ class YearSplitManager:
             entry[1] += header.size_bytes
         years = []
         for year, (count, size_bytes) in sorted(counts.items()):
-            new_name, new_path = self._suggest_new(stores, year)
+            fit = pick_store_for_year(others, year, policy)
+            closed = "" if fit else self._closed_store_file(stores, year, policy)
+            new_name, new_path = (Path(closed).stem, closed) if closed else self._suggest_new(stores, year)
             years.append(
                 {
                     "year": year,
@@ -318,10 +360,11 @@ class YearSplitManager:
                     "is_current_year": year == current_year,
                     # Mail of 2026 in a PST called "store-2026" is already where it belongs
                     "already_in_place": bool(
-                        source and source.store_type == "pst" and name_has_year(source.name, year)
+                        source and source.store_type == "pst" and store_has_year(source, year)
                     ),
-                    "suggested_store": pick_store_for_year(others, year, policy),
-                    "suggested_new": {"name": new_name, "path": new_path},
+                    "suggested_store": fit.name if fit else None,
+                    "suggested_path": fit.file_path if fit else "",
+                    "suggested_new": {"name": new_name, "path": new_path, "exists": bool(closed)},
                 }
             )
         return {
@@ -333,6 +376,14 @@ class YearSplitManager:
             "years": years,
             "warnings": warnings,
         }
+
+    @staticmethod
+    def _closed_store_file(stores: list[StoreHealthInfo], year: int, policy: StorePolicy) -> str:
+        """This year's PST in the archive folder when it exists but is not open in Outlook."""
+        path = find_year_store_file(policy, year)
+        if not path or any(s.file_path.strip().casefold() == path.casefold() for s in stores):
+            return ""
+        return path if Path(path).stat().st_size < max(policy.max_size_gb, 0.5) * 1024**3 else ""
 
     # --- Move --------------------------------------------------------------
 
@@ -368,12 +419,14 @@ class YearSplitManager:
         ws = self._ws
         if ws.get_connector() is not job.connector:
             raise ValueError("The app switched to another mailbox. Scan again.")
+        stores = self._stores(job.connector)
+        addresses = {year: store_address(store, stores) for year, store in by_year.items()}
         moves: list["MoveJob"] = []
         for header in planned:
             year = mail_year(header)
             target = by_year[year]  # type: ignore[index]
             if not _same_store(header, target):
-                moves.append(self._move_job(header, year, target.name))  # type: ignore[arg-type]
+                moves.append(self._move_job(header, year, addresses[year]))  # type: ignore[arg-type]
         skipped = len(planned) - len(moves)
         job.processed = skipped
         failures_in_a_row = 0

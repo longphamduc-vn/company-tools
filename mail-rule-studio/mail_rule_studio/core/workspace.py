@@ -41,6 +41,7 @@ from .models import (
 )
 from .rule_engine import mail_needs_details, run_dry_run
 from .store_manager import (
+    DEFAULT_PST_NAMES,
     default_pst_base_dir,
     detect_year_rollover_needed,
     evaluate_store_health,
@@ -145,8 +146,8 @@ tree: {}
 
 DEMO_ME_EMAIL = "nguyenvana@company.com"
 DETAILS_CACHE_MAX = 3000
+SEEN_SOURCES_MAX = 5
 # The name Outlook gives every new PST
-DEFAULT_PST_NAMES = {"outlook data file", "personal folders"}
 RUN_BUSY_MESSAGE = "Another job is scanning or moving mail. Wait for it to finish, or cancel it."
 
 
@@ -225,6 +226,10 @@ class WorkspaceManager:
         self._outlook_jobs_lock = threading.Lock()
         self.rules_running = False
         self._reader: Optional[FolderReader] = None
+        # Mails last read per source, listed while the source is read again so that the list never goes blank
+        self._seen_mails: dict[tuple[Any, ...], list[MailMessage]] = {}
+        # Kept when the snapshot is dropped, for the time Outlook is too busy to answer
+        self._last_snapshot: Optional[dict[str, Any]] = None
         self._folder_lists: dict[str, list[str]] = {}
         self._folder_list_locks: dict[str, threading.Lock] = {}
         self._details_loader = DetailsLoader(self._load_details, self._may_read)
@@ -259,8 +264,27 @@ class WorkspaceManager:
     def _stop_reader(self) -> None:
         with self._reader_lock:
             if self._reader is not None:
+                self._remember_mails(self._reader)
                 self._reader.cancel()
                 self._reader = None
+
+    def _remember_mails(self, reader: FolderReader) -> None:
+        if reader.finished.is_set() and reader.failure is None and not reader.cancelled and not reader.progress()["error"]:
+            key = (str(self.data_dir), *reader.key)
+            self._seen_mails.pop(key, None)
+            self._seen_mails[key] = reader.mails()
+            while len(self._seen_mails) > SEEN_SOURCES_MAX:
+                self._seen_mails.pop(next(iter(self._seen_mails)))
+
+    def _replaced_reader_mails(self, store: str, path: str, limit: int) -> list[MailMessage]:
+        """Ends the current reader; returns what to list until the new one has read this source."""
+        reader, key = self._reader, (store.casefold(), path.casefold(), limit)
+        if reader is not None:
+            self._remember_mails(reader)
+            reader.cancel()
+            if reader.key == key:
+                return reader.mails()
+        return self._seen_mails.get((str(self.data_dir), *key), [])
 
     def _bind_profile_dir(self) -> None:
         self.data_dir = self.sandbox_data_dir if self._active_mode == "demo" else self.real_data_dir
@@ -808,10 +832,9 @@ class WorkspaceManager:
         with self._reader_lock:
             reader = self._reader
             if reader is None or restart or reader.key != (store.casefold(), path.casefold(), limit):
-                if reader is not None:
-                    reader.cancel()
+                shown = self._replaced_reader_mails(store, path, limit)
                 reader = self._reader = FolderReader(
-                    self.get_connector(), store, path, limit, self.list_source_mail_folders, self._may_read
+                    self.get_connector(), store, path, limit, self.list_source_mail_folders, self._may_read, shown
                 )
                 started = True
             else:
@@ -834,20 +857,21 @@ class WorkspaceManager:
                 or (not force and time.monotonic() - reader.finished_at < self._inbox_cache_ttl_s)
             )
             if not fresh:
-                if reader is not None:
-                    reader.cancel()
+                shown = self._replaced_reader_mails(store, path, limit)
                 reader = self._reader = SingleFolderReader(
                     store,
                     path,
                     limit,
                     lambda: self._fetch_inbox_live(store, path, limit),
-                    shown=reader.mails() if same else [],
+                    shown=shown,
                 )
         if not fresh:
             reader.start()
-        if reader.failure is not None:
-            raise reader.failure
         return reader.mails()
+
+    def _source_warnings(self) -> list[str]:
+        failure = self._reader.failure if self._reader is not None else None
+        return [f"Connector read warning: {failure}"] if failure is not None else []
 
     def _source_progress(self) -> Optional[dict[str, Any]]:
         reader = self._reader
@@ -892,6 +916,16 @@ class WorkspaceManager:
         """Full state after a YAML-only edit: reuses what was last read from Outlook, so the UI never waits for it."""
         return self.get_full_state(reuse_outlook=True)
 
+    def _last_known_state(self) -> Optional[dict[str, Any]]:
+        """State for a busy Outlook: what was read last, instead of an empty list and "not connected"."""
+        last = self._last_snapshot
+        if last is None or last["key"] != self._snapshot_key():
+            return None
+        self._outlook_snapshot = last
+        state = self.get_edit_state()
+        state["warnings"].insert(0, "Outlook is busy, so this shows what was read last. Press ↻ again in a moment.")
+        return state
+
     def get_full_state(self, force_refresh_mails: bool = False, reuse_outlook: bool = False) -> dict[str, Any]:
         # While Outlook runs rules it answers nothing else; waiting for it would end in "not connected"
         snap = self._outlook_snapshot if reuse_outlook or self.rules_running else None
@@ -899,6 +933,8 @@ class WorkspaceManager:
             snap = None
         conn = self.get_connector()
         status = snap["status"] if snap else conn.get_status()
+        if status.get("busy") and (state := self._last_known_state()):
+            return state
         eff_doc, warnings = self.effective_doc()
         doc_warnings = len(warnings)
         personal = self.personal_doc
@@ -913,6 +949,7 @@ class WorkspaceManager:
             try:
                 limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
                 mails = self._with_dropped(self._source_mails(limit, follow=True))
+                warnings.extend(self._source_warnings())
                 # Only opens mails in Outlook when the edit added a rule that needs more than the list shows
                 mails = self._hydrate_shown(eff_doc, mails)
             except Exception as exc:
@@ -968,11 +1005,15 @@ class WorkspaceManager:
                         "sources": source_folders,
                         "warnings": outlook_warnings,
                     }
+                    self._last_snapshot = self._outlook_snapshot
                 if force_refresh_mails:
                     self._details_loader.retry_failed()
                 mails = self._with_dropped(self._source_mails(limit, force=force_refresh_mails))
+                warnings.extend(self._source_warnings())
                 mails = self._hydrate_shown(eff_doc, mails)
             except Exception as exc:
+                if isinstance(exc, TimeoutError) and (state := self._last_known_state()):
+                    return state
                 warnings.append(f"Connector read warning: {exc}")
 
         cfg = self.storage_config

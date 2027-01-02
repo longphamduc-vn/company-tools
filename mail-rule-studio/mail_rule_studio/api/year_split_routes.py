@@ -22,6 +22,7 @@ class YearCreateStoreReq(BaseModel):
     year: int
     name: Optional[str] = None
     path: Optional[str] = None
+    open_existing: bool = False
 
 
 class YearMoveReq(BaseModel):
@@ -66,6 +67,8 @@ def register_year_split_routes(app: FastAPI, ws: WorkspaceManager) -> None:
     @app.post("/api/year-split/create-store")
     def api_year_create_store(req: YearCreateStoreReq) -> dict[str, Any]:
         with _http_errors():
+            if req.open_existing:
+                return {"store": ws.year_split.open_store(req.path or "")}
             return {"store": ws.year_split.create_store(req.year, req.name or "", req.path or "")}
 
     @app.post("/api/year-split/move")

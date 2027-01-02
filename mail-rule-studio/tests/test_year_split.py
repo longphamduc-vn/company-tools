@@ -203,8 +203,8 @@ def test_suggested_stores() -> None:
 
     policy = StorePolicy()
     stores = [pst("Mail_2025_02"), pst("Mail_2025_10"), pst("Mail_2025_11", "over_limit"), pst("Zed 2025")]
-    assert pick_store_for_year(stores, 2025, policy) == "Mail_2025_10"
-    assert pick_store_for_year([pst("Zed 2025"), pst("x12025"), pst("2025", kind="imap")], 2025, policy) == "Zed 2025"
+    assert pick_store_for_year(stores, 2025, policy).name == "Mail_2025_10"
+    assert pick_store_for_year([pst("Zed 2025"), pst("x12025"), pst("2025", kind="imap")], 2025, policy).name == "Zed 2025"
     assert pick_store_for_year([pst("Mail_2025_01", "error")], 2025, policy) is None
 
 
@@ -217,7 +217,7 @@ def test_scan_suggests_existing_or_new_store_without_creating_it(tmp_path: Path)
     years = {y["year"]: y for y in _scan(ws)["result"]["years"]}
     assert years[2025]["suggested_store"] == "Mail_2025_01"
     assert years[2024]["suggested_store"] is None  # over the size limit
-    assert years[2024]["suggested_new"] == {"name": "Mail_2024_02", "path": str(tmp_path / "Mail_2024_02.pst")}
+    assert years[2024]["suggested_new"] == {"name": "Mail_2024_02", "path": str(tmp_path / "Mail_2024_02.pst"), "exists": False}
     assert fake.created == [] and not list(tmp_path.glob("*.pst"))
 
 
@@ -1221,3 +1221,143 @@ def test_scan_keeps_the_year_of_the_source_file_and_never_suggests_the_source(tm
     years = {y["year"]: y for y in ws.year_split.get_job(job_id).public()["result"]["years"]}
     assert years[2025]["already_in_place"] is True and years[2025]["suggested_store"] is None
     assert years[2024]["already_in_place"] is False and years[2024]["suggested_store"] == "Mail_2024_01"
+
+
+def _years(ws: Any, store: str = "me@c.com") -> dict[int, dict[str, Any]]:
+    job_id = ws.year_split.start_scan(store)
+    _wait(ws, job_id)
+    return {y["year"]: y for y in ws.year_split.get_job(job_id).public()["result"]["years"]}
+
+
+def test_new_files_are_found_again_while_outlook_shows_its_default_name(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "2024-01-01")
+    path = str(tmp_path / "Mail_2024_01.pst")
+    fake.add_store("Outlook Data File", path=path)
+    year = _years(ws)[2024]
+    assert (year["suggested_store"], year["suggested_path"]) == ("Outlook Data File", path)
+
+
+def test_closed_file_of_the_year_is_opened_instead_of_creating_another(tmp_path: Path) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "2024-01-01")
+    path = tmp_path / "Mail_2024_01.pst"
+    path.write_bytes(b"old")
+    year = _years(ws)[2024]
+    assert year["suggested_store"] is None
+    assert year["suggested_new"] == {"name": "Mail_2024_01", "path": str(path), "exists": True}
+    assert ws.year_split.open_store(str(path))["file_path"] == str(path)
+    assert fake.created == []
+
+
+def test_targets_with_the_same_name_are_told_apart_by_file() -> None:
+    def pst(name: str, path: str) -> StoreHealthInfo:
+        return StoreHealthInfo(name=name, store_type="pst", file_path=path)
+
+    stores = [pst("Outlook Data File", "D:\\a\\Mail_2023_01.pst"), pst("Outlook Data File", "D:\\a\\Mail_2024_01.pst")]
+    require = year_split.YearSplitManager._require_store
+    assert require(stores, "d:\\A\\mail_2024_01.PST") is stores[1]
+    with pytest.raises(ValueError, match="2 open stores"):
+        require(stores, "Outlook Data File")
+    assert year_split.store_address(stores[1], stores) == stores[1].file_path
+    assert year_split.store_address(pst("Mail_2024_01", "x"), stores) == "Mail_2024_01"
+
+
+def test_splitting_again_reuses_the_files_even_when_outlook_keeps_one_name_for_all(tmp_path: Path) -> None:
+    source = ComStore("store-2026", path="D:\\a\\store-2026.pst")
+    source.StoreID = "S:source"
+    ComFolder("Team", source.root, rows=[_row("m23", _utc(2023, 5, 1)), _row("m24", _utc(2024, 5, 1))])
+    conn, ns = _com(source)
+    ns.Accounts = SimpleNamespace(Count=0)
+
+    def add_store(path: str, _kind: int) -> None:
+        Path(path).write_bytes(b"new")
+        store = ComStore("Outlook Data File", path=path)  # naming it fails: no PropertyAccessor
+        store.StoreID = f"S:{path}"
+        ns.Stores.append(store)
+
+    ns.AddStoreEx = add_store
+    ComStore.ExchangeStoreType = 3  # type: ignore[attr-defined]
+    conn.list_stores = lambda: [  # type: ignore[method-assign]
+        StoreHealthInfo(name=s.DisplayName, store_id=s.StoreID, file_path=s.FilePath, store_type="pst")
+        for s in ns.Stores
+    ]
+    ws = WorkspaceManager(tmp_path / "data", mode="real")
+    ws._outlook = conn
+    cfg = ws.storage_config
+    cfg.store_policy.base_dir = str(tmp_path)
+    cfg.store_policy.active_store = StoreRef(name="store-2026", path=source.FilePath)
+    ws.save_storage(cfg)
+
+    job_id = ws.year_split.start_scan("store-2026")
+    _wait(ws, job_id)
+    targets = {}
+    for y in ws.year_split.get_job(job_id).public()["result"]["years"]:
+        new = y["suggested_new"]
+        targets[str(y["year"])] = ws.year_split.create_store(y["year"], new["name"], new["path"])["file_path"].lower()
+    move_id = ws.year_split.start_move(job_id, targets)
+    _wait(ws, move_id)
+    result = ws.year_split.get_job(move_id).public()["result"]
+    assert result["moved"] == 2 and result["errors"] == []
+    by_file = {Path(s.FilePath).stem: s for s in ns.Stores}
+    for year in ("2023", "2024"):
+        team = by_file[f"Mail_{year}_01"].root.Folders[0]
+        assert (team.Name, [i.EntryID for i in team.items]) == ("Team", [f"m{year[2:]}"])
+
+    again = _years(ws, "store-2026")
+    assert {y: Path(v["suggested_path"]).stem for y, v in again.items()} == {2023: "Mail_2023_01", 2024: "Mail_2024_01"}
+
+
+@pytest.mark.parametrize("path", ["Inbox", "*"])
+def test_mails_stay_listed_while_the_source_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("old", "", "2026-01-01 10:00")
+    _use_source(ws, "me@c.com", path)
+    assert [m["entry_id"] for m in ws.get_full_state()["mails"]] == ["old"]
+
+    monkeypatch.setattr(source_reader, "FIRST_RESULT_WAIT_S", 0.05)
+    gate = threading.Event()
+    for name in ("fetch_mails", "read_mail_folders"):
+        def slow(*a: Any, _real: Any = getattr(fake, name), **kw: Any) -> Any:
+            assert gate.wait(5)
+            return _real(*a, **kw)
+
+        monkeypatch.setattr(fake, name, slow)
+    fake._mails.pop("old")
+    fake.add_mail("new", "", "2026-01-02 10:00")
+    ws.invalidate_inbox_cache()  # as after moving mail or changing settings
+    state = ws.get_full_state(force_refresh_mails=True)
+    assert [m["entry_id"] for m in state["mails"]] == ["old"]
+    assert state["source_progress"]["finished"] is False
+    gate.set()
+    assert ws._reader is not None and ws._reader.finished.wait(5)
+    assert [m["entry_id"] for m in ws.get_edit_state()["mails"]] == ["new"]  # then only what is really there
+
+
+def test_busy_outlook_keeps_the_last_list(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "", "2026-01-01 10:00")
+    ws.get_full_state()
+
+    def busy(*_a: Any, **_k: Any) -> Any:
+        raise TimeoutError("Outlook is busy")
+
+    for broken in ("get_status", "list_stores"):
+        ws.invalidate_inbox_cache()
+        with monkeypatch.context() as m:
+            m.setattr(fake, broken, (lambda: {"connected": False, "busy": True}) if broken == "get_status" else busy)
+            state = ws.get_full_state(force_refresh_mails=True)
+        assert state["status"]["connected"] and [x["entry_id"] for x in state["mails"]] == ["a"]
+        assert "busy" in state["warnings"][0]
+
+
+def test_failed_reading_keeps_the_mails_read_before(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "", "2026-01-01 10:00")
+    ws.get_full_state()
+    monkeypatch.setattr(fake, "fetch_mails", lambda **_k: (_ for _ in ()).throw(RuntimeError("PST is locked")))
+    state = ws.get_full_state(force_refresh_mails=True)
+    assert [m["entry_id"] for m in state["mails"]] == ["a"]
+    assert any("PST is locked" in w for w in state["warnings"])

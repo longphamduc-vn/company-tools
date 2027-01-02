@@ -31,6 +31,10 @@ def find_scanpst_hint() -> str:
     return SCANPST_COMMON_PATHS[0]
 
 
+# Outlook gives every new PST the same name, in the language of Outlook
+DEFAULT_PST_NAMES = {"outlook data file", "personal folders", "outlook 데이터 파일", "tệp dữ liệu outlook"}
+
+
 def suggest_next_store(
     policy: StorePolicy,
     existing_names: list[str],

@@ -32,9 +32,10 @@ def folders_to_read(path: str, folders: list[str]) -> list[str]:
 class FolderReader:
     def __init__(
         self, conn: MailConnector, store: str, path: str, limit: int, list_folders: Callable[[str], list[str]],
-        may_read: Optional[threading.Event] = None,
+        may_read: Optional[threading.Event] = None, shown: Optional[list[MailMessage]] = None,
     ) -> None:
         self._may_read = may_read
+        self._shown = shown or []  # what was read last time, listed until this reading is complete
         self.key = (store.casefold(), path.casefold(), limit)
         self._conn, self._store, self._path, self._limit, self._list_folders = conn, store, path, limit, list_folders
         self._lock = threading.Lock()
@@ -49,13 +50,24 @@ class FolderReader:
         self.finished.wait(FIRST_RESULT_WAIT_S)
 
     finished_at = 0.0
+    failure: Optional[Exception] = None
+    _shown: list[MailMessage] = []
 
     def cancel(self) -> None:
         self._cancelled = True
 
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
     def mails(self) -> list[MailMessage]:
         with self._lock:
-            return [m.model_copy(deep=True) for m in self._mails]
+            mails = self._mails
+            if self._shown and (not self.finished.is_set() or (self._error and not mails)):
+                found = {m.entry_id for m in mails}
+                mails = [*mails, *(m for m in self._shown if m.entry_id not in found)]
+                mails = sorted(mails, key=lambda m: m.received_at, reverse=True)[: self._limit]
+            return [m.model_copy(deep=True) for m in mails]
 
     def progress(self) -> dict[str, Any]:
         with self._lock:
@@ -122,7 +134,6 @@ class SingleFolderReader(FolderReader):
         self._cancelled = False
         self._done, self._total = 0, 1
         self._error = ""
-        self.failure: Optional[Exception] = None
         self.finished = threading.Event()
 
     def _read(self) -> None:
@@ -132,8 +143,8 @@ class SingleFolderReader(FolderReader):
             try:
                 mails = self._read_folder()
             except Exception as exc:
-                self.failure = exc
-                mails = []
+                self.failure = exc  # the mails read before stay listed
+                return
         with self._lock:
             self._mails = mails
             self._done = 1
