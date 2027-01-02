@@ -59,6 +59,8 @@ class RuleEntry(BaseModel):
     any: list[ConditionAtom] = Field(default_factory=list)
     except_any: list[ConditionAtom] = Field(default_factory=list)
     raw_shorthand: Optional[str] = None
+    # Original YAML of a rule that failed validation: kept verbatim, never evaluated.
+    invalid_raw: Any = None
     source_layer: Literal["personal", "team", "team_override"] = "personal"
 
 
@@ -109,6 +111,8 @@ class BranchOverride(BaseModel):
     enabled: Optional[bool] = None
     remap_folder: Optional[str] = None
     priority: Optional[int] = None
+    inherit_parent: Optional[bool] = None
+    actions: Optional[ActionConfig] = None
     add_rules: list[RuleEntry] = Field(default_factory=list)
     remove_rules: list[str] = Field(default_factory=list)
 
@@ -158,6 +162,7 @@ class StorageLocalConfig(BaseModel):
     connector: Literal["sandbox", "outlook_com"] = "sandbox"
     me: str = ""
     inbox_limit: int = 100
+    run_scan_limit: int = 1000
     source_folders: list[SourceFolderConfig] = Field(default_factory=list)
     store_policy: StorePolicy = Field(default_factory=StorePolicy)
     archive_stores: list[StoreRef] = Field(default_factory=list)
@@ -184,6 +189,10 @@ class MailMessage(BaseModel):
     is_read: bool = False
     categories: list[str] = Field(default_factory=list)
     headers: dict[str, str] = Field(default_factory=dict)
+    # Full body used for matching only; never sent to the UI.
+    body_text: str = Field(default="", exclude=True)
+    # False when the fast inbox reader skipped body, recipients, attachment names and headers.
+    details_loaded: bool = True
 
 
 class MailAttachmentInfo(BaseModel):
@@ -273,6 +282,7 @@ class ExecutionMoveRecord(BaseModel):
     matched_folder: str = ""
     matched_rule_label: str = ""
     action_summary: str = ""
+    operation: Literal["move", "copy", "in_place"] = "move"
     undone: bool = False
 
 

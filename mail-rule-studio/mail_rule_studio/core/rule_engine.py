@@ -17,6 +17,9 @@ from .models import (
 )
 from .yaml_store import iter_tree, rule_display_label
 
+# Fields the fast Outlook table reader cannot provide (To/CC only carry display names there).
+DETAIL_FIELDS = {"body", "attachment_ext", "header", "to", "cc", "to_cc"}
+
 
 def _extract_domain(email_addr: str) -> str:
     addr = (email_addr or "").strip().lower()
@@ -104,7 +107,7 @@ def evaluate_atom(
     elif field == "subject":
         actuals = [mail.subject or ""]
     elif field == "body":
-        actuals = [mail.body_preview or ""]
+        actuals = [mail.body_text or mail.body_preview or ""]
     elif field == "header":
         if atom.header_name:
             h_val = next(
@@ -135,6 +138,33 @@ def evaluate_atom(
     return any(_compare_text(act, expected_str, op, atom.case_sensitive) for act in actuals if act)
 
 
+def _uses_details(entry: RuleEntry) -> bool:
+    return any(a.field in DETAIL_FIELDS for a in [*entry.all, *entry.any, *entry.except_any])
+
+
+def entry_needs_details(entry: RuleEntry, mail: MailMessage, variables: dict[str, Any], me_email: str = "") -> bool:
+    """True when `entry` can only be decided after loading the full mail (cheap conditions are checked first)."""
+    if mail.details_loaded or not entry.enabled or not _uses_details(entry):
+        return False
+
+    def _passes(atom: ConditionAtom) -> bool:
+        return evaluate_atom(atom, mail, variables, me_email)
+
+    if any(a.field not in DETAIL_FIELDS and not _passes(a) for a in entry.all):
+        return False
+    if entry.any and not any(a.field in DETAIL_FIELDS or _passes(a) for a in entry.any):
+        return False
+    return not any(a.field not in DETAIL_FIELDS and _passes(a) for a in entry.except_any)
+
+
+def mail_needs_details(doc: RulesDocument, mail: MailMessage, me_email: str = "") -> bool:
+    return not mail.details_loaded and any(
+        entry_needs_details(entry, mail, doc.variables, me_email)
+        for _, _, node, _, _, _ in ordered_evaluation_nodes(doc)
+        for entry in node.rules
+    )
+
+
 def evaluate_rule_entry(
     entry: RuleEntry,
     mail: MailMessage,
@@ -145,6 +175,9 @@ def evaluate_rule_entry(
     if not entry.enabled:
         return False
     if not entry.all and not entry.any:
+        return False
+    if not mail.details_loaded and _uses_details(entry):
+        # Unknown is not "no": an `except: body` rule must not fire on a mail whose body was never read.
         return False
     if entry.all and not all(evaluate_atom(a, mail, variables, me_email) for a in entry.all):
         return False

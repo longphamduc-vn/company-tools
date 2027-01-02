@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from concurrent.futures import Future
 from typing import Any
 
 from ..core.models import (
@@ -13,6 +14,14 @@ from ..core.models import (
     RulesDocument,
     StoreHealthInfo,
 )
+
+
+class OperationPendingError(TimeoutError):
+    """The mail client did not answer in time, but the operation is running and may still complete."""
+
+    def __init__(self, future: "Future[Any]") -> None:
+        super().__init__("Outlook did not respond in time; the operation may still complete in the background.")
+        self.future = future
 
 
 class MailConnector(ABC):
@@ -105,6 +114,18 @@ class MailConnector(ABC):
         me_email: str = "",
     ) -> dict[str, Any]:
         """Create/rebuild compatible [MRS:...] native rules pointing to `target_store_name`."""
+
+    @abstractmethod
+    def delete_copied_mail(self, entry_id: str, store_id: str) -> bool:
+        """Delete a copy created by this app (used to undo "Copy only" rules)."""
+
+    def load_mail_details(self, mails: list[MailMessage]) -> dict[str, MailMessage]:
+        """Return fully-read mails (body, recipients, attachments, headers) keyed by the given entry_id."""
+        return {}
+
+    def pop_move_warning(self) -> str:
+        """Return and clear the non-fatal problem of the last `move_mail` (mail moved, extra action failed)."""
+        return ""
 
     def ingest_mail_file(self, filename: str, raw_bytes: bytes) -> MailMessage:
         from .mail_parser import parse_mail_file

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .inference import PUBLIC_DOMAINS
-from .models import CompiledNativeRule, ConflictItem, DryRunReport, NativeCompatItem, RuleEntry, RulesDocument
+from .models import CompiledNativeRule, ConditionAtom, ConflictItem, DryRunReport, NativeCompatItem, RuleEntry, RulesDocument, TreeNode
 from .rule_engine import ordered_evaluation_nodes
 from .yaml_store import canonical_rule_key, iter_tree, rule_display_label
 
@@ -113,8 +113,27 @@ def detect_conflicts(doc: RulesDocument, dry_run: DryRunReport | None = None) ->
     return conflicts
 
 
-def check_rule_native_compatibility(entry: RuleEntry, inherit_parent: bool = False) -> tuple[bool, str]:
-    """Check whether a RuleEntry can be translated cleanly to Outlook Native Rules."""
+_NATIVE_GROUPS = {
+    "from": "sender",
+    "from_domain": "sender",
+    "subject": "subject",
+    "body": "body",
+    "to_cc": "recipient",
+    "has_attachment": "attachment",
+}
+
+
+def check_rule_native_compatibility(
+    entry: RuleEntry,
+    inherit_parent: bool = False,
+    variables: dict[str, Any] | None = None,
+    me_email: str = "",
+) -> tuple[bool, str]:
+    """Check whether a RuleEntry keeps its meaning as an Outlook Native Rule.
+
+    Outlook ORs the values inside one condition and ANDs different conditions. Anything that does
+    not fit that shape must stay on the Local Rule Runner, otherwise it would catch unrelated mail.
+    """
     if inherit_parent:
         return False, "Uses _inherit_parent (Local Rule Runner only)."
     if entry.except_any:
@@ -129,24 +148,51 @@ def check_rule_native_compatibility(entry: RuleEntry, inherit_parent: bool = Fal
     for atom in atoms:
         if atom.op == "regex":
             return False, "Outlook Native Rules do not support regex."
-        if atom.field in ("attachment_ext", "header"):
+        if atom.field not in _NATIVE_GROUPS:
             return False, f"Outlook Native Rules do not support field '{atom.field}'."
-        if atom.op == "starts_with":
-            return False, "Outlook Native Rules do not support starts_with."
         if atom.case_sensitive:
             return False, "Outlook Native Rules are case-insensitive."
+        if atom.field == "has_attachment":
+            if not atom.value:
+                return False, "Outlook Native Rules cannot express 'has no attachment'."
+            continue
+        allowed_ops = {"in", "in_var", "equals"} if atom.field == "from_domain" else {"in", "in_var", "contains"}
+        if atom.field == "from":
+            allowed_ops = allowed_ops | {"equals"}
+        if atom.op not in allowed_ops:
+            return False, f"Outlook Native Rules do not support '{atom.op}' on '{atom.field}'."
+        if atom.op == "in_var" and variables is None:
+            continue
+        values = _expand_atom_values(atom.value, atom.op, variables or {}, me_email)
+        if not values:
+            return False, "Condition has no value (empty or undefined variable)."
+        if any("{{ME}}" in v for v in values):
+            return False, "{{ME}} is not configured."
+        if atom.field == "from" and any("@" not in v for v in values):
+            return False, "Outlook Native Rules match sender addresses, not display names."
+
+    groups = [_NATIVE_GROUPS[a.field] for a in atoms]
+    if entry.any and len(set(groups)) > 1:
+        return False, "ANY across different fields would become AND in Outlook."
+    if entry.all and len(set(groups)) < len(groups):
+        return False, "ALL on the same field would become OR in Outlook."
 
     return True, "Compatible with Outlook Native Rules (if account supports GetRules)."
 
 
-def analyze_native_compatibility(doc: RulesDocument) -> list[NativeCompatItem]:
+def _check_node_rule(entry: RuleEntry, node: TreeNode, variables: dict[str, Any], me_email: str) -> tuple[bool, str]:
+    if node.actions.copy_instead:
+        return False, "copy_instead runs via Local Rule Runner."
+    if node.actions.flag or node.actions.category:
+        return False, "Flag/Category actions run via Local Rule Runner."
+    return check_rule_native_compatibility(entry, node.inherit_parent, variables, me_email)
+
+
+def analyze_native_compatibility(doc: RulesDocument, me_email: str = "") -> list[NativeCompatItem]:
     report: list[NativeCompatItem] = []
     for fpath, node, _, _ in iter_tree(doc.tree):
         for r in node.rules:
-            ok, reason = check_rule_native_compatibility(r, inherit_parent=node.inherit_parent)
-            if node.actions.copy_instead:
-                ok = False
-                reason = "copy_instead runs via Local Rule Runner."
+            ok, reason = _check_node_rule(r, node, doc.variables, me_email)
             report.append(
                 NativeCompatItem(
                     folder_path=fpath,
@@ -177,6 +223,13 @@ def _expand_atom_values(val: Any, op: str, variables: dict[str, Any], me_email: 
     return out
 
 
+def _sender_values(atom: ConditionAtom, variables: dict[str, Any], me_email: str) -> list[str]:
+    values = _expand_atom_values(atom.value, atom.op, variables, me_email)
+    if atom.field == "from_domain":
+        return [v if v.startswith("@") else f"@{v}" for v in values]
+    return values
+
+
 def _dedupe_preserve(items: list[str]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -205,12 +258,11 @@ def compile_native_rules_plan(
     compiled: list[CompiledNativeRule] = []
     runner_only: list[NativeCompatItem] = []
     per_folder: dict[str, dict[str, Any]] = {}
+    preempted: list[str] = []
 
-    for fpath, node, _, parents in iter_tree(doc.tree):
-        if not node.enabled or any(not p.enabled for p in parents) or not node.rules:
-            continue
-
-        target_path = node.remapped_folder or fpath
+    # Same order as the Local Rule Runner (priority, then deepest-first): the first rule wins
+    for fpath, target_path, node, _, _, _ in ordered_evaluation_nodes(doc):
+        earlier_runner_only = bool(runner_only)
 
         # Buckets for OR-mergeable pure conditions
         sender_vals: list[str] = []
@@ -236,10 +288,7 @@ def compile_native_rules_plan(
         for entry in node.rules:
             if not entry.enabled:
                 continue
-            ok, reason = check_rule_native_compatibility(entry, inherit_parent=node.inherit_parent)
-            if node.actions.copy_instead:
-                ok = False
-                reason = "copy_instead runs via Local Rule Runner."
+            ok, reason = _check_node_rule(entry, node, doc.variables, me_email)
             lbl = rule_display_label(entry)
             if not ok:
                 folder_runner_count += 1
@@ -260,7 +309,7 @@ def compile_native_rules_plan(
             # Pure sender/domain (can safely merge into 1 OR SenderAddress list)
             if fields <= {"from", "from_domain"} and (len(atoms) == 1 or bool(entry.any)):
                 for a in atoms:
-                    sender_vals.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
+                    sender_vals.extend(_sender_values(a, doc.variables, me_email))
                 sender_ids.append(entry.id)
                 sender_labels.append(lbl)
                 folder_compat_count += 1
@@ -291,7 +340,7 @@ def compile_native_rules_plan(
                 c_att = False
                 for a in atoms:
                     if a.field in ("from", "from_domain"):
-                        c_senders.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
+                        c_senders.extend(_sender_values(a, doc.variables, me_email))
                     elif a.field == "subject":
                         c_subj.extend(_expand_atom_values(a.value, a.op, doc.variables, me_email))
                     elif a.field == "body":
@@ -390,6 +439,8 @@ def compile_native_rules_plan(
         folder_compiled.extend(combined_entries)
 
         compiled.extend(folder_compiled)
+        if earlier_runner_only and folder_compiled:
+            preempted.append(fpath)
         per_folder[fpath] = {
             "native_rule_count": len(folder_compiled),
             "consolidated_conditions": folder_compat_count,
@@ -401,6 +452,12 @@ def compile_native_rules_plan(
         "compiled_rules": [c.model_dump() for c in compiled],
         "runner_only_rules": [r.model_dump() for r in runner_only],
         "per_folder": per_folder,
+        "precedence_warning": (
+            "Outlook applies native rules before the Local Runner, so these folders may receive mail meant for "
+            f"higher-priority runner-only rules: {', '.join(preempted)}."
+            if preempted
+            else ""
+        ),
         "native_rule_count": len(compiled),
         "consolidated_conditions": sum(v["consolidated_conditions"] for v in per_folder.values()),
         "runner_only_count": len(runner_only),

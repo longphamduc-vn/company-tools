@@ -17,14 +17,20 @@ class AuditLogStore:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+        # Keeping one connection open stops SQLite from checkpointing (and flushing) after every record
+        self._keepalive = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._keepalive.execute("SELECT COUNT(*) FROM runs").fetchone()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
+        # With WAL this survives an app crash without paying a disk flush for every moved mail
+        conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS runs (
@@ -59,6 +65,10 @@ class AuditLogStore:
                 );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(move_records)")}
+            if "operation" not in cols:
+                conn.execute("ALTER TABLE move_records ADD COLUMN operation TEXT NOT NULL DEFAULT 'move'")
+                conn.execute("UPDATE move_records SET operation = 'copy' WHERE action_summary LIKE 'Copy%'")
 
     def save_run(self, summary: ExecutionRunSummary) -> None:
         with self._connect() as conn:
@@ -83,31 +93,56 @@ class AuditLogStore:
                 ),
             )
             for rec in summary.records:
-                conn.execute(
-                    """
-                    INSERT INTO move_records
-                    (run_id, old_entry_id, old_store_id, old_folder_path,
-                     new_entry_id, new_store_id, new_folder_path,
-                     subject, sender_email, matched_folder, matched_rule_label,
-                     action_summary, undone)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        summary.run_id,
-                        rec.old_entry_id,
-                        rec.old_store_id,
-                        rec.old_folder_path,
-                        rec.new_entry_id,
-                        rec.new_store_id,
-                        rec.new_folder_path,
-                        rec.subject,
-                        rec.sender_email,
-                        rec.matched_folder,
-                        rec.matched_rule_label,
-                        rec.action_summary,
-                        1 if rec.undone else 0,
-                    ),
-                )
+                self._insert_record(conn, rec)
+
+    @staticmethod
+    def _insert_record(conn: sqlite3.Connection, rec: ExecutionMoveRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO move_records
+            (run_id, old_entry_id, old_store_id, old_folder_path,
+             new_entry_id, new_store_id, new_folder_path,
+             subject, sender_email, matched_folder, matched_rule_label,
+             action_summary, operation, undone)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec.run_id,
+                rec.old_entry_id,
+                rec.old_store_id,
+                rec.old_folder_path,
+                rec.new_entry_id,
+                rec.new_store_id,
+                rec.new_folder_path,
+                rec.subject,
+                rec.sender_email,
+                rec.matched_folder,
+                rec.matched_rule_label,
+                rec.action_summary,
+                rec.operation,
+                1 if rec.undone else 0,
+            ),
+        )
+
+    def add_record(self, rec: ExecutionMoveRecord) -> None:
+        """Persist one move immediately so it stays undoable even if the run never finishes."""
+        with self._connect() as conn:
+            self._insert_record(conn, rec)
+            conn.execute("UPDATE runs SET total_moved = total_moved + 1 WHERE run_id = ?", (rec.run_id,))
+
+    def finish_run(self, run_id: str, status: str, total_errors: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE runs SET status = ?, total_errors = ? WHERE run_id = ?", (status, total_errors, run_id)
+            )
+
+    def copied_keys(self) -> set[tuple[str, str]]:
+        """(source entry id, rule folder) pairs already copied and not undone."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT old_entry_id, matched_folder FROM move_records WHERE operation = 'copy' AND undone = 0"
+            ).fetchall()
+            return {(r["old_entry_id"], r["matched_folder"].lower()) for r in rows}
 
     def list_runs(self, limit: int = 20) -> list[ExecutionRunSummary]:
         with self._connect() as conn:
@@ -153,6 +188,7 @@ class AuditLogStore:
                     matched_folder=rr["matched_folder"],
                     matched_rule_label=rr["matched_rule_label"],
                     action_summary=rr["action_summary"],
+                    operation=rr["operation"],
                     undone=bool(rr["undone"]),
                 )
                 for rr in rec_rows

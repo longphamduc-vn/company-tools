@@ -571,6 +571,9 @@ class SandboxConnector(MailConnector):
         mail.folder_path = normalize_folder_path(old_folder_path) or "Inbox"
         return True
 
+    def delete_copied_mail(self, entry_id: str, store_id: str) -> bool:
+        return self._mails.pop(entry_id, None) is not None
+
     def add_dropped_mail(self, mail: MailMessage) -> MailMessage:
         mail.folder_path = "Inbox"
         self._mails[mail.entry_id] = mail

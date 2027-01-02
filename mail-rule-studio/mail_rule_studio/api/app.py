@@ -296,7 +296,9 @@ def create_app(
                 source_path=source_path,
                 limit=limit,
                 force_refresh=refresh,
+                include_dropped=True,
             )
+            mails = ws.hydrate_for_rules(eff_doc, mails)
             from ..core.rule_engine import run_dry_run as _run_dry_run
 
             dry_run = _run_dry_run(
@@ -614,49 +616,50 @@ def create_app(
 
     @app.put("/api/stores/policy")
     def api_update_store_policy(req: StorePolicyUpdateReq) -> dict[str, Any]:
-        cfg = ws.storage_config
-        if req.me is not None:
-            cfg.me = req.me.strip()
-        if req.inbox_limit is not None:
-            cfg.inbox_limit = max(20, min(500, int(req.inbox_limit)))
-        if req.base_dir is not None:
-            cfg.store_policy.base_dir = req.base_dir.strip()
-        if req.naming_pattern is not None:
-            cfg.store_policy.naming_pattern = req.naming_pattern.strip()
-        if req.display_pattern is not None:
-            cfg.store_policy.display_pattern = req.display_pattern.strip()
-        if req.rotate_yearly is not None:
-            cfg.store_policy.rotate_yearly = req.rotate_yearly
-        if req.auto_attach_pst is not None:
-            cfg.store_policy.auto_attach_pst = req.auto_attach_pst
-        if req.max_size_gb is not None:
-            cfg.store_policy.max_size_gb = max(0.5, float(req.max_size_gb))
-        if req.warn_ratio is not None:
-            cfg.store_policy.warn_ratio = max(0.5, min(0.99, float(req.warn_ratio)))
-        if req.active_store_name is not None:
-            existing_path = cfg.store_policy.active_store.path if cfg.store_policy.active_store else ""
-            # Try to resolve real path from mounted stores
-            for st in ws.get_connector().list_stores():
-                if st.name.lower() == req.active_store_name.strip().lower():
-                    existing_path = st.file_path
-                    break
-            cfg.store_policy.active_store = StoreRef(
-                name=req.active_store_name.strip(),
-                path=req.active_store_path if req.active_store_path is not None else existing_path,
-                root_subfolder=(
-                    req.root_subfolder
-                    if req.root_subfolder is not None
-                    else (cfg.store_policy.active_store.root_subfolder if cfg.store_policy.active_store else "")
-                ),
-                status="active",
-            )
-        elif req.root_subfolder is not None and cfg.store_policy.active_store is not None:
-            cfg.store_policy.active_store.root_subfolder = req.root_subfolder.strip()
-        if req.source_store is not None:
-            cfg.source_folders = [
-                SourceFolderConfig(store=req.source_store.strip(), path=(req.source_path or "Inbox").strip())
-            ]
-        ws.save_storage(cfg)
+        with ws.lock:
+            cfg = ws.storage_config
+            if req.me is not None:
+                cfg.me = req.me.strip()
+            if req.inbox_limit is not None:
+                cfg.inbox_limit = max(20, min(500, int(req.inbox_limit)))
+            if req.base_dir is not None:
+                cfg.store_policy.base_dir = req.base_dir.strip()
+            if req.naming_pattern is not None:
+                cfg.store_policy.naming_pattern = req.naming_pattern.strip()
+            if req.display_pattern is not None:
+                cfg.store_policy.display_pattern = req.display_pattern.strip()
+            if req.rotate_yearly is not None:
+                cfg.store_policy.rotate_yearly = req.rotate_yearly
+            if req.auto_attach_pst is not None:
+                cfg.store_policy.auto_attach_pst = req.auto_attach_pst
+            if req.max_size_gb is not None:
+                cfg.store_policy.max_size_gb = max(0.5, float(req.max_size_gb))
+            if req.warn_ratio is not None:
+                cfg.store_policy.warn_ratio = max(0.5, min(0.99, float(req.warn_ratio)))
+            if req.active_store_name is not None:
+                existing_path = cfg.store_policy.active_store.path if cfg.store_policy.active_store else ""
+                # Try to resolve real path from mounted stores
+                for st in ws.get_connector().list_stores():
+                    if st.name.lower() == req.active_store_name.strip().lower():
+                        existing_path = st.file_path
+                        break
+                cfg.store_policy.active_store = StoreRef(
+                    name=req.active_store_name.strip(),
+                    path=req.active_store_path if req.active_store_path is not None else existing_path,
+                    root_subfolder=(
+                        req.root_subfolder
+                        if req.root_subfolder is not None
+                        else (cfg.store_policy.active_store.root_subfolder if cfg.store_policy.active_store else "")
+                    ),
+                    status="active",
+                )
+            elif req.root_subfolder is not None and cfg.store_policy.active_store is not None:
+                cfg.store_policy.active_store.root_subfolder = req.root_subfolder.strip()
+            if req.source_store is not None:
+                cfg.source_folders = [
+                    SourceFolderConfig(store=req.source_store.strip(), path=(req.source_path or "Inbox").strip())
+                ]
+            ws.save_storage(cfg)
         auto_attached = None
         auto_attach_error = None
         try:

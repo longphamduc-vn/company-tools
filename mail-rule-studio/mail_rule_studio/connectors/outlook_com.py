@@ -6,6 +6,7 @@ Supports IMAP, POP3, and Exchange accounts configured inside Outlook Classic plu
 
 from __future__ import annotations
 
+import email.parser
 import os
 import queue
 import shutil
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -28,7 +30,7 @@ from ..core.models import (
 )
 from ..core.store_manager import find_scanpst_hint
 from ..core.yaml_store import iter_tree, normalize_folder_path, rule_display_label
-from .base import MailConnector
+from .base import MailConnector, OperationPendingError
 
 OL_FOLDER_INBOX = 6
 OL_STORE_UNICODE = 2
@@ -39,7 +41,9 @@ PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
 PR_SENDER_EMAIL_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F"
 PR_HASATTACH = "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B"
 PR_MESSAGE_FLAGS = "http://schemas.microsoft.com/mapi/proptag/0x0E070003"
+PR_TRANSPORT_HEADERS = "http://schemas.microsoft.com/mapi/proptag/0x007D001F"
 MSGFLAG_UNSENT = 0x00000008
+DETAIL_BATCH_SIZE = 25
 MRS_PREFIX = "[MRS:"
 
 
@@ -89,6 +93,23 @@ def _resolve_recipients(item: Any) -> tuple[list[str], list[str]]:
     return to_list, cc_list
 
 
+def _read_headers(item: Any) -> dict[str, str]:
+    try:
+        raw = str(item.PropertyAccessor.GetProperty(PR_TRANSPORT_HEADERS) or "")
+    except Exception:
+        return {}
+    return {k: str(v) for k, v in email.parser.HeaderParser().parsestr(raw.lstrip()).items()}
+
+
+def _folder_path_in_store(folder: Any) -> str:
+    """Full path relative to the store root ('\\\\Store\\Projects\\A' -> 'Projects/A')."""
+    full = str(getattr(folder, "FolderPath", "") or "")
+    parts = [p for p in full.split("\\") if p]
+    if len(parts) > 1:
+        return "/".join(parts[1:])
+    return str(getattr(folder, "Name", "") or "")
+
+
 class _OutlookSTAWorker:
     """Dedicated Single-Threaded Apartment worker thread for safe pywin32 COM calls from FastAPI."""
 
@@ -106,7 +127,15 @@ class _OutlookSTAWorker:
         self.start()
         fut: Future[Any] = Future()
         self._queue.put((fn, fut))
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except FutureTimeoutError:
+            if fut.done():
+                return fut.result()
+            if fut.cancel():
+                # Still queued behind another call: it will never run
+                raise TimeoutError("Outlook is busy; the operation was cancelled before it started.") from None
+            raise OperationPendingError(fut) from None
 
     def stop(self) -> None:
         if self._started:
@@ -119,7 +148,7 @@ class _OutlookSTAWorker:
                 fn, fut = self._queue.get()
                 if fn is None:
                     break
-                if fut is not None:
+                if fut is not None and fut.set_running_or_notify_cancel():
                     fut.set_exception(RuntimeError("Outlook Classic COM chỉ chạy trên Windows."))
             return
 
@@ -131,7 +160,7 @@ class _OutlookSTAWorker:
                 fn, fut = self._queue.get()
                 if fn is None:
                     break
-                if fut is not None:
+                if fut is not None and fut.set_running_or_notify_cancel():
                     fut.set_exception(RuntimeError(f"Thiếu thư viện pywin32: {exc}"))
             return
 
@@ -143,6 +172,8 @@ class _OutlookSTAWorker:
                 fn, fut = self._queue.get()
                 if fn is None:
                     break
+                if fut is not None and not fut.set_running_or_notify_cancel():
+                    continue
                 try:
                     if app is None or ns is None:
                         app = win32com.client.Dispatch("Outlook.Application")
@@ -167,6 +198,7 @@ class OutlookCOMConnector(MailConnector):
 
     def __init__(self) -> None:
         self._worker = _OutlookSTAWorker()
+        self._move_warning = ""
 
     def close(self) -> None:
         self._worker.stop()
@@ -263,6 +295,7 @@ class OutlookCOMConnector(MailConnector):
         received_raw = getattr(item, "ReceivedTime", "")
         received_str = received_raw.strftime("%Y-%m-%d %H:%M") if hasattr(received_raw, "strftime") else str(received_raw)
         cats = [c.strip() for c in str(getattr(item, "Categories", "") or "").split(",") if c.strip()]
+        body = str(getattr(item, "Body", "") or "")
         return MailMessage(
             entry_id=str(item.EntryID),
             store_id=store_id,
@@ -274,7 +307,9 @@ class OutlookCOMConnector(MailConnector):
             to=to_list,
             cc=cc_list,
             received_at=received_str,
-            body_preview=str(getattr(item, "Body", "") or "")[:400].strip(),
+            body_preview=body[:400].strip(),
+            body_text=body,
+            headers=_read_headers(item),
             has_attachment=bool(attachments),
             attachments=attachments,
             is_read=not bool(getattr(item, "UnRead", True)),
@@ -528,9 +563,31 @@ class OutlookCOMConnector(MailConnector):
                     attachments=[],
                     is_read=not bool(_get(row, "UnRead", True)),
                     categories=cats,
+                    details_loaded=False,
                 )
             )
         return results
+
+    def load_mail_details(self, mails: list[MailMessage]) -> dict[str, MailMessage]:
+        loaded: dict[str, MailMessage] = {}
+        # Small batches keep the single COM thread responsive for other requests
+        for start in range(0, len(mails), DETAIL_BATCH_SIZE):
+            batch = mails[start : start + DETAIL_BATCH_SIZE]
+
+            def _run(app: Any, ns: Any, batch: list[MailMessage] = batch) -> dict[str, MailMessage]:
+                out: dict[str, MailMessage] = {}
+                for m in batch:
+                    try:
+                        item = ns.GetItemFromID(m.entry_id, m.store_id) if m.store_id else ns.GetItemFromID(m.entry_id)
+                        full = self._mail_item_to_model(item, m.store_name, m.store_id, m.folder_path)
+                    except Exception:
+                        continue
+                    if full is not None:
+                        out[m.entry_id] = full
+                return out
+
+            loaded.update(self._worker.submit(_run, timeout=60.0))
+        return loaded
 
     def fetch_mails(
         self,
@@ -604,7 +661,7 @@ class OutlookCOMConnector(MailConnector):
             store = getattr(parent, "Store", None) if parent is not None else None
             store_name = str(getattr(store, "DisplayName", "") or "")
             resolved_sid = str(getattr(store, "StoreID", "") or store_id)
-            folder_path = str(getattr(parent, "Name", "") or "Inbox")
+            folder_path = (_folder_path_in_store(parent) if parent is not None else "") or "Inbox"
 
             to_list, cc_list = _resolve_recipients(item)
             atts: list[MailAttachmentInfo] = []
@@ -679,7 +736,7 @@ class OutlookCOMConnector(MailConnector):
                         item,
                         str(store.DisplayName),
                         str(store.StoreID),
-                        str(parent.Name),
+                        _folder_path_in_store(parent),
                     )
                     if mail is not None:
                         results.append(mail)
@@ -807,6 +864,15 @@ class OutlookCOMConnector(MailConnector):
     ) -> tuple[str, str, str]:
         full = normalize_folder_path(f"{root_subfolder}/{target_folder_path}" if root_subfolder else target_folder_path)
 
+        self._move_warning = ""
+
+        def _apply_post_actions_safely(msg_item: Any) -> None:
+            # The mail has already moved: raising here would lose the record needed to undo it
+            try:
+                _apply_post_actions(msg_item)
+            except Exception as exc:
+                self._move_warning = f"Mail was moved, but flag/category/read state failed: {exc}"
+
         def _apply_post_actions(msg_item: Any) -> None:
             changed = False
             if actions.mark_read and getattr(msg_item, "UnRead", False):
@@ -868,19 +934,34 @@ class OutlookCOMConnector(MailConnector):
 
             if actions.copy_instead:
                 moved = _copy_without_draft(ns, item, target_folder)
-                _apply_post_actions(moved)
+                _apply_post_actions_safely(moved)
                 return str(moved.EntryID), str(target_store.StoreID), full
 
             if actions.move_to_folder:
                 # ALWAYS Move BEFORE modifying/saving so Outlook IMAP never re-saves source as [Draft]
                 moved = item.Move(target_folder)
-                _apply_post_actions(moved)
+                _apply_post_actions_safely(moved)
                 return str(moved.EntryID), str(target_store.StoreID), full
 
             _apply_post_actions(item)
             return str(item.EntryID), mail.store_id, mail.folder_path
 
         return self._worker.submit(_run, timeout=30.0)
+
+    def pop_move_warning(self) -> str:
+        warning, self._move_warning = self._move_warning, ""
+        return warning
+
+    def delete_copied_mail(self, entry_id: str, store_id: str) -> bool:
+        def _run(app: Any, ns: Any) -> bool:
+            item = ns.GetItemFromID(entry_id, store_id) if store_id else ns.GetItemFromID(entry_id)
+            item.Delete()
+            return True
+
+        try:
+            return bool(self._worker.submit(_run, timeout=30.0))
+        except Exception:
+            return False
 
     def undo_move(
         self,
@@ -1043,11 +1124,12 @@ class OutlookCOMConnector(MailConnector):
                     "message": (
                         f"[Preview] Consolidates {plan['consolidated_conditions']} condition(s) into "
                         f"{len(compiled_rules)} Native Outlook Rule(s) targeting '{target_store_name}'; "
-                        f"{len(runner_only)} condition(s) run via Local Runner."
-                    ),
+                        f"{len(runner_only)} condition(s) run via Local Runner. {plan['precedence_warning']}"
+                    ).strip(),
                 }
 
             # Remove previously managed [MRS:...] rules so rebuild is clean & idempotent
+            target_store = self._find_store(ns, target_store_name)
             to_remove = [
                 str(rules.Item(i).Name)
                 for i in range(1, int(rules.Count) + 1)
@@ -1056,46 +1138,71 @@ class OutlookCOMConnector(MailConnector):
             for rname in to_remove:
                 rules.Remove(rname)
 
-            target_store = self._find_store(ns, target_store_name)
-            created_count = 0
+            created: list[Any] = []
             errors: list[str] = []
 
             for c in compiled_rules:
                 resolved_path = normalize_folder_path(
                     f"{root_subfolder}/{c['target_folder_path']}" if root_subfolder else c["target_folder_path"]
                 )
-                target_folder = self._find_folder(target_store.GetRootFolder(), resolved_path, create_missing=True)
                 rule_name = c["rule_name"][:120]
                 try:
+                    conditions = [
+                        ("SenderAddress", "Address", c["senders"]),
+                        ("Subject", "Text", c["subject_terms"]),
+                        ("Body", "Text", c["body_terms"]),
+                        ("RecipientAddress", "Address", c["recipient_addrs"]),
+                    ]
+                    if not c["has_attachment"] and not any(values for _, _, values in conditions):
+                        raise ValueError("rule has no condition and would match every mail")
+                    target_folder = self._find_folder(target_store.GetRootFolder(), resolved_path, create_missing=True)
                     ol_rule = rules.Create(rule_name, OL_RULE_RECEIVE)
-                    if c["senders"]:
-                        ol_rule.Conditions.SenderAddress.Enabled = True
-                        ol_rule.Conditions.SenderAddress.Address = c["senders"]
-                    if c["subject_terms"]:
-                        ol_rule.Conditions.Subject.Enabled = True
-                        ol_rule.Conditions.Subject.Text = c["subject_terms"]
-                    if c["body_terms"]:
-                        ol_rule.Conditions.Body.Enabled = True
-                        ol_rule.Conditions.Body.Text = c["body_terms"]
-                    if c["recipient_addrs"]:
-                        ol_rule.Conditions.RecipientAddress.Enabled = True
-                        ol_rule.Conditions.RecipientAddress.Address = c["recipient_addrs"]
+                    # Value first, then Enabled: Outlook rejects enabling an empty condition/action
+                    for cond_name, attr, values in conditions:
+                        if values:
+                            cond = getattr(ol_rule.Conditions, cond_name)
+                            setattr(cond, attr, values)
+                            cond.Enabled = True
                     if c["has_attachment"]:
                         ol_rule.Conditions.HasAttachment.Enabled = True
 
                     actions = c["actions"]
                     if actions.get("move_to_folder", True):
-                        ol_rule.Actions.MoveToFolder.Enabled = True
                         ol_rule.Actions.MoveToFolder.Folder = target_folder
+                        ol_rule.Actions.MoveToFolder.Enabled = True
                     if actions.get("mark_read"):
                         ol_rule.Actions.MarkAsRead.Enabled = True
-                    if actions.get("stop_processing", True):
-                        ol_rule.Actions.Stop.Enabled = True
+                    # First match wins, exactly like the Local Rule Runner
+                    ol_rule.Actions.Stop.Enabled = True
                     ol_rule.Enabled = True
-                    created_count += 1
+                    created.append(ol_rule)
                 except Exception as exc:
                     errors.append(f"{rule_name}: {exc}")
 
+            if not errors:
+                try:
+                    # Rules.Create puts each new rule first, so the order must be set explicitly
+                    for position, ol_rule in enumerate(created, start=1):
+                        ol_rule.ExecutionOrder = position
+                except Exception as exc:
+                    errors.append(f"Could not set rule order: {exc}")
+
+            if errors:
+                # Nothing is saved: the rules already in Outlook stay exactly as they were
+                return {
+                    "supported": True,
+                    "dry_run": False,
+                    "target_store": target_store_name,
+                    "synced_count": 0,
+                    "consolidated_conditions": plan["consolidated_conditions"],
+                    "skipped_runner_only": len(runner_only),
+                    "compiled_rules": compiled_rules,
+                    "runner_only_rules": runner_only,
+                    "errors": errors,
+                    "message": f"Native rules were NOT changed because of {len(errors)} error(s): {'; '.join(errors[:3])}",
+                }
+
+            created_count = len(created)
             rules.Save()
             return {
                 "supported": True,
@@ -1109,8 +1216,8 @@ class OutlookCOMConnector(MailConnector):
                 "errors": errors,
                 "message": (
                     f"Rebuilt {created_count} consolidated Native Outlook Rule(s) "
-                    f"(from {plan['consolidated_conditions']} condition(s)) targeting '{target_store_name}'."
-                ),
+                    f"(from {plan['consolidated_conditions']} condition(s)) targeting '{target_store_name}'. {plan['precedence_warning']}"
+                ).strip(),
             }
 
         return self._worker.submit(_run, timeout=45.0)

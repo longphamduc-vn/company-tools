@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import uuid
-from datetime import date, datetime
 import email.utils
+import functools
+import threading
 import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
-from ..connectors.base import MailConnector
+from ..connectors.base import MailConnector, OperationPendingError
 from ..connectors.outlook_com import OutlookCOMConnector
 from ..connectors.sandbox import SandboxConnector
 from .audit_log import AuditLogStore
@@ -35,8 +39,9 @@ from .models import (
     SuggestedRuleOption,
     TeamSource,
     TreeMetadata,
+    TreeNode,
 )
-from .rule_engine import evaluate_rule_entry, match_mail, run_dry_run
+from .rule_engine import entry_needs_details, evaluate_rule_entry, mail_needs_details, match_mail, run_dry_run
 from .store_manager import (
     default_pst_base_dir,
     detect_year_rollover_needed,
@@ -48,6 +53,7 @@ from .store_manager import (
 from .yaml_store import (
     add_folder,
     apply_import_yaml,
+    atomic_write_text,
     build_effective_document,
     canonical_rule_key,
     delete_folder,
@@ -138,6 +144,31 @@ metadata:
 tree: {}
 """
 
+DEMO_ME_EMAIL = "nguyenvana@company.com"
+DETAILS_CACHE_MAX = 3000
+RUN_BUSY_MESSAGE = "Một lượt chạy khác đang di chuyển mail, hãy đợi nó xong."
+
+
+@dataclass
+class MoveJob:
+    mail: MailMessage
+    target_folder_path: str
+    actions: ActionConfig
+    matched_folder: str
+    rule_label: str
+    summary: str
+
+
+def _locked(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize read-modify-write cycles on the YAML files (FastAPI runs requests in parallel threads)."""
+
+    @functools.wraps(fn)
+    def wrapper(self: "WorkspaceManager", *args: Any, **kwargs: Any) -> Any:
+        with self.lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
 
 class WorkspaceManager:
     """Owns persistent YAML files, SQLite audit DB, and the active MailConnector.
@@ -161,10 +192,13 @@ class WorkspaceManager:
         )
         self.samples_dir = Path(samples_dir) if samples_dir else None
 
+        self.lock = threading.RLock()
+        self._run_lock = threading.Lock()
+        self._details_cache: dict[str, MailMessage] = {}
         self._sandbox = SandboxConnector()
         self._outlook: Optional[OutlookCOMConnector] = None
         self._dropped_mail_cache: dict[str, MailMessage] = {}
-        self._inbox_cache: Optional[tuple[float, str, str, list[MailMessage]]] = None
+        self._inbox_cache: Optional[tuple[float, str, str, int, list[MailMessage]]] = None
         self._inbox_cache_ttl_s: float = 15.0
 
         self._active_mode: str = "demo" if mode == "demo" else "real"
@@ -184,10 +218,7 @@ class WorkspaceManager:
     def _ensure_initialized(self) -> None:
         is_demo = self._active_mode == "demo"
         if not self.personal_rules_path.exists():
-            self.personal_rules_path.write_text(
-                STARTER_RULES_YAML if is_demo else EMPTY_REAL_RULES_YAML,
-                encoding="utf-8",
-            )
+            atomic_write_text(self.personal_rules_path, STARTER_RULES_YAML if is_demo else EMPTY_REAL_RULES_YAML)
 
         if not self.storage_config_path.exists():
             default_store_dir = default_pst_base_dir()
@@ -234,6 +265,7 @@ class WorkspaceManager:
                 )
             save_storage_config(self.storage_config_path, cfg)
 
+    @_locked
     def _auto_discover_real_outlook_defaults(
         self,
         status: Optional[dict[str, Any]] = None,
@@ -249,8 +281,12 @@ class WorkspaceManager:
         if not st.get("connected"):
             return
 
+        # Settings left over from the sandbox demo may be replaced; the user's own choices may not
+        demo_leftover = cfg.me.strip().lower() == DEMO_ME_EMAIL or any(
+            sf.store.lower().startswith(DEMO_ME_EMAIL) for sf in cfg.source_folders
+        )
         changed = False
-        if (not cfg.me or cfg.me.strip().lower() == "nguyenvana@company.com") and st.get("primary_smtp"):
+        if (not cfg.me or cfg.me.strip().lower() == DEMO_ME_EMAIL) and st.get("primary_smtp"):
             cfg.me = str(st["primary_smtp"])
             changed = True
 
@@ -274,8 +310,22 @@ class WorkspaceManager:
                     cfg.source_folders = [SourceFolderConfig(store=sources[0]["store"], path=sources[0]["path"])]
                     changed = True
 
-            # Heal empty OR stale active_store (e.g. removed PST or old sandbox Mail_2027_01)
+            # Fill an empty active_store, or one left over from the sandbox
             active_ref = cfg.store_policy.active_store
+            by_path = next(
+                (
+                    s
+                    for s in stores
+                    if active_ref
+                    and active_ref.path
+                    and s.file_path.strip().lower() == active_ref.path.strip().lower()
+                ),
+                None,
+            )
+            if active_ref and by_path and active_ref.name.strip().lower() not in valid_store_names:
+                # Same file, renamed in Outlook
+                active_ref.name = by_path.name
+                changed = True
             active_valid = bool(
                 active_ref
                 and (
@@ -283,7 +333,9 @@ class WorkspaceManager:
                     or (active_ref.path and active_ref.path.strip().lower() in valid_store_paths)
                 )
             )
-            if not active_valid:
+            # A chosen PST that is merely unmounted must never be swapped for another store
+            keep_unmounted = bool(active_ref and active_ref.path.lower().endswith(".pst") and not demo_leftover)
+            if not active_valid and not keep_unmounted:
                 pst_stores = [s for s in stores if s.store_type == "pst" and s.status != "error"]
                 if pst_stores:
                     pick = sorted(pst_stores, key=lambda s: s.name.lower())[-1]
@@ -301,6 +353,7 @@ class WorkspaceManager:
             self.save_storage(cfg)
             self.invalidate_inbox_cache()
 
+    @_locked
     def clear_workspace_tree(self) -> RulesDocument:
         """Reset current profile's personal-rules.yaml to a clean empty tree."""
         blank = parse_rules_yaml(EMPTY_REAL_RULES_YAML, source_layer="personal")
@@ -334,6 +387,7 @@ class WorkspaceManager:
             return self._outlook
         return self._sandbox
 
+    @_locked
     def switch_connector(self, name: str) -> dict[str, Any]:
         if name not in ("sandbox", "outlook_com"):
             raise ValueError("Connector must be 'sandbox' or 'outlook_com'.")
@@ -405,7 +459,7 @@ class WorkspaceManager:
                 to=list(m.to),
                 cc=list(m.cc),
                 received_at=m.received_at,
-                body_text=m.body_preview,
+                body_text=m.body_text or m.body_preview,
                 body_html="",
                 has_attachment=m.has_attachment or bool(atts),
                 attachments=atts,
@@ -417,8 +471,12 @@ class WorkspaceManager:
     def open_mail_in_client(self, entry_id: str, store_id: str = "") -> bool:
         return self.get_connector().open_mail_in_client(entry_id=entry_id, store_id=store_id)
 
-    def ensure_active_store_attached(self) -> Optional[dict[str, Any]]:
-        """Auto-attach the configured active .pst file into Outlook if auto_attach_pst is enabled and unmounted."""
+    @_locked
+    def ensure_active_store_attached(self, create_missing: bool = True) -> Optional[dict[str, Any]]:
+        """Auto-attach the configured active .pst file into Outlook if auto_attach_pst is enabled and unmounted.
+
+        With `create_missing=False` a file that is gone from disk is not recreated as an empty PST.
+        """
         cfg = self.storage_config
         active = cfg.store_policy.active_store
         if not cfg.store_policy.auto_attach_pst or active is None:
@@ -436,11 +494,65 @@ class WorkspaceManager:
             or (s.file_path and s.file_path.strip().lower() == want_path)
             for s in mounted
         )
-        if already:
+        if already or (not create_missing and not Path(active.path).exists()):
             return None
         info = conn.create_and_mount_store(active.name or Path(active.path).stem, active.path)
+        if info.name != active.name:
+            active.name = info.name
+            self.save_storage(cfg)
         return info.model_dump()
 
+    def _active_store_is_mounted(self, stores: list[Any]) -> bool:
+        active = self.storage_config.store_policy.active_store
+        if active is None:
+            return False
+        name, path = active.name.strip().lower(), active.path.strip().lower()
+        return any(s.name.strip().lower() == name or (path and s.file_path.strip().lower() == path) for s in stores)
+
+    def _hydrate(self, mails: list[MailMessage], needs: Callable[[MailMessage], bool]) -> list[MailMessage]:
+        """Load full content for the mails whose rules depend on it (the fast reader skips it)."""
+        wanted = [m for m in mails if needs(m)]
+        if not wanted:
+            return mails
+        details = {m.entry_id: self._details_cache[m.entry_id] for m in wanted if m.entry_id in self._details_cache}
+        missing = [m for m in wanted if m.entry_id not in details]
+        if missing:
+            try:
+                fetched = self.get_connector().load_mail_details(missing)
+            except Exception:
+                # Undecided mails keep details_loaded=False, so their rules do not fire
+                fetched = {}
+            if len(self._details_cache) + len(fetched) > DETAILS_CACHE_MAX:
+                self._details_cache.clear()
+            self._details_cache.update(fetched)
+            details.update(fetched)
+        out: list[MailMessage] = []
+        for m in mails:
+            full = details.get(m.entry_id)
+            if full is None:
+                out.append(m)
+                continue
+            out.append(
+                m.model_copy(
+                    update={
+                        "to": list(full.to),
+                        "cc": list(full.cc),
+                        "attachments": list(full.attachments),
+                        "has_attachment": m.has_attachment or full.has_attachment,
+                        "body_preview": full.body_preview,
+                        "body_text": full.body_text,
+                        "headers": dict(full.headers),
+                        "details_loaded": True,
+                    }
+                )
+            )
+        return out
+
+    def hydrate_for_rules(self, doc: RulesDocument, mails: list[MailMessage]) -> list[MailMessage]:
+        me = self.storage_config.me
+        return self._hydrate(mails, lambda m: mail_needs_details(doc, m, me_email=me))
+
+    @_locked
     def attach_pst_store(
         self,
         file_path: str,
@@ -492,7 +604,13 @@ class WorkspaceManager:
         source_path: str = "",
         limit: int = 100,
         force_refresh: bool = False,
+        include_dropped: bool = False,
     ) -> list[MailMessage]:
+        """Fetch source-folder mails.
+
+        `include_dropped` also lists grabbed/uploaded mails. They are for display and rule suggestions
+        only: they may live elsewhere (or nowhere) in Outlook, so they must never be executed on.
+        """
         s_store, s_path = self.active_source_folder()
         use_store = source_store or s_store
         use_path = source_path or s_path
@@ -503,9 +621,10 @@ class WorkspaceManager:
             and self._active_mode == "real"
             and self._inbox_cache is not None
         ):
-            ts_cached, c_store, c_path, c_mails = self._inbox_cache
+            ts_cached, c_store, c_path, c_limit, c_mails = self._inbox_cache
             if (
                 (time.monotonic() - ts_cached) < self._inbox_cache_ttl_s
+                and c_limit >= limit
                 and c_store.lower() == use_store.lower()
                 and c_path.lower() == use_path.lower()
             ):
@@ -515,8 +634,7 @@ class WorkspaceManager:
         else:
             mails = self._fetch_inbox_live(use_store, use_path, limit)
 
-        # Include any uploaded dropped files when running in Outlook mode too
-        if self.storage_config.connector == "outlook_com" and self._dropped_mail_cache:
+        if include_dropped and self.storage_config.connector == "outlook_com" and self._dropped_mail_cache:
             existing_ids = {m.entry_id for m in mails}
             for dm in self._dropped_mail_cache.values():
                 if dm.entry_id not in existing_ids:
@@ -532,7 +650,7 @@ class WorkspaceManager:
             fallback_to_default_inbox=True,
         )
         if self._active_mode == "real":
-            self._inbox_cache = (time.monotonic(), use_store, use_path, [m.model_copy(deep=True) for m in mails])
+            self._inbox_cache = (time.monotonic(), use_store, use_path, limit, [m.model_copy(deep=True) for m in mails])
         return mails
 
     def get_full_state(self, force_refresh_mails: bool = False) -> dict[str, Any]:
@@ -547,6 +665,12 @@ class WorkspaceManager:
         if status.get("connected"):
             try:
                 raw_stores = conn.list_stores()
+                if self._active_mode == "real":
+                    try:
+                        if self.ensure_active_store_attached(create_missing=False):
+                            raw_stores = conn.list_stores()
+                    except Exception as exc:
+                        warnings.append(f"Could not attach the active PST: {exc}")
                 source_folders = conn.list_source_folders()
                 if self._active_mode == "real":
                     self._auto_discover_real_outlook_defaults(
@@ -555,7 +679,14 @@ class WorkspaceManager:
                         live_sources=source_folders,
                     )
                 limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
-                mails = self.fetch_inbox_mails(limit=limit, force_refresh=force_refresh_mails)
+                active_ref = self.storage_config.store_policy.active_store
+                if active_ref and not self._active_store_is_mounted(raw_stores):
+                    warnings.append(
+                        f"Active store '{active_ref.name}' is not open in Outlook ({active_ref.path}). "
+                        "Attach it or choose another store; rules will not run until then."
+                    )
+                mails = self.fetch_inbox_mails(limit=limit, force_refresh=force_refresh_mails, include_dropped=True)
+                mails = self.hydrate_for_rules(eff_doc, mails)
             except Exception as exc:
                 warnings.append(f"Connector read warning: {exc}")
 
@@ -581,7 +712,7 @@ class WorkspaceManager:
             enriched_mails.append(row)
 
         conflicts = detect_conflicts(eff_doc, dry_run=dry_run)
-        compat = analyze_native_compatibility(eff_doc)
+        compat = analyze_native_compatibility(eff_doc, me_email=cfg.me)
         native_plan = compile_native_rules_plan(eff_doc, me_email=cfg.me)
         runs = self.audit.list_runs(limit=10)
 
@@ -644,6 +775,8 @@ class WorkspaceManager:
         for mid in mail_ids:
             if mid in by_id:
                 dropped.append(by_id[mid])
+        # Recipient suggestions need real addresses, not the display names of the fast reader
+        dropped = self._hydrate(dropped, lambda m: not m.details_loaded)
         return suggest_rules_for_mails(
             dropped_mails=dropped,
             corpus=inbox,
@@ -659,6 +792,14 @@ class WorkspaceManager:
         node = find_node(eff.tree, norm)
         return node is not None and node.source_layer in ("team", "team_override")
 
+    def _team_node(self, personal: RulesDocument, folder_path: str) -> Any:
+        """The branch as shipped by the team YAML, before any personal change."""
+        team_only, _ = build_effective_document(
+            RulesDocument(team_sources=personal.team_sources), base_dir=self.data_dir
+        )
+        return find_node(team_only.tree, folder_path)
+
+    @_locked
     def create_folder_node(self, parent_path: str, name: str) -> tuple[RulesDocument, str]:
         doc = self.personal_doc
         parent_norm = normalize_folder_path(parent_path)
@@ -671,6 +812,7 @@ class WorkspaceManager:
         self.save_personal_doc(doc)
         return doc, created_path
 
+    @_locked
     def update_folder_node(
         self,
         folder_path: str,
@@ -684,16 +826,32 @@ class WorkspaceManager:
     ) -> RulesDocument:
         doc = self.personal_doc
         norm = normalize_folder_path(folder_path)
-        if self._is_team_only_branch(doc, norm):
+        team_node = self._team_node(doc, norm)
+        if team_node is not None:
+            # Settings of a team branch live in `overrides`, even when personal subfolders sit under it.
+            # Only differences are stored, so later team updates still come through.
+            if new_name and new_name.strip() != team_node.name:
+                raise ValueError("Không thể đổi tên nhánh của Team (hãy dùng remap_folder).")
             ov = doc.overrides.get(norm, BranchOverride())
+            personal_node = find_node(doc.tree, norm) or TreeNode(name=team_node.name)
             if enabled is not None:
-                ov.enabled = enabled
-            if priority is not None:
-                ov.priority = priority
+                ov.enabled = enabled if enabled != team_node.enabled else None
+                personal_node.enabled = True
             if clear_priority:
                 ov.priority = None
+                personal_node.priority = None
+            elif priority is not None:
+                ov.priority = priority if priority != team_node.priority else None
+                personal_node.priority = None
+            if inherit_parent is not None:
+                ov.inherit_parent = inherit_parent if inherit_parent != team_node.inherit_parent else None
+                personal_node.inherit_parent = False
+            if actions is not None:
+                ov.actions = actions if actions != team_node.actions else None
+                personal_node.actions = ActionConfig()
             if remap_folder is not None:
                 ov.remap_folder = normalize_folder_path(remap_folder) or None
+                personal_node.remapped_folder = None
             doc.overrides[norm] = ov
             self.save_personal_doc(doc)
             return doc
@@ -718,12 +876,14 @@ class WorkspaceManager:
         self.save_personal_doc(doc)
         return doc
 
+    @_locked
     def move_folder_node(self, source_path: str, target_parent_path: str) -> RulesDocument:
         doc = self.personal_doc
         move_folder(doc.tree, source_path, target_parent_path)
         self.save_personal_doc(doc)
         return doc
 
+    @_locked
     def remove_folder_node(self, folder_path: str) -> RulesDocument:
         doc = self.personal_doc
         norm = normalize_folder_path(folder_path)
@@ -738,6 +898,7 @@ class WorkspaceManager:
         self.save_personal_doc(doc)
         return doc
 
+    @_locked
     def add_rules_to_folder(
         self,
         folder_path: str,
@@ -783,6 +944,7 @@ class WorkspaceManager:
         self.save_personal_doc(doc)
         return doc, norm
 
+    @_locked
     def update_rule_in_folder(self, folder_path: str, rule_id: str, raw_rule: Any) -> RulesDocument:
         doc = self.personal_doc
         norm = normalize_folder_path(folder_path)
@@ -797,6 +959,7 @@ class WorkspaceManager:
         self.save_personal_doc(doc)
         return doc
 
+    @_locked
     def delete_rule_from_folder(self, folder_path: str, rule_id: str) -> RulesDocument:
         doc = self.personal_doc
         norm = normalize_folder_path(folder_path)
@@ -877,6 +1040,7 @@ class WorkspaceManager:
             cutoff = date.fromisoformat(since_date.strip()[:10])
 
         def _filter_matches(raw_mails: list[MailMessage]) -> list[MailMessage]:
+            raw_mails = self._hydrate(raw_mails, lambda m: entry_needs_details(rule, m, eff.variables, cfg.me))
             matched: list[MailMessage] = []
             for m in raw_mails:
                 if not evaluate_rule_entry(rule, m, eff.variables, me_email=cfg.me):
@@ -959,6 +1123,7 @@ class WorkspaceManager:
             ],
         }
 
+    @_locked
     def move_rule(
         self,
         source_path: str,
@@ -972,6 +1137,9 @@ class WorkspaceManager:
         dst_norm = normalize_folder_path(target_path)
         if src_norm.lower() == dst_norm.lower():
             return self.personal_doc, None
+
+        if migrate_existing and self._run_lock.locked():
+            raise ValueError(RUN_BUSY_MESSAGE)
 
         # Resolve rule & optional migration candidates BEFORE mutating YAML
         eff, src_node, rule_snapshot = self._find_effective_rule(src_norm, rule_id)
@@ -1008,66 +1176,31 @@ class WorkspaceManager:
             return updated_doc, None
 
         # 2. Retroactively move matched old emails on Active Store (+ optional Inbox) & record in SQLite Undo Log
-        cfg = self.storage_config
-        conn = self.get_connector()
-        active_store = self.active_store_name()
-        root_sub = self.active_root_subfolder()
         target_rel = normalize_folder_path(dst_eff_node.remapped_folder or dst_norm)
-        move_actions = ActionConfig(move_to_folder=True, copy_instead=False, stop_processing=True)
-
-        run_id = f"mig_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        records: list[ExecutionMoveRecord] = []
-        errors: list[str] = []
         rlabel = rule_display_label(rule_snapshot)
-
-        for mail in migration_mails:
-            try:
-                new_eid, new_sid, resolved_target = conn.move_mail(
-                    mail=mail,
-                    target_store_name=active_store,
-                    target_folder_path=target_rel,
-                    actions=move_actions,
-                    root_subfolder=root_sub,
-                )
-                records.append(
-                    ExecutionMoveRecord(
-                        run_id=run_id,
-                        old_entry_id=mail.entry_id,
-                        old_store_id=mail.store_id,
-                        old_folder_path=mail.folder_path,
-                        new_entry_id=new_eid,
-                        new_store_id=new_sid,
-                        new_folder_path=resolved_target,
-                        subject=mail.subject,
-                        sender_email=mail.sender_email,
-                        matched_folder=dst_norm,
-                        matched_rule_label=f"Di trú rule: {rlabel}",
-                        action_summary=f"Migrate {old_store_folder} -> {resolved_target}",
-                    )
-                )
-            except Exception as exc:
-                errors.append(f"'{mail.subject}': {exc}")
-
-        summary = ExecutionRunSummary(
-            run_id=run_id,
-            timestamp=datetime.now().isoformat(timespec="seconds"),
-            connector=cfg.connector,
-            source_folder=f"Migrate ({rlabel}): {src_norm} -> {dst_norm}",
-            active_store=active_store,
-            total_scanned=len(migration_mails),
-            total_moved=len(records),
-            total_errors=len(errors),
-            status="completed_with_errors" if errors else "completed",
-            errors=errors,
-            records=records,
-        )
-        if records or errors:
-            self.audit.save_run(summary)
-        self.invalidate_inbox_cache()
+        jobs = [
+            MoveJob(
+                mail=mail,
+                target_folder_path=target_rel,
+                actions=ActionConfig(move_to_folder=True, copy_instead=False, stop_processing=True),
+                matched_folder=dst_norm,
+                rule_label=f"Di trú rule: {rlabel}",
+                summary=f"Migrate {old_store_folder} -> {target_rel}",
+            )
+            for mail in migration_mails
+        ]
+        with self._exclusive_run():
+            summary = self._run_moves(
+                jobs,
+                run_prefix="mig",
+                source_folder=f"Migrate ({rlabel}): {src_norm} -> {dst_norm}",
+                total_scanned=len(migration_mails),
+            )
         return updated_doc, summary
 
+    @_locked
     def save_raw_personal_yaml(self, yaml_text: str) -> RulesDocument:
-        parsed = parse_rules_yaml(yaml_text, source_layer="personal")
+        parsed = parse_rules_yaml(yaml_text, source_layer="personal", strict=True)
         self.save_personal_doc(parsed)
         return parsed
 
@@ -1075,6 +1208,7 @@ class WorkspaceManager:
     # Team Sources, Export & Import Diff
     # -----------------------------------------------------------------------
 
+    @_locked
     def update_team_sources(self, sources: list[TeamSource]) -> RulesDocument:
         doc = self.personal_doc
         doc.team_sources = sources
@@ -1107,6 +1241,7 @@ class WorkspaceManager:
         eff_doc, _ = self.effective_doc()
         return preview_import_yaml(eff_doc, yaml_text, mount_under=mount_under)
 
+    @_locked
     def apply_import(
         self,
         yaml_text: str,
@@ -1135,7 +1270,13 @@ class WorkspaceManager:
 
     def execute_dry_run(self, source_store: str = "", source_path: str = "") -> dict[str, Any]:
         eff_doc, warnings = self.effective_doc()
-        mails = self.fetch_inbox_mails(source_store=source_store, source_path=source_path, limit=200)
+        limit = self.storage_config.run_scan_limit
+        mails = self.fetch_inbox_mails(
+            source_store=source_store, source_path=source_path, limit=limit, force_refresh=True
+        )
+        if len(mails) >= limit:
+            warnings.append(f"Only the newest {limit} emails are scanned per run (run_scan_limit).")
+        mails = self.hydrate_for_rules(eff_doc, mails)
         report = run_dry_run(eff_doc, mails, active_store_name=self.active_store_name(), me_email=self.storage_config.me)
         conflicts = detect_conflicts(eff_doc, dry_run=report)
         return {
@@ -1144,119 +1285,203 @@ class WorkspaceManager:
             "warnings": warnings,
         }
 
+    @contextmanager
+    def _exclusive_run(self) -> Iterator[None]:
+        if not self._run_lock.acquire(blocking=False):
+            raise ValueError(RUN_BUSY_MESSAGE)
+        try:
+            yield
+        finally:
+            self._run_lock.release()
+
+    def _run_moves(
+        self,
+        jobs: list[MoveJob],
+        run_prefix: str,
+        source_folder: str,
+        total_scanned: int,
+        errors: Optional[list[str]] = None,
+    ) -> ExecutionRunSummary:
+        """Move/copy mails one by one, persisting each undo record as soon as the mail has moved."""
+        conn = self.get_connector()
+        audit = self.audit
+        errors = list(errors or [])
+        summary = ExecutionRunSummary(
+            run_id=f"{run_prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}",
+            timestamp=datetime.now().isoformat(timespec="seconds"),
+            connector=self.storage_config.connector,
+            source_folder=source_folder,
+            active_store=self.active_store_name(),
+            total_scanned=total_scanned,
+            total_moved=0,
+            status="running",
+        )
+        if jobs or errors:
+            audit.save_run(summary)
+
+        def _record(job: MoveJob, result: tuple[str, str, str]) -> ExecutionMoveRecord:
+            new_eid, new_sid, resolved_target = result
+            actions = job.actions
+            return ExecutionMoveRecord(
+                run_id=summary.run_id,
+                old_entry_id=job.mail.entry_id,
+                old_store_id=job.mail.store_id,
+                old_folder_path=job.mail.folder_path,
+                new_entry_id=new_eid,
+                new_store_id=new_sid,
+                new_folder_path=resolved_target,
+                subject=job.mail.subject,
+                sender_email=job.mail.sender_email,
+                matched_folder=job.matched_folder,
+                matched_rule_label=job.rule_label,
+                action_summary=job.summary,
+                operation="copy" if actions.copy_instead else ("move" if actions.move_to_folder else "in_place"),
+            )
+
+        def _record_late(job: MoveJob, fut: Any) -> None:
+            if not fut.cancelled() and fut.exception() is None:
+                audit.add_record(_record(job, fut.result()))
+                self.invalidate_inbox_cache()
+
+        root_sub = self.active_root_subfolder()
+        for job in jobs:
+            where = f"'{job.mail.subject}' -> '{job.target_folder_path}'"
+            try:
+                result = conn.move_mail(
+                    mail=job.mail,
+                    target_store_name=summary.active_store,
+                    target_folder_path=job.target_folder_path,
+                    actions=job.actions,
+                    root_subfolder=root_sub,
+                )
+            except OperationPendingError as exc:
+                # Outlook is stuck on this mail: stop here, but still log the move if it completes later
+                exc.future.add_done_callback(functools.partial(_record_late, job))
+                errors.append(f"{where}: {exc} Run stopped.")
+                break
+            except Exception as exc:
+                errors.append(f"{where}: {exc}")
+                continue
+            rec = _record(job, result)
+            audit.add_record(rec)
+            summary.records.append(rec)
+            warning = conn.pop_move_warning()
+            if warning:
+                errors.append(f"{where}: {warning}")
+            if rec.operation == "move":
+                self._dropped_mail_cache.pop(job.mail.entry_id, None)
+
+        summary.total_moved = len(summary.records)
+        summary.total_errors = len(errors)
+        summary.errors = errors
+        summary.status = "completed_with_errors" if errors else "completed"
+        audit.finish_run(summary.run_id, summary.status, summary.total_errors)
+        self.invalidate_inbox_cache()
+        return summary
+
     def execute_rules(
         self,
         source_store: str = "",
         source_path: str = "",
         only_entry_ids: Optional[list[str]] = None,
     ) -> ExecutionRunSummary:
-        self.ensure_active_store_attached()
-        eff_doc, _ = self.effective_doc()
-        cfg = self.storage_config
-        conn = self.get_connector()
-        s_store, s_path = self.active_source_folder()
-        use_store = source_store or s_store
-        use_path = source_path or s_path
-        active_store = self.active_store_name()
-        root_sub = self.active_root_subfolder()
+        with self._exclusive_run():
+            self.ensure_active_store_attached(create_missing=False)
+            active_store = self.active_store_name()
+            if not self._active_store_is_mounted(self.get_connector().list_stores()):
+                raise ValueError(f"Store đích '{active_store or '(chưa chọn)'}' chưa được mở trong Outlook.")
+            eff_doc, _ = self.effective_doc()
+            me = self.storage_config.me
+            s_store, s_path = self.active_source_folder()
+            use_store = source_store or s_store
+            use_path = source_path or s_path
 
-        mails = self.fetch_inbox_mails(source_store=use_store, source_path=use_path, limit=200)
-        if only_entry_ids:
-            want = set(only_entry_ids)
-            mails = [m for m in mails if m.entry_id in want]
+            mails = self.fetch_inbox_mails(
+                source_store=use_store,
+                source_path=use_path,
+                limit=self.storage_config.run_scan_limit,
+                force_refresh=True,
+            )
+            if only_entry_ids:
+                want = set(only_entry_ids)
+                mails = [m for m in mails if m.entry_id in want]
+            mails = self.hydrate_for_rules(eff_doc, mails)
 
-        run_id = f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        records: list[ExecutionMoveRecord] = []
-        errors: list[str] = []
-
-        for mail in mails:
-            hits = match_mail(eff_doc, mail, me_email=cfg.me)
-            if not hits:
-                continue
-            primary = hits[0]
-            try:
-                new_eid, new_sid, resolved_target = conn.move_mail(
-                    mail=mail,
-                    target_store_name=active_store,
-                    target_folder_path=primary.target_folder_path,
-                    actions=primary.actions,
-                    root_subfolder=root_sub,
-                )
-                act_parts = ["Copy" if primary.actions.copy_instead else "Move"]
-                if primary.actions.mark_read:
+            already_copied = self.audit.copied_keys()
+            jobs: list[MoveJob] = []
+            errors: list[str] = []
+            for mail in mails:
+                if mail_needs_details(eff_doc, mail, me_email=me):
+                    errors.append(f"'{mail.subject}': could not read the full email, skipped.")
+                    continue
+                hits = match_mail(eff_doc, mail, me_email=me)
+                if not hits:
+                    continue
+                primary = hits[0]
+                actions = primary.actions
+                if actions.copy_instead and (mail.entry_id, primary.folder_path.lower()) in already_copied:
+                    continue
+                act_parts = ["Copy" if actions.copy_instead else "Move"]
+                if actions.mark_read:
                     act_parts.append("MarkRead")
-                if primary.actions.flag:
+                if actions.flag:
                     act_parts.append("Flag")
-                if primary.actions.category:
-                    act_parts.append(f"Cat:{primary.actions.category}")
-
-                records.append(
-                    ExecutionMoveRecord(
-                        run_id=run_id,
-                        old_entry_id=mail.entry_id,
-                        old_store_id=mail.store_id,
-                        old_folder_path=mail.folder_path,
-                        new_entry_id=new_eid,
-                        new_store_id=new_sid,
-                        new_folder_path=resolved_target,
-                        subject=mail.subject,
-                        sender_email=mail.sender_email,
+                if actions.category:
+                    act_parts.append(f"Cat:{actions.category}")
+                jobs.append(
+                    MoveJob(
+                        mail=mail,
+                        target_folder_path=primary.target_folder_path,
+                        actions=actions,
                         matched_folder=primary.folder_path,
-                        matched_rule_label=primary.rule_label,
-                        action_summary=" + ".join(act_parts),
+                        rule_label=primary.rule_label,
+                        summary=" + ".join(act_parts),
                     )
                 )
-            except Exception as exc:
-                errors.append(f"'{mail.subject}' -> '{primary.target_folder_path}': {exc}")
 
-        summary = ExecutionRunSummary(
-            run_id=run_id,
-            timestamp=datetime.now().isoformat(timespec="seconds"),
-            connector=cfg.connector,
-            source_folder=f"{use_store}/{use_path}".strip("/"),
-            active_store=active_store,
-            total_scanned=len(mails),
-            total_moved=len(records),
-            total_errors=len(errors),
-            status="completed_with_errors" if errors else "completed",
-            errors=errors,
-            records=records,
-        )
-        if records or errors:
-            self.audit.save_run(summary)
-        self.invalidate_inbox_cache()
-        return summary
+            return self._run_moves(
+                jobs,
+                run_prefix="run",
+                source_folder=f"{use_store}/{use_path}".strip("/"),
+                total_scanned=len(mails),
+                errors=errors,
+            )
 
     def undo_run(self, run_id: str) -> dict[str, Any]:
-        run = self.audit.get_run(run_id)
-        if run is None:
-            raise ValueError(f"Không tìm thấy lịch sử chạy '{run_id}'.")
-        conn = self.get_connector()
-        restored = 0
-        failed: list[str] = []
-        for rec in run.records:
-            if rec.undone:
-                continue
-            ok = conn.undo_move(
-                new_entry_id=rec.new_entry_id,
-                new_store_id=rec.new_store_id,
-                old_store_id=rec.old_store_id,
-                old_folder_path=rec.old_folder_path,
-            )
-            if ok:
-                if rec.id is not None:
-                    self.audit.mark_record_undone(rec.id)
-                restored += 1
-            else:
-                failed.append(f"Không tìm thấy mail '{rec.subject}' tại '{rec.new_folder_path}'.")
-        if restored > 0 and not failed:
-            self.audit.mark_run_undone(run_id)
-        self.invalidate_inbox_cache()
-        return {
-            "run_id": run_id,
-            "restored": restored,
-            "failed": failed,
-        }
+        with self._exclusive_run():
+            run = self.audit.get_run(run_id)
+            if run is None:
+                raise ValueError(f"Không tìm thấy lịch sử chạy '{run_id}'.")
+            conn = self.get_connector()
+            restored = 0
+            failed: list[str] = []
+            for rec in run.records:
+                if rec.undone:
+                    continue
+                if rec.operation == "copy":
+                    # The original never left its folder, so undoing means removing the copy
+                    ok = conn.delete_copied_mail(rec.new_entry_id, rec.new_store_id)
+                else:
+                    ok = conn.undo_move(
+                        new_entry_id=rec.new_entry_id,
+                        new_store_id=rec.new_store_id,
+                        old_store_id=rec.old_store_id,
+                        old_folder_path=rec.old_folder_path,
+                    )
+                if ok:
+                    if rec.id is not None:
+                        self.audit.mark_record_undone(rec.id)
+                    restored += 1
+                else:
+                    failed.append(f"Không tìm thấy mail '{rec.subject}' tại '{rec.new_folder_path}'.")
+            if restored > 0 and not failed:
+                self.audit.mark_run_undone(run_id)
+            self.invalidate_inbox_cache()
+            return {
+                "run_id": run_id,
+                "restored": restored,
+                "failed": failed,
+            }
 
     # -----------------------------------------------------------------------
     # Store Lifecycle: Provision, Rotate / Emergency Failover, Rescue Old PST
@@ -1277,6 +1502,7 @@ class WorkspaceManager:
             created.append(resolved)
         return created
 
+    @_locked
     def rotate_store(
         self,
         new_store_name: Optional[str] = None,
@@ -1335,6 +1561,7 @@ class WorkspaceManager:
             ),
         }
 
+    @_locked
     def rescue_scan_store_folders(self, store_name: str, apply_to_yaml: bool = False) -> dict[str, Any]:
         conn = self.get_connector()
         paths = conn.list_store_folder_tree(store_name)
@@ -1361,6 +1588,7 @@ class WorkspaceManager:
             "rules": [r.model_dump() for r in rules],
         }
 
+    @_locked
     def rescue_import_native_rules(self, selected_rules: list[RescuedOutlookRule]) -> dict[str, Any]:
         doc = self.personal_doc
         imported_count = 0

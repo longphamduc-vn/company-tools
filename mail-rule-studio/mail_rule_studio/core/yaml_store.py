@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import os
 import re
+import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -25,7 +29,7 @@ from .models import (
     TreeNode,
 )
 
-RESERVED_KEYS = {"_rule", "_rules", "_actions", "_enabled", "_priority", "_inherit_parent"}
+RESERVED_KEYS = {"_rule", "_rules", "_actions", "_enabled", "_priority", "_inherit_parent", "_remap_folder"}
 
 SHORTHAND_FIELD_OPS: dict[str, tuple[str, str]] = {
     "from": ("from", "equals"),
@@ -41,6 +45,41 @@ SHORTHAND_FIELD_OPS: dict[str, tuple[str, str]] = {
     "attachment_ext": ("attachment_ext", "in"),
     "header": ("header", "contains"),
 }
+
+RULE_META_KEYS = {
+    "id", "label", "enabled", "all", "any", "except", "except_any", "raw_shorthand", "source_layer", "invalid_raw",
+}
+CONDITION_KEYS = {"field", "op", "value", "case_sensitive", "header_name"}
+
+
+def _reject_unknown_keys(raw: dict[str, Any], allowed: set[str]) -> None:
+    """A misspelled condition must fail loudly: dropping it would silently widen the rule."""
+    unknown = sorted(str(k) for k in raw if k not in allowed)
+    if unknown:
+        raise ValueError(f"Unknown rule field(s): {', '.join(unknown)}")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write via a temp file + rename so a crash never leaves a truncated config."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                # Windows refuses the rename while another reader has the file open
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def normalize_folder_path(path: str) -> str:
@@ -58,6 +97,8 @@ def make_rule_id(signature: str) -> str:
 
 def canonical_rule_key(entry: RuleEntry) -> str:
     """Return a canonical string representing a rule entry's matcher logic."""
+    if entry.invalid_raw is not None:
+        return "invalid:" + json.dumps(entry.invalid_raw, sort_keys=True, default=str).lower()
     if entry.raw_shorthand:
         return entry.raw_shorthand.strip().lower()
     parts: list[str] = []
@@ -99,6 +140,7 @@ def rule_display_label(entry: RuleEntry) -> str:
 def _parse_condition_dict(raw: dict[str, Any]) -> list[ConditionAtom]:
     """Parse either canonical {field, op, value} or shorthand {from: ..., subject: ...}."""
     if "field" in raw:
+        _reject_unknown_keys(raw, CONDITION_KEYS)
         val = raw.get("value", "")
         op = raw.get("op")
         if not op:
@@ -121,10 +163,9 @@ def _parse_condition_dict(raw: dict[str, Any]) -> list[ConditionAtom]:
             )
         ]
 
+    _reject_unknown_keys(raw, set(SHORTHAND_FIELD_OPS))
     atoms: list[ConditionAtom] = []
     for key, val in raw.items():
-        if key not in SHORTHAND_FIELD_OPS:
-            continue
         field, default_op = SHORTHAND_FIELD_OPS[key]
         op = default_op
         parsed_val = val
@@ -161,6 +202,44 @@ def _parse_condition_dict(raw: dict[str, Any]) -> list[ConditionAtom]:
     return atoms
 
 
+def _parse_condition_group(items: Any, group: str) -> list[ConditionAtom]:
+    if items is None:
+        return []
+    if isinstance(items, (dict, str)):
+        items = [items]
+    if not isinstance(items, list):
+        raise ValueError(f"`{group}` must be a list of conditions.")
+    atoms: list[ConditionAtom] = []
+    for item in items:
+        if isinstance(item, ConditionAtom):
+            atoms.append(item)
+        elif isinstance(item, dict):
+            atoms.extend(_parse_condition_dict(item))
+        elif isinstance(item, str):
+            atoms.extend(parse_rule_entry(item).all)
+        else:
+            raise ValueError(f"Invalid condition in `{group}`: {item!r}")
+    return atoms
+
+
+def parse_rule_entry_lenient(raw: Any, source_layer: str = "personal", strict: bool = False) -> RuleEntry:
+    """Like `parse_rule_entry`, but a broken rule is kept disabled so the rest of the file still loads."""
+    try:
+        return parse_rule_entry(raw, source_layer=source_layer)
+    except ValueError as exc:
+        name = str(raw.get("label") or "") if isinstance(raw, dict) else ""
+        if strict:
+            raise ValueError(f"Rule {name or raw!r}: {exc}") from exc
+        entry = RuleEntry(
+            label=f"[INVALID] {name or str(raw)[:60]}",
+            enabled=False,
+            invalid_raw=raw if raw is not None else "",
+            source_layer=source_layer,  # type: ignore[arg-type]
+        )
+        entry.id = make_rule_id(canonical_rule_key(entry))
+        return entry
+
+
 def parse_rule_entry(raw: Any, source_layer: str = "personal") -> RuleEntry:
     """Parse a shorthand string or dict into a normalized RuleEntry."""
     if isinstance(raw, RuleEntry):
@@ -193,32 +272,16 @@ def parse_rule_entry(raw: Any, source_layer: str = "personal") -> RuleEntry:
         any_atoms: list[ConditionAtom] = []
         except_atoms: list[ConditionAtom] = []
 
+        _reject_unknown_keys(raw, RULE_META_KEYS | set(SHORTHAND_FIELD_OPS))
+
         # Direct shorthand keys on the rule dict itself go into `all`
         direct_keys = {k: v for k, v in raw.items() if k in SHORTHAND_FIELD_OPS}
         if direct_keys:
             all_atoms.extend(_parse_condition_dict(direct_keys))
 
-        if "all" in raw and isinstance(raw["all"], list):
-            for item in raw["all"]:
-                if isinstance(item, dict):
-                    all_atoms.extend(_parse_condition_dict(item))
-                elif isinstance(item, str):
-                    all_atoms.extend(parse_rule_entry(item).all)
-
-        if "any" in raw and isinstance(raw["any"], list):
-            for item in raw["any"]:
-                if isinstance(item, dict):
-                    any_atoms.extend(_parse_condition_dict(item))
-                elif isinstance(item, str):
-                    any_atoms.extend(parse_rule_entry(item).all)
-
-        exc = raw.get("except") or raw.get("except_any")
-        if isinstance(exc, list):
-            for item in exc:
-                if isinstance(item, dict):
-                    except_atoms.extend(_parse_condition_dict(item))
-                elif isinstance(item, str):
-                    except_atoms.extend(parse_rule_entry(item).all)
+        all_atoms.extend(_parse_condition_group(raw.get("all"), "all"))
+        any_atoms.extend(_parse_condition_group(raw.get("any"), "any"))
+        except_atoms.extend(_parse_condition_group(raw.get("except") or raw.get("except_any"), "except"))
 
         entry = RuleEntry(
             id=str(raw.get("id") or ""),
@@ -264,6 +327,8 @@ def _serialize_atom(atom: ConditionAtom) -> dict[str, Any]:
 
 def serialize_rule_entry(entry: RuleEntry) -> Any:
     """Serialize a RuleEntry cleanly: shorthand string when simple, minimal dict otherwise."""
+    if entry.invalid_raw is not None:
+        return entry.invalid_raw
     can_be_shorthand = (
         entry.enabled
         and not entry.any
@@ -310,7 +375,7 @@ def serialize_rule_entry(entry: RuleEntry) -> Any:
     return out
 
 
-def parse_tree_mapping(raw_tree: Any, source_layer: str = "personal") -> list[TreeNode]:
+def parse_tree_mapping(raw_tree: Any, source_layer: str = "personal", strict: bool = False) -> list[TreeNode]:
     """Parse nested folder dict ({'team 1': {'part 1': {'_rule': [...]}}}) into TreeNode list."""
     if not raw_tree:
         return []
@@ -330,15 +395,15 @@ def parse_tree_mapping(raw_tree: Any, source_layer: str = "personal") -> list[Tr
             raw_rules = body_dict.get("_rules")
         rules: list[RuleEntry] = []
         if isinstance(raw_rules, list):
-            rules = [parse_rule_entry(r, source_layer=source_layer) for r in raw_rules]
+            rules = [parse_rule_entry_lenient(r, source_layer=source_layer, strict=strict) for r in raw_rules]
         elif raw_rules is not None:
-            rules = [parse_rule_entry(raw_rules, source_layer=source_layer)]
+            rules = [parse_rule_entry_lenient(raw_rules, source_layer=source_layer, strict=strict)]
 
         raw_actions = body_dict.get("_actions")
         actions = ActionConfig.model_validate(raw_actions) if isinstance(raw_actions, dict) else ActionConfig()
 
         child_mapping = {k: v for k, v in body_dict.items() if not str(k).startswith("_")}
-        children = parse_tree_mapping(child_mapping, source_layer=source_layer)
+        children = parse_tree_mapping(child_mapping, source_layer=source_layer, strict=strict)
 
         nodes.append(
             TreeNode(
@@ -349,6 +414,7 @@ def parse_tree_mapping(raw_tree: Any, source_layer: str = "personal") -> list[Tr
                 rules=rules,
                 actions=actions,
                 children=children,
+                remapped_folder=normalize_folder_path(str(body_dict.get("_remap_folder") or "")) or None,
                 source_layer=source_layer,  # type: ignore[arg-type]
             )
         )
@@ -367,6 +433,8 @@ def serialize_tree_nodes(nodes: list[TreeNode]) -> dict[str, Any]:
             body["_priority"] = node.priority
         if node.inherit_parent:
             body["_inherit_parent"] = True
+        if node.remapped_folder:
+            body["_remap_folder"] = node.remapped_folder
         if node.rules:
             body["_rule"] = [serialize_rule_entry(r) for r in node.rules]
 
@@ -385,10 +453,11 @@ def serialize_tree_nodes(nodes: list[TreeNode]) -> dict[str, Any]:
     return result
 
 
-def parse_rules_yaml(yaml_text: str, source_layer: str = "personal") -> RulesDocument:
+def parse_rules_yaml(yaml_text: str, source_layer: str = "personal", strict: bool = False) -> RulesDocument:
     """Parse a YAML string into a RulesDocument.
 
     Also accepts bare tree-only YAML (e.g. directly starting with `team 1:`) for convenience!
+    With `strict=True` an invalid rule raises; otherwise it is kept but disabled.
     """
     raw = yaml.safe_load(yaml_text) or {}
     if not isinstance(raw, dict):
@@ -398,7 +467,7 @@ def parse_rules_yaml(yaml_text: str, source_layer: str = "personal") -> RulesDoc
     if "tree" not in raw and not any(k in raw for k in ("metadata", "team_sources", "overrides")):
         # Bare tree shorthand file!
         raw_tree = {k: v for k, v in raw.items() if k not in top_known}
-        return RulesDocument(tree=parse_tree_mapping(raw_tree, source_layer=source_layer))
+        return RulesDocument(tree=parse_tree_mapping(raw_tree, source_layer=source_layer, strict=strict))
 
     metadata = TreeMetadata.model_validate(raw.get("metadata") or {})
     variables = raw.get("variables") or {}
@@ -409,17 +478,22 @@ def parse_rules_yaml(yaml_text: str, source_layer: str = "personal") -> RulesDoc
         if not isinstance(raw_ov, dict):
             continue
         norm_path = normalize_folder_path(str(raw_path))
-        add_rules = [parse_rule_entry(r, source_layer="team_override") for r in (raw_ov.get("add_rules") or [])]
+        add_rules = [
+            parse_rule_entry_lenient(r, source_layer="team_override", strict=strict)
+            for r in (raw_ov.get("add_rules") or [])
+        ]
         remove_rules = [str(x).strip() for x in (raw_ov.get("remove_rules") or [])]
         overrides[norm_path] = BranchOverride(
             enabled=raw_ov.get("enabled"),
             remap_folder=normalize_folder_path(raw_ov["remap_folder"]) if raw_ov.get("remap_folder") else None,
             priority=raw_ov.get("priority"),
+            inherit_parent=raw_ov.get("inherit_parent"),
+            actions=ActionConfig.model_validate(raw_ov["actions"]) if isinstance(raw_ov.get("actions"), dict) else None,
             add_rules=add_rules,
             remove_rules=remove_rules,
         )
 
-    tree = parse_tree_mapping(raw.get("tree") or {}, source_layer=source_layer)
+    tree = parse_tree_mapping(raw.get("tree") or {}, source_layer=source_layer, strict=strict)
     return RulesDocument(
         schema_version=int(raw.get("schema_version", 1)),
         metadata=metadata,
@@ -456,6 +530,10 @@ def dump_rules_yaml(doc: RulesDocument, include_team_sources: bool = True) -> st
                 entry["remap_folder"] = ov.remap_folder
             if ov.priority is not None:
                 entry["priority"] = ov.priority
+            if ov.inherit_parent is not None:
+                entry["inherit_parent"] = ov.inherit_parent
+            if ov.actions is not None:
+                entry["actions"] = ov.actions.model_dump()
             if ov.add_rules:
                 entry["add_rules"] = [serialize_rule_entry(r) for r in ov.add_rules]
             if ov.remove_rules:
@@ -475,8 +553,7 @@ def load_rules_document(path: Path, source_layer: str = "personal") -> RulesDocu
 
 
 def save_rules_document(path: Path, doc: RulesDocument, include_team_sources: bool = True) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(dump_rules_yaml(doc, include_team_sources=include_team_sources), encoding="utf-8")
+    atomic_write_text(path, dump_rules_yaml(doc, include_team_sources=include_team_sources))
 
 
 def load_storage_config(path: Path) -> StorageLocalConfig:
@@ -487,9 +564,8 @@ def load_storage_config(path: Path) -> StorageLocalConfig:
 
 
 def save_storage_config(path: Path, config: StorageLocalConfig) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     data = config.model_dump(mode="json")
-    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True, indent=2), encoding="utf-8")
+    atomic_write_text(path, yaml.safe_dump(data, sort_keys=False, allow_unicode=True, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -666,6 +742,12 @@ def _merge_node_lists(target: list[TreeNode], incoming: list[TreeNode]) -> None:
             existing.priority = inc.priority
         if inc.inherit_parent:
             existing.inherit_parent = True
+        if inc.actions != ActionConfig():
+            existing.actions = inc.actions.model_copy(deep=True)
+        if inc.remapped_folder:
+            existing.remapped_folder = inc.remapped_folder
+        if inc.source_layer == "personal" and not inc.enabled:
+            existing.enabled = False
         if inc.source_layer == "personal" and existing.source_layer == "team":
             existing.source_layer = "team_override"
         _merge_node_lists(existing.children, inc.children)
@@ -710,6 +792,10 @@ def build_effective_document(
             node.enabled = ov.enabled
         if ov.priority is not None:
             node.priority = ov.priority
+        if ov.inherit_parent is not None:
+            node.inherit_parent = ov.inherit_parent
+        if ov.actions is not None:
+            node.actions = ov.actions.model_copy(deep=True)
         if ov.remap_folder:
             node.remapped_folder = normalize_folder_path(ov.remap_folder)
         if ov.remove_rules:
@@ -734,6 +820,11 @@ def build_effective_document(
     merged_vars.update(personal_doc.variables)
     personal_tree_copy = [n.model_copy(deep=True) for n in personal_doc.tree]
     _merge_node_lists(merged_tree, personal_tree_copy)
+
+    for fpath, node, _, _ in iter_tree(merged_tree):
+        for r in node.rules:
+            if r.invalid_raw is not None:
+                warnings.append(f"Rule in '{fpath}' is invalid and has been disabled: {r.invalid_raw}")
 
     effective = RulesDocument(
         schema_version=personal_doc.schema_version,
@@ -806,6 +897,10 @@ def export_branch_yaml(
     else:
         export_nodes = [n.model_copy(deep=True) for n in doc.tree]
 
+    # Invalid rules cannot be sanitized reliably, so never share them
+    for _, node, _, _ in iter_tree(export_nodes):
+        node.rules = [r for r in node.rules if r.invalid_raw is None]
+
     sanitized_count = _sanitize_nodes(export_nodes, me_email) if sanitize_me else 0
     used_vars = _collect_used_vars(export_nodes)
     export_vars = {k: v for k, v in doc.variables.items() if k in used_vars}
@@ -830,7 +925,7 @@ def preview_import_yaml(
     mount_under: str = "",
 ) -> ImportDiffReport:
     """Compute a detailed diff preview before applying an imported YAML file."""
-    imported = parse_rules_yaml(yaml_text, source_layer="personal")
+    imported = parse_rules_yaml(yaml_text, source_layer="personal", strict=True)
     mount_norm = normalize_folder_path(mount_under)
 
     # Index existing folders & rule keys across the entire current tree
@@ -912,7 +1007,7 @@ def apply_import_yaml(
 ) -> tuple[RulesDocument, ImportDiffReport]:
     """Apply an imported YAML into `current_doc` using strategy: 'merge' | 'skip_conflicts' | 'overwrite_branch'."""
     diff = preview_import_yaml(current_doc, yaml_text, mount_under=mount_under)
-    imported = parse_rules_yaml(yaml_text, source_layer="personal")
+    imported = parse_rules_yaml(yaml_text, source_layer="personal", strict=True)
     updated = current_doc.model_copy(deep=True)
     updated.variables.update(imported.variables)
 
@@ -925,13 +1020,16 @@ def apply_import_yaml(
 
     for rel_path, inc_node, _, _ in iter_tree(imported.tree):
         dest_path = f"{mount_norm}/{rel_path}" if mount_norm else rel_path
+        is_new = find_node(updated.tree, dest_path) is None
         target_node = ensure_tree_path(updated.tree, dest_path)
-        if strategy == "overwrite_branch":
-            target_node.rules = [r.model_copy(deep=True) for r in inc_node.rules]
+        if is_new or strategy == "overwrite_branch":
+            target_node.remapped_folder = inc_node.remapped_folder
             target_node.actions = inc_node.actions.model_copy(deep=True)
             target_node.enabled = inc_node.enabled
             target_node.priority = inc_node.priority
             target_node.inherit_parent = inc_node.inherit_parent
+        if strategy == "overwrite_branch":
+            target_node.rules = [r.model_copy(deep=True) for r in inc_node.rules]
         else:
             existing_keys = {canonical_rule_key(r) for r in target_node.rules}
             for r in inc_node.rules:

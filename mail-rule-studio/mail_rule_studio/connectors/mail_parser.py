@@ -22,23 +22,23 @@ def parse_eml_bytes(raw_bytes: bytes, filename: str = "dropped.eml") -> MailMess
     date_str = str(msg.get("Date", "")) or datetime.now().isoformat(timespec="seconds")
 
     attachments: list[str] = []
-    body_preview = ""
+    body_text = ""
     if msg.is_multipart():
         for part in msg.walk():
             disp = part.get_content_disposition()
             fname = part.get_filename()
             if fname:
                 attachments.append(fname)
-            elif disp != "attachment" and part.get_content_type() == "text/plain" and not body_preview:
+            elif disp != "attachment" and part.get_content_type() == "text/plain" and not body_text:
                 try:
-                    body_preview = (part.get_content() or "")[:400]
+                    body_text = str(part.get_content() or "")
                 except Exception:
                     pass
     else:
         try:
-            body_preview = str(msg.get_content() or "")[:400]
+            body_text = str(msg.get_content() or "")
         except Exception:
-            body_preview = ""
+            body_text = ""
 
     headers = {k: str(v) for k, v in list(msg.items())[:25]}
     eid = "eml_" + hashlib.sha1(raw_bytes[:2048] + filename.encode("utf-8")).hexdigest()[:12]
@@ -53,7 +53,8 @@ def parse_eml_bytes(raw_bytes: bytes, filename: str = "dropped.eml") -> MailMess
         to=[a.lower() for a in to_addrs],
         cc=[a.lower() for a in cc_addrs],
         received_at=date_str,
-        body_preview=body_preview.strip(),
+        body_preview=body_text[:400].strip(),
+        body_text=body_text,
         has_attachment=bool(attachments),
         attachments=attachments,
         headers=headers,
@@ -97,6 +98,7 @@ def parse_msg_bytes(raw_bytes: bytes, filename: str = "dropped.msg") -> MailMess
                 cc=[a.lower() for a in cc_list],
                 received_at=str(m.date or datetime.now().isoformat(timespec="seconds")),
                 body_preview=str(m.body or "")[:400].strip(),
+                body_text=str(m.body or ""),
                 has_attachment=bool(attachments),
                 attachments=attachments,
             )

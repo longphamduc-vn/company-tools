@@ -1160,7 +1160,8 @@
       iframe.className = "email-html-frame";
       iframe.setAttribute("sandbox", "");
       iframe.setAttribute("referrerpolicy", "no-referrer");
-      iframe.srcdoc = detail.body_html;
+      // Block remote content: tracking pixels would tell the sender the mail was opened
+      iframe.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:">${detail.body_html}`;
       slot.appendChild(iframe);
     } else {
       const pre = document.createElement("pre");
@@ -1324,6 +1325,17 @@
   // -------------------------------------------------------------------------
   async function executeRulesNow() {
     try {
+      const preview = await api("/api/execute/dry-run", { method: "POST", body: JSON.stringify({}) });
+      const dr = preview.dry_run;
+      if (!dr.matched_count) {
+        toast("No matching emails to move.", "info");
+        return;
+      }
+      const folders = Object.entries(dr.folder_counts).slice(0, 10).map(([f, n]) => `  • ${f}: ${n}`).join("\n");
+      const notes = (preview.warnings || []).map((x) => `\n⚠ ${x}`).join("");
+      if (!confirm(
+        `Run rules on ${dr.matched_count} of ${dr.total_mails} email(s) into '${dr.active_store}'?\n\n${folders}${notes}`
+      )) return;
       const res = await api("/api/execute/run", { method: "POST", body: JSON.stringify({}) });
       const s = res.summary;
       await loadAll(true);
@@ -1333,8 +1345,10 @@
           s.total_errors ? "warning" : "success",
           { label: "↩ Undo", onClick: () => undoRun(s.run_id) }
         );
+      } else if (s.total_errors) {
+        toast(`No email was moved: ${s.errors[0]}`, "error");
       } else {
-        toast("No matching emails to move.", "info");
+        toast("Nothing new to move or copy.", "info");
       }
     } catch (err) {
       toast(`Execution failed: ${err.message}`, "error");
@@ -1345,7 +1359,11 @@
     try {
       const res = await api(`/api/execute/undo/${encodeURIComponent(runId)}`, { method: "POST" });
       await loadAll(true);
-      toast(`Restored ${res.restored} email(s) to their original folders.`, "success");
+      const failed = (res.failed || []).length;
+      toast(
+        `Undid ${res.restored} email(s).` + (failed ? ` ${failed} could not be undone: ${res.failed[0]}` : ""),
+        failed ? "warning" : "success"
+      );
     } catch (err) {
       toast(`Undo failed: ${err.message}`, "error");
     }
@@ -1806,9 +1824,10 @@
           method: "POST",
           body: JSON.stringify({ dry_run: dryRun }),
         });
+        const ok = res.supported && !(res.errors || []).length;
         document.getElementById("nativeSyncResult").innerHTML =
-          `<div class="conflict-item ${res.supported ? "info" : "warning"}">${esc(res.message)}</div>`;
-        toast(res.message, res.supported ? "success" : "warning");
+          `<div class="conflict-item ${ok ? "info" : "warning"}">${esc(res.message)}</div>`;
+        toast(res.message, ok ? "success" : "warning");
       } catch (err) {
         toast(`Native sync failed: ${err.message}`, "error");
       }
