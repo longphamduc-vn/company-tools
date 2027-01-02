@@ -497,6 +497,10 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
             raise ValueError("The folder is no longer empty.")
         self._store_folders[name].discard(folder.path)
 
+    def mail_is_in_folder(self, entry_id: str, store_id: str, folder: FolderStat) -> bool:
+        mail = self._mails.get(entry_id)
+        return mail is not None and mail.store_id == store_id and mail.folder_path.casefold() == folder.path.casefold()
+
     def iter_folder_headers(
         self, store_name: str, folder_path: str, start: int, count: int
     ) -> tuple[list[MailHeader], bool]:
@@ -517,6 +521,9 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
                 sent_at=m.sent_at,
                 received_at=m.received_at,
                 size_bytes=24_576,
+                message_id=m.headers.get("Message-ID", ""),
+                sender_name=m.sender_name,
+                has_attachment=m.has_attachment,
             )
             for m in rows[start : start + count]
         ]

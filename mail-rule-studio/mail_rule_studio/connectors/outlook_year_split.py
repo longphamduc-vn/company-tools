@@ -55,6 +55,10 @@ IMAP_CONTAINERS = {"[gmail]", "[google mail]"}
 PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
 PR_SENDER_EMAIL_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F"
 PR_MESSAGE_SIZE = "http://schemas.microsoft.com/mapi/proptag/0x0E080003"
+PR_HASATTACH = "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B"
+PR_INTERNET_MESSAGE_ID = "http://schemas.microsoft.com/mapi/proptag/0x1035001F"
+# Outlook tables cut text off at this length, so a longer ID may only look the same
+TABLE_TEXT_LIMIT = 255
 PR_MESSAGE_FLAGS = "http://schemas.microsoft.com/mapi/proptag/0x0E070003"
 MSGFLAG_UNSENT = 0x00000008
 
@@ -170,7 +174,15 @@ class _HeaderCursor:
         # Built-in names give local time. The same dates added by namespace would be UTC.
         for name in ("EntryID", "Subject", "MessageClass", "SentOn", "ReceivedTime"):
             self._add(name)
-        for name in (PR_SENDER_SMTP_ADDRESS, PR_SENDER_EMAIL_ADDRESS, PR_MESSAGE_SIZE, PR_MESSAGE_FLAGS):
+        for name in (
+            PR_SENDER_SMTP_ADDRESS,
+            PR_SENDER_EMAIL_ADDRESS,
+            PR_MESSAGE_SIZE,
+            PR_MESSAGE_FLAGS,
+            PR_INTERNET_MESSAGE_ID,
+            PR_HASATTACH,
+            "SenderName",
+        ):
             try:
                 self._add(name)
             except Exception:
@@ -361,6 +373,16 @@ class OutlookYearSplitMixin:
 
         self._worker.submit(_run, timeout=30.0)
 
+    def mail_is_in_folder(self, entry_id: str, store_id: str, folder: FolderStat) -> bool:
+        def _run(app: Any, ns: Any) -> bool:
+            try:
+                parent = ns.GetItemFromID(entry_id, store_id).Parent
+            except Exception:
+                return False  # deleted for good
+            return bool(folder.entry_id) and str(parent.EntryID) == folder.entry_id
+
+        return bool(self._worker.submit(_run, timeout=30.0))
+
     def iter_folder_headers(
         self, store_name: str, folder_path: str, start: int, count: int
     ) -> tuple[list[MailHeader], bool]:
@@ -450,6 +472,7 @@ def _row_to_header(cursor: _HeaderCursor, row: Any, store_name: str, store_id: s
     entry_id = text("EntryID")
     if not entry_id or int(cursor.value(row, PR_MESSAGE_FLAGS) or 0) & MSGFLAG_UNSENT:
         return None
+    message_id = text(PR_INTERNET_MESSAGE_ID)
     smtp, raw = text(PR_SENDER_SMTP_ADDRESS).lower(), text(PR_SENDER_EMAIL_ADDRESS).lower()
     return MailHeader(
         entry_id=entry_id,
@@ -462,4 +485,7 @@ def _row_to_header(cursor: _HeaderCursor, row: Any, store_name: str, store_id: s
         sent_at=_local_iso(cursor.value(row, "SentOn")),
         received_at=_local_iso(cursor.value(row, "ReceivedTime")),
         size_bytes=int(cursor.value(row, PR_MESSAGE_SIZE) or 0),
+        sender_name=text("SenderName"),
+        has_attachment=bool(cursor.value(row, PR_HASATTACH)),
+        message_id=message_id if len(message_id) < TABLE_TEXT_LIMIT - 1 else "",
     )

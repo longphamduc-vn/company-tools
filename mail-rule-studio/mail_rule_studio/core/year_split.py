@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..connectors.base import MailConnector
 from .models import ActionConfig, MailHeader, MailMessage, StoreHealthInfo, StorePolicy
+from .rule_engine import _uses_details, mail_needs_details, match_mail, ordered_evaluation_nodes
 from .store_manager import (
     DEFAULT_PST_NAMES,
     default_pst_base_dir,
@@ -30,6 +31,8 @@ if TYPE_CHECKING:
     from .workspace import MoveJob, WorkspaceManager
 
 SCAN_BATCH_SIZE = 500
+# Full mails are opened one by one in Outlook, so a small batch keeps Stop and progress responsive
+DETAILS_BATCH_SIZE = 25
 KEPT_JOBS = 10
 # Headers of older scans are dropped: a large mailbox takes tens of MB per scan
 KEPT_SCANS = 2
@@ -63,6 +66,11 @@ class YearSplitJob:
     store: str = ""
     headers: list[MailHeader] = field(default_factory=list)
     moved_ids: set[str] = field(default_factory=set)
+    # Duplicate scans only: the copy that stays, per entry ID in `headers`
+    keepers: dict[str, MailHeader] = field(default_factory=dict)
+    # Arrange jobs only: the scan they belong to, and the rule folder per entry ID (mail without a rule is left out)
+    scan_id: str = ""
+    rule_paths: dict[str, str] = field(default_factory=dict)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -219,7 +227,9 @@ class YearSplitManager:
         return found[0]
 
     def list_folders(self, store_name: str) -> list[str]:
-        return self._ws.get_connector().list_mail_folders(store_name)
+        conn = self._ws.get_connector()
+        stores = self._stores(conn)
+        return conn.list_mail_folders(store_address(self._require_store(stores, store_name), stores))
 
     def open_store(self, path: str) -> dict[str, Any]:
         """Open an existing PST in Outlook without touching the active store."""
@@ -290,9 +300,12 @@ class YearSplitManager:
 
     def start_scan(self, store: str, folder_path: str = "", include_subfolders: bool = True) -> str:
         conn = self._ws.get_connector()
-        source = self._require_store(self._stores(conn), store)
+        stores = self._stores(conn)
+        source = self._require_store(stores, store)
         folder = normalize_folder_path(folder_path)
-        job = YearSplitJob(job_id=uuid.uuid4().hex, kind="scan", connector=conn, store=source.name)
+        job = YearSplitJob(
+            job_id=uuid.uuid4().hex, kind="scan", connector=conn, store=store_address(source, stores)
+        )
         return self._start(job, lambda j: self._scan(j, folder, include_subfolders))
 
     def _scan(self, job: YearSplitJob, folder: str, include_subfolders: bool) -> None:
@@ -333,7 +346,8 @@ class YearSplitManager:
 
     def _scan_result(self, job: YearSplitJob, folder: str, warnings: list[str]) -> dict[str, Any]:
         stores = self._stores(job.connector)
-        source = next((s for s in stores if s.name.strip().casefold() == job.store.strip().casefold()), None)
+        wanted = job.store.strip().casefold()
+        source = next((s for s in stores if store_address(s, stores).strip().casefold() == wanted), None)
         others = [s for s in stores if s is not source]
         policy = self._ws.storage_config.store_policy
         current_year = datetime.now().year
@@ -368,7 +382,8 @@ class YearSplitManager:
                 }
             )
         return {
-            "store": job.store,
+            "store": source.name if source else job.store,
+            "store_ref": (source.file_path if source else "") or job.store,
             "folder_path": folder,
             "total": len(job.headers),
             "undated": undated,
@@ -385,9 +400,92 @@ class YearSplitManager:
             return ""
         return path if Path(path).stat().st_size < max(policy.max_size_gb, 0.5) * 1024**3 else ""
 
+    # --- Folders by rule ---------------------------------------------------
+
+    def start_arrange(self, scan_job_id: str) -> str:
+        """Find the rule folder of every scanned mail. Only reads; `start_move` can then use the result."""
+        scan = self.get_job(scan_job_id)
+        if scan.kind != "scan" or scan.status != "done" or scan.result is None:
+            raise ValueError("The scan has not finished. Wait for it, or scan again.")
+        if self._ws.get_connector() is not scan.connector:
+            raise ValueError("The app switched to another mailbox after this scan. Scan again.")
+        headers = [h for h in scan.headers if mail_year(h) is not None and h.entry_id not in scan.moved_ids]
+        job = YearSplitJob(
+            job_id=uuid.uuid4().hex,
+            kind="arrange",
+            connector=scan.connector,
+            total=len(headers),
+            scan_id=scan_job_id,
+        )
+        return self._start(job, lambda j: self._arrange(j, headers))
+
+    def _arrange(self, job: YearSplitJob, headers: list[MailHeader]) -> None:
+        doc = self._ws.effective_doc()[0]
+        me = self._ws.storage_config.me
+        root = self._ws.active_root_subfolder()
+        addresses = self._internal_addresses(job, headers)
+        undecided = 0
+
+        def _place(mail: MailMessage) -> None:
+            hits = match_mail(doc, mail, me_email=me)
+            if hits and hits[0].actions.move_to_folder:
+                job.rule_paths[mail.entry_id] = normalize_folder_path(f"{root}/{hits[0].target_folder_path}")
+
+        # Most trees only look at senders and subjects, and then no mail has to be opened
+        may_open = any(_uses_details(e) for _, _, node, _, _, _ in ordered_evaluation_nodes(doc) for e in node.rules)
+        waiting: list[MailMessage] = []
+        for header in headers:
+            if job.cancel.is_set():
+                return
+            mail = header.to_mail()
+            mail.sender_email = addresses.get(mail.sender_email, mail.sender_email)
+            if may_open and mail_needs_details(doc, mail, me_email=me):
+                waiting.append(mail)
+                continue
+            _place(mail)
+            job.processed += 1
+        for start in range(0, len(waiting), DETAILS_BATCH_SIZE):
+            if job.cancel.is_set():
+                return
+            batch = waiting[start : start + DETAILS_BATCH_SIZE]
+            full = job.connector.load_mail_details(batch)
+            for mail in batch:
+                undecided += mail.entry_id not in full
+                _place(full.get(mail.entry_id, mail))
+            job.processed += len(batch)
+
+        years: dict[int, dict[str, Any]] = {}
+        for header in headers:
+            row = years.setdefault(mail_year(header), {"matched": 0, "misplaced": 0, "folders": {}})  # type: ignore[arg-type]
+            path = job.rule_paths.get(header.entry_id)
+            if path is None:
+                continue
+            row["matched"] += 1
+            row["misplaced"] += path.casefold() != header.folder_path.casefold()
+            row["folders"][path] = row["folders"].get(path, 0) + 1
+        job.result = {"years": {str(y): row for y, row in years.items()}, "undecided": undecided}
+
+    @staticmethod
+    def _internal_addresses(job: YearSplitJob, headers: list[MailHeader]) -> dict[str, str]:
+        """Email address per internal Exchange sender name, which is all that older mail has in the folder list."""
+        samples = {h.sender_email: h for h in headers if h.sender_email and "@" not in h.sender_email}
+        found: dict[str, str] = {}
+        mails = [h.to_mail() for h in samples.values()]
+        for start in range(0, len(mails), DETAILS_BATCH_SIZE):
+            if job.cancel.is_set():
+                break
+            batch = mails[start : start + DETAILS_BATCH_SIZE]
+            full = job.connector.load_mail_details(batch)
+            for mail in batch:
+                address = full[mail.entry_id].sender_email if mail.entry_id in full else ""
+                if "@" in address:
+                    found[mail.sender_email] = address
+        return found
+
     # --- Move --------------------------------------------------------------
 
-    def start_move(self, scan_job_id: str, targets: dict[str, str]) -> str:
+    def start_move(self, scan_job_id: str, targets: dict[str, str], arrange_job_id: str = "") -> str:
+        """With `arrange_job_id`, mail goes to its rule folder; mail without a rule keeps its folder."""
         scan = self.get_job(scan_job_id)
         if scan.kind != "scan" or scan.status != "done" or scan.result is None:
             raise ValueError("The scan has not finished. Wait for it, or scan again.")
@@ -400,6 +498,12 @@ class YearSplitManager:
             raise ValueError(f"The scan found no mail for: {', '.join(unknown)}.")
         stores = self._stores(conn)
         self._require_store(stores, scan.store)
+        rule_paths: Optional[dict[str, str]] = None
+        if arrange_job_id:
+            arrange = self.get_job(arrange_job_id)
+            if arrange.kind != "arrange" or arrange.status != "done" or arrange.scan_id != scan_job_id:
+                raise ValueError("The rule folders do not belong to this scan. Review the move again.")
+            rule_paths = arrange.rule_paths
         by_year = {int(y): self._require_store(stores, name) for y, name in targets.items() if name.strip()}
         if not by_year:
             raise ValueError("Choose a target store for at least one year.")
@@ -407,7 +511,7 @@ class YearSplitManager:
         if not planned:
             raise ValueError("Nothing is left to move for these years. Scan again to refresh the list.")
         job = YearSplitJob(job_id=uuid.uuid4().hex, kind="move", connector=conn, total=len(planned))
-        return self._start(job, lambda j: self._move(j, scan, planned, by_year))
+        return self._start(job, lambda j: self._move(j, scan, planned, by_year, rule_paths or {}))
 
     def _move(
         self,
@@ -415,6 +519,7 @@ class YearSplitManager:
         scan: YearSplitJob,
         planned: list[MailHeader],
         by_year: dict[int, StoreHealthInfo],
+        rule_paths: dict[str, str],
     ) -> None:
         ws = self._ws
         if ws.get_connector() is not job.connector:
@@ -425,8 +530,13 @@ class YearSplitManager:
         for header in planned:
             year = mail_year(header)
             target = by_year[year]  # type: ignore[index]
-            if not _same_store(header, target):
-                moves.append(self._move_job(header, year, addresses[year]))  # type: ignore[arg-type]
+            path = rule_paths.get(header.entry_id)
+            if _same_store(header, target):
+                # Within one file only the folder can change
+                if path is None or path.casefold() == header.folder_path.casefold():
+                    continue
+            path = path or header.archive_path or header.folder_path
+            moves.append(self._move_job(header, year, addresses[year], path))  # type: ignore[arg-type]
         skipped = len(planned) - len(moves)
         job.processed = skipped
         failures_in_a_row = 0
@@ -446,7 +556,7 @@ class YearSplitManager:
             summary = ws._run_moves(
                 moves,
                 run_prefix="year",
-                source_folder=f"Split by year: {scan.store}/{(scan.result or {}).get('folder_path', '')}".rstrip("/"),
+                source_folder=f"Split by year: {(scan.result or {}).get('store', scan.store)}/{(scan.result or {}).get('folder_path', '')}".rstrip("/"),
                 total_scanned=len(planned),
                 root_subfolder="",
                 store_label=", ".join(sorted({m.target_store for m in moves})),
@@ -468,21 +578,11 @@ class YearSplitManager:
         }
 
     @staticmethod
-    def _move_job(header: MailHeader, year: int, target_store: str) -> "MoveJob":
+    def _move_job(header: MailHeader, year: int, target_store: str, path: str) -> "MoveJob":
         from .workspace import MoveJob
 
-        path = header.archive_path or header.folder_path
         return MoveJob(
-            mail=MailMessage(
-                entry_id=header.entry_id,
-                store_id=header.store_id,
-                store_name=header.store_name,
-                folder_path=header.folder_path,
-                subject=header.subject,
-                sender_email=header.sender_email,
-                sent_at=header.sent_at,
-                received_at=header.received_at,
-            ),
+            mail=header.to_mail(),
             target_folder_path=path,
             actions=ActionConfig(),
             matched_folder=path,

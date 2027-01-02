@@ -1501,7 +1501,7 @@
     const el = document.getElementById("historyContainer");
     const runs = state.full.recent_runs || [];
     if (!runs.length) {
-      el.innerHTML = `<div class="empty-state"><div class="empty-icon">📜</div><p>No history yet. Mail moved by <strong>📅 Split by Year</strong> appears here and can be undone.</p></div>`;
+      el.innerHTML = `<div class="empty-state"><div class="empty-icon">📜</div><p>No history yet. Mail moved by <strong>📅 Split by Year</strong> or <strong>🧹 Clean Up</strong> appears here and can be undone.</p></div>`;
       return;
     }
 
@@ -3245,12 +3245,13 @@
       folders: [], foldersFor: null, foldersError: "",
       job: null, scan: null, scanJobId: "", targets: {},
       create: null, move: null, undo: "", error: "", notice: "",
+      byRule: null, arrange: null, arrangeJobId: "", // null: by rule when there are rules
     };
   }
 
   function saveYearSession() {
     const yr = state.year;
-    const job = yr.job || (yr.scanJobId ? { id: yr.scanJobId, kind: "scan" } : null);
+    const job = (yr.job?.kind !== "arrange" && yr.job) || (yr.scanJobId ? { id: yr.scanJobId, kind: "scan" } : null);
     if (!job) {
       sessionStorage.removeItem(YEAR_SESSION_KEY);
       return;
@@ -3274,26 +3275,35 @@
   }
 
   function yearPstStores() {
-    const source = (state.year.scan?.store || state.year.store).toLowerCase();
     return (state.full.stores_info.stores || []).filter(
-      (s) => s.store_type === "pst" && s.status !== "error" && s.name.toLowerCase() !== source
+      (s) => s.store_type === "pst" && s.status !== "error" && yearStoreId(s) !== state.year.store
     );
   }
+
+  const yearSource = () => (state.full.stores_info.stores || []).find((s) => yearStoreId(s) === state.year.store);
+  const yearByRule = () => state.year.byRule ?? flattenTree(state.full.effective_doc.tree).some((x) => (x.node?.rules || x.rules || []).length);
+  /** Mail can also be sorted inside its own file, which is how files that were split before get rule folders. */
+  const yearCanSortSource = () => yearByRule() && yearSource()?.store_type === "pst";
 
   function openYearSplitModal() {
     if (!state.full) return;
     const yr = state.year;
     openModal("yearSplitModal");
     const stores = state.full.stores_info.stores || [];
-    if (!yr.store || (yr.phase === "setup" && !stores.some((s) => s.name === yr.store))) {
-      const preferred = state.full.file_paths?.source_store_name;
-      yr.store = (stores.find((s) => s.name === preferred) || stores[0])?.name || "";
+    if (!yr.store || (yr.phase === "setup" && !yearSource())) {
+      const preferred = yearPreferredStore() || stores[0];
+      yr.store = preferred ? yearStoreId(preferred) : "";
       yr.foldersFor = null;
     }
     renderYearSplit();
     if (yr.phase === "setup" && yr.store && yr.foldersFor !== yr.store) loadYearFolders();
     scheduleYearPoll(0);
   }
+
+  const yearPreferredStore = () => {
+    const wanted = (state.full.file_paths?.source_store_name || "").toLowerCase();
+    return (state.full.stores_info.stores || []).find((s) => [s.name, s.file_path].some((v) => v && v.toLowerCase() === wanted));
+  };
 
   async function loadYearFolders() {
     const yr = state.year;
@@ -3306,7 +3316,7 @@
       yr.folders = res.folders || [];
       yr.foldersFor = store;
       const inbox = state.full.file_paths?.source_folder_path || "Inbox";
-      if (store === state.full.file_paths?.source_store_name && yr.folders.includes(inbox)) yr.folder = inbox;
+      if (yearSource() === yearPreferredStore() && yr.folders.includes(inbox)) yr.folder = inbox;
     } catch (err) {
       if (state.year !== yr || yr.store !== store) return;
       yr.foldersError = err.message;
@@ -3385,9 +3395,13 @@
   function chooseYearTargets() {
     const yr = state.year;
     const open = new Set(yearPstStores().map(yearStoreId));
-    const source = (state.full.stores_info.stores || []).find((s) => s.name.toLowerCase() === yr.scan.store.toLowerCase());
+    const source = yearSource();
     yr.targets = {};
     for (const y of yr.scan.years || []) {
+      if (y.already_in_place && yearCanSortSource()) {
+        yr.targets[y.year] = yr.store;
+        continue;
+      }
       // This year's mail stays in the mailbox, where it is still needed on other devices
       if (y.already_in_place || (y.is_current_year && source?.store_type !== "pst")) continue;
       const fit = y.suggested_store ? yearStoreId({ name: y.suggested_store, file_path: y.suggested_path }) : "";
@@ -3402,7 +3416,7 @@
       if (res.status === "done" && res.result) {
         yr.scan = res.result;
         yr.scanJobId = job.id;
-        yr.store = res.result.store || yr.store;
+        yr.store = (res.result.store_ref || yr.store).toLowerCase();
         yr.targets = {};
         chooseYearTargets();
         yr.phase = "review";
@@ -3415,6 +3429,13 @@
       saveYearSession();
       renderYearSplit();
       if (yr.phase === "setup" && yr.foldersFor !== yr.store) loadYearFolders();
+      return;
+    }
+
+    if (job.kind === "arrange") {
+      if (res.status === "done" && res.result) Object.assign(yr, { arrange: res.result, arrangeJobId: job.id, phase: "confirm" });
+      else Object.assign(yr, { phase: "review", error: res.status === "cancelled" ? "" : `The rules could not be checked: ${res.error || "unknown error"}` });
+      renderYearSplit();
       return;
     }
 
@@ -3469,6 +3490,25 @@
     }
   }
 
+  async function startYearReview() {
+    const yr = state.year;
+    Object.assign(yr, { create: null, arrange: null, arrangeJobId: "", error: "", notice: "" });
+    if (!yearByRule()) {
+      yr.phase = "confirm";
+      renderYearSplit();
+      return;
+    }
+    yr.phase = "starting";
+    renderYearSplit();
+    try {
+      const res = await api("/api/year-split/arrange", { method: "POST", body: JSON.stringify({ scan_job_id: yr.scanJobId }) });
+      startYearJob(res.job_id, "arrange");
+    } catch (err) {
+      Object.assign(yr, { phase: "review", error: `The rules could not be checked: ${err.message}` });
+      renderYearSplit();
+    }
+  }
+
   async function startYearMove() {
     const yr = state.year;
     yr.phase = "starting";
@@ -3490,7 +3530,7 @@
       yr.step = "";
       const res = await api("/api/year-split/move", {
         method: "POST",
-        body: JSON.stringify({ scan_job_id: yr.scanJobId, targets: yr.targets }),
+        body: JSON.stringify({ scan_job_id: yr.scanJobId, targets: yr.targets, arrange_job_id: yr.arrangeJobId }),
       });
       startYearJob(res.job_id, "move");
     } catch (err) {
@@ -3559,8 +3599,13 @@
         store: isNew ? y.suggested_new.name : store, newPath: isNew ? y.suggested_new.path : "", exists: isNew && y.suggested_new.exists, years: [], count: 0, bytes: 0,
       };
       row.years.push(y.year);
-      row.count += y.count;
-      row.bytes += y.size_bytes;
+      if (store === yr.store) { // sorted in its own file: only mail in another folder than its rule folder moves
+        row.same = true;
+        row.count += yr.arrange ? (yr.arrange.years[y.year]?.misplaced || 0) : y.count;
+      } else {
+        row.count += y.count;
+        row.bytes += y.size_bytes;
+      }
       byStore.set(key, row);
     }
     const rows = [...byStore.values()];
@@ -3572,7 +3617,7 @@
   const yearSize = (bytes) => formatBytes(bytes) || "0 B";
   const yearPlace = () => {
     const src = state.year.scan || { store: state.year.store, folder_path: state.year.folder };
-    return `${esc(shownStoreName(src.store))} / ${esc(src.folder_path || "whole store")}`;
+    return `${esc(shownStoreName(state.year.store))} / ${esc(src.folder_path || "whole store")}`;
   };
 
   function yearSetupHtml() {
@@ -3583,7 +3628,7 @@
       <div class="form-grid">
         <label for="selYearStore">Store
           <select id="selYearStore">${stores.map((s) =>
-            `<option value="${esc(s.name)}" ${s.name === yr.store ? "selected" : ""}>${esc(shownStoreName(s))} (${esc((s.store_type || "").toUpperCase())})</option>`).join("")}</select>
+            `<option value="${esc(yearStoreId(s))}" ${yearStoreId(s) === yr.store ? "selected" : ""}>${esc(shownStoreName(s))} (${esc((s.store_type || "").toUpperCase())})</option>`).join("")}</select>
         </label>
         <label for="selYearFolder">Folder
           <select id="selYearFolder">
@@ -3608,7 +3653,7 @@
       return noteHtml("error", `Lost contact with the app: ${esc(job.stalled)} The ${job.kind === "move" ? "move" : "scan"} may still be running.`, "alert");
     }
     return `
-      <div role="status">${job.kind === "move" ? "Moving mail from" : "Scanning"} <strong>${yearPlace()}</strong></div>
+      <div role="status">${{ move: "Moving mail from", arrange: "Finding the rule folder of each email in" }[job.kind] || "Scanning"} <strong>${yearPlace()}</strong></div>
       <progress id="yearProgress" class="job-progress" aria-label="${job.kind === "move" ? "Move" : "Scan"} progress"></progress>
       <div id="yearProgressText"></div>
       <div class="muted" style="font-size:12px;">${job.kind === "move"
@@ -3632,7 +3677,7 @@
     const stop = document.getElementById("btnYearStop");
     if (stop) {
       stop.disabled = job.stopping;
-      stop.textContent = job.stopping ? "Stopping..." : (job.kind === "move" ? "Stop" : "Cancel scan");
+      stop.textContent = job.stopping ? "Stopping..." : (job.kind === "scan" ? "Cancel scan" : "Stop");
     }
   }
 
@@ -3657,6 +3702,7 @@
           <td class="num">${yearSize(y.size_bytes)}</td>
           <td><select id="selYearTarget${esc(y.year)}" data-year-target="${esc(y.year)}" aria-label="Where to put mail sent in ${esc(y.year)}">
             <option value="">Keep in place${y.already_in_place ? " (this file is for this year)" : ""}</option>
+            ${yearCanSortSource() ? `<option value="${esc(yr.store)}" ${yr.targets[y.year] === yr.store ? "selected" : ""}>🗂 This file, sorted by my rules</option>` : ""}
             ${y.suggested_new?.name ? `<option value="${NEW_PST}" ${yr.targets[y.year] === NEW_PST ? "selected" : ""}>${y.suggested_new.exists ? "📂 Open file:" : "➕ New file:"} ${esc(y.suggested_new.name)}</option>` : ""}
             ${stores.map((s) => `<option value="${esc(yearStoreId(s))}" title="${esc(s.file_path || "")}" ${yr.targets[y.year] === yearStoreId(s) ? "selected" : ""}>${esc(shownStoreName(s))}${s.status === "over_limit" ? " (over its size limit)" : ""}</option>`).join("")}
           </select></td>
@@ -3687,6 +3733,10 @@
         <button type="button" id="btnYearAuto" class="btn btn-sm btn-secondary">Choose by year</button>
         <button type="button" id="btnYearKeepAll" class="btn btn-sm btn-secondary">Keep all in place</button>
       </div>
+      <label class="checkbox-row" style="flex-direction:row;">
+        <input id="chkYearByRule" type="checkbox" ${yearByRule() ? "checked" : ""} />
+        Put mail into the folders of my rules. Mail without a matching rule keeps its folder.
+      </label>
       <table class="data-table">
         <thead><tr><th scope="col">Sent in</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th><th scope="col">Move to</th><th scope="col">New file</th></tr></thead>
         <tbody>${rows}</tbody>
@@ -3697,7 +3747,7 @@
   function yearConfirmHtml() {
     const plan = yearMovePlan();
     const stores = state.full.stores_info.stores || [];
-    const sourceType = stores.find((s) => s.name.toLowerCase() === (state.year.scan.store || "").toLowerCase())?.store_type;
+    const sourceType = yearSource()?.store_type;
     const full = plan.rows.map((r) => {
       const s = r.newPath ? { max_size_gb: state.full.stores_info.policy.max_size_gb } : stores.find((x) => yearStoreId(x) === r.store);
       const after = (s?.size_gb || 0) + r.bytes / 1024 ** 3;
@@ -3709,15 +3759,46 @@
       <table class="data-table">
         <thead><tr><th scope="col">To PST</th><th scope="col">Years</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th></tr></thead>
         <tbody>${plan.rows.map((r) => `
-          <tr><th scope="row" class="wrap-anywhere">${esc(shownStoreName(r.store))}${r.newPath ? ` <span class="badge badge-primary">${r.exists ? "Existing file, will be opened" : "New file"}</span><br/><span class="muted">${esc(r.newPath)}</span>` : ""}</th><td>${esc(r.years.join(", "))}</td><td class="num">${r.count.toLocaleString("en-US")}</td><td class="num">${yearSize(r.bytes)}</td></tr>`).join("")}
+          <tr><th scope="row" class="wrap-anywhere">${esc(shownStoreName(r.store))}${r.newPath ? ` <span class="badge badge-primary">${r.exists ? "Existing file, will be opened" : "New file"}</span><br/><span class="muted">${esc(r.newPath)}</span>` : ""}${r.same ? ` <span class="badge badge-muted">Same file, new folders</span>` : ""}</th><td>${esc(r.years.join(", "))}</td><td class="num">${r.count.toLocaleString("en-US")}</td><td class="num">${yearSize(r.bytes)}</td></tr>`).join("")}
           <tr><th scope="row">Total</th><td></td><td class="num"><strong>${plan.count.toLocaleString("en-US")}</strong></td><td class="num"><strong>${yearSize(plan.bytes)}</strong></td></tr>
         </tbody>
       </table>
+      ${yearFoldersHtml()}
       ${full.length ? noteHtml("warning", `⚠ Size limit${listHtml(full)}`) : ""}
       ${sourceType === "pst"
         ? noteHtml("warning", "⚠ Both the source and the target are files on this computer only. Mail in them is not on the mail server, in webmail or on phones. Keep a backup of the PST files.", "alert")
         : noteHtml("warning", `<strong>⚠ Moved mail leaves the mail server.</strong>
           It will exist only in the PST file on this computer. You will no longer see it in webmail or on phones. Keep a backup of the PST files.`, "alert")}`;
+  }
+
+  /** Which rule folders the chosen years go to. */
+  function yearFoldersHtml() {
+    const yr = state.year;
+    if (!yr.arrange) return `<div class="muted">Mail keeps the folders it is in now.</div>`;
+    const folders = new Map();
+    let matched = 0;
+    let total = 0;
+    for (const y of yr.scan.years.filter((x) => yr.targets[x.year])) {
+      const row = yr.arrange.years[y.year] || { matched: 0, folders: {} };
+      matched += row.matched;
+      total += y.count;
+      for (const [path, n] of Object.entries(row.folders)) folders.set(path, (folders.get(path) || 0) + n);
+    }
+    const rows = [...folders].sort((a, b) => naturalOrder.compare(a[0], b[0]));
+    return `
+      <div><strong>${plural(matched, "email")}</strong> of ${total.toLocaleString("en-US")} ${matched === 1 ? "matches" : "match"} a rule. The other ${(total - matched).toLocaleString("en-US")} keep the folders they are in now.</div>
+      ${yr.arrange.undecided ? noteHtml("warning", `⚠ ${plural(yr.arrange.undecided, "email")} could not be opened to check every rule.`) : ""}
+      ${rows.length ? `<table class="data-table"><thead><tr><th scope="col">Rule folder</th><th scope="col" class="num">Emails</th></tr></thead>
+        <tbody>${rows.map(([path, n]) => `<tr><td class="wrap-anywhere">${esc(shownFolderName(path))}</td><td class="num">${n.toLocaleString("en-US")}</td></tr>`).join("")}</tbody></table>` : ""}`;
+  }
+
+  /** Outlook may refuse the name; then only the user can set it. */
+  function yearNameNoteHtml() {
+    const unnamed = (state.full.stores_info.stores || []).filter((s) => DEFAULT_PST_NAMES.includes(s.name.toLowerCase()) && Object.values(state.year.targets).includes(yearStoreId(s)));
+    if (!unnamed.length) return "";
+    return noteHtml("info", `Outlook still shows ${unnamed.length === 1 ? "this file" : "these files"} as "${esc(unnamed[0].name)}":${listHtml(unnamed.map((s) => s.file_path))}
+      To name one: in Outlook, right-click it → <strong>Data File Properties → Advanced → Name</strong>.
+      ${state.full.store_name_problem ? `<div class="muted">Reason given by Outlook: ${esc(state.full.store_name_problem)}</div>` : ""}`);
   }
 
   function yearResultHtml() {
@@ -3733,6 +3814,7 @@
       ${state.year.undo === "busy" ? noteHtml("info", "⏳ Undoing. A large move can take a long time.", "status") : ""}
       ${state.year.undo === "unknown" ? noteHtml("warning", "⚠ Lost contact during the undo. It may still be running. Refresh the page and check History before you try again.", "alert") : ""}
       ${state.year.undo === "done" ? noteHtml("info", "✓ Undone. The mail is back where it was.", "status") : ""}
+      ${yearNameNoteHtml()}
       ${result?.run_id && countOf(result.moved) ? `<div class="muted" style="font-size:12px;">You can also undo this later in the History tab.</div>` : ""}`;
   }
 
@@ -3754,7 +3836,7 @@
       starting: () => "",
       job: () => (yr.job.stalled ? button("btnYearRetry", "Check again", "btn-primary") : button("btnYearStop", "Stop", "btn-danger")),
       review: () => button("btnYearBack", "Change folder") + button("btnYearReview", "Review move...", "btn-primary", !plan.count),
-      confirm: () => button("btnYearToReview", "Back") + button("btnYearMove", `Move ${plural(plan.count, "email")}`, "btn-danger"),
+      confirm: () => button("btnYearToReview", "Back") + button("btnYearMove", `Move ${plural(plan.count, "email")}`, "btn-danger", !plan.count),
       result: () => (canUndo ? button("btnYearUndo", yr.undo === "busy" ? "Undoing..." : "↩ Undo", "btn-secondary", yr.undo === "busy") : "")
         + button("btnYearAgain", "Scan again", "btn-primary", yr.undo === "busy"),
     }[yr.phase])();
@@ -3788,8 +3870,14 @@
     on("btnYearAuto", () => { chooseYearTargets(); renderYearSplit(); document.getElementById("btnYearAuto").focus(); });
     on("btnYearKeepAll", () => { yr.targets = {}; renderYearSplit(); document.getElementById("btnYearKeepAll").focus(); });
     on("btnYearBack", toSetup);
-    on("btnYearReview", () => { yr.create = null; go("confirm"); });
-    on("btnYearToReview", () => go("review"));
+    on("btnYearReview", startYearReview);
+    on("chkYearByRule", (e) => {
+      yr.byRule = e.target.checked;
+      if (!yr.byRule) for (const y of Object.keys(yr.targets)) if (yr.targets[y] === yr.store) delete yr.targets[y];
+      renderYearSplit();
+      document.getElementById("chkYearByRule").focus();
+    }, "onchange");
+    on("btnYearToReview", () => { Object.assign(yr, { arrange: null, arrangeJobId: "" }); go("review"); });
     on("btnYearMove", startYearMove);
     on("btnYearAgain", toSetup);
     on("btnYearUndo", async () => {
@@ -3841,9 +3929,10 @@
   // Clean Up: folder sizes, then removal of empty folders
   // -------------------------------------------------------------------------
   const newCleanup = () => ({
-    phase: "setup", // setup | job | result | confirm | done
+    phase: "setup", // setup | job | result | confirm | done | dupResult | dupConfirm | dupDone
     store: "", job: null, scanJobId: "", usage: null, open: new Set(), chosen: new Set(),
     sort: "size", removed: null, removeJobId: "", error: "", busy: false,
+    dups: null, dupJobId: "", dupFolders: new Set(), dupDone: null, undone: false,
   });
   state.cleanup = newCleanup();
 
@@ -3910,6 +3999,40 @@
     return rows.join("");
   }
 
+  const dupChosen = () => state.cleanup.dups.folders.filter((f) => state.cleanup.dupFolders.has(f.path));
+  const dupCount = () => dupChosen().reduce((n, f) => n + f.count, 0);
+
+  function dupResultHtml() {
+    const cl = state.cleanup;
+    const d = cl.dups;
+    return `
+      <div>Checked ${plural(d.checked, "email")} in <strong>${esc(shownStoreName(cl.store))}</strong>. Found <strong>${plural(d.count, "extra copy", "extra copies")}</strong>.</div>
+      ${d.warnings.length ? noteHtml("warning", `⚠ Some folders could not be read completely:${listHtml(d.warnings)}`) : ""}
+      ${d.count ? `
+      <div class="muted" style="font-size:12px;">Copies have the same Message-ID, subject and sent time. One complete copy of each email stays. Choose from which folders the extra copies are put aside.</div>
+      <table class="data-table">
+        <thead><tr><th scope="col" aria-label="Choose"></th><th scope="col">Extra copies in</th><th scope="col" class="num">Emails</th><th scope="col" class="num">Size</th></tr></thead>
+        <tbody>${d.folders.map((f) => `<tr>
+          <td><input type="checkbox" data-dup-folder="${esc(f.path)}" aria-label="${esc(shownFolderName(f.path))}" ${cl.dupFolders.has(f.path) ? "checked" : ""} /></td>
+          <td class="wrap-anywhere">${esc(shownFolderName(f.path))}</td><td class="num">${f.count.toLocaleString("en-US")}</td><td class="num">${formatBytes(f.size_bytes) || "0 B"}</td></tr>`).join("")}</tbody>
+      </table>
+      <details><summary>Show the emails${d.count > d.examples.length ? ` (first ${d.examples.length})` : ""}</summary>
+        <table class="data-table">
+          <thead><tr><th scope="col">Email</th><th scope="col">Extra copy in</th><th scope="col">Copy that stays</th></tr></thead>
+          <tbody>${d.examples.map((m) => `<tr><td class="wrap-anywhere">${esc(m.subject || "(no subject)")}<div class="muted">${esc(m.sender)} · ${esc(m.sent_at.replace("T", " ").slice(0, 16))}</div></td>
+            <td class="wrap-anywhere">${esc(shownFolderName(m.folder))}</td><td class="wrap-anywhere">${esc(shownFolderName(m.kept_in))}</td></tr>`).join("")}</tbody>
+        </table></details>` : ""}
+      ${d.without_id ? `<div class="muted" style="font-size:12px;">${plural(d.without_id, "email")} without a Message-ID or sent time could not be compared.</div>` : ""}
+      <div class="muted" style="font-size:12px;">Mail in your rule tree folders always stays. Inbox, Sent Items and other Outlook folders are not checked.</div>`;
+  }
+
+  function dupDoneHtml() {
+    const cl = state.cleanup;
+    const r = cl.dupDone;
+    return `${noteHtml(r.errors.length ? "warning" : "info", `<strong>${plural(r.moved, "extra copy", "extra copies")} moved to "${esc(r.folder)}".</strong>${r.remaining ? ` ${r.remaining.toLocaleString("en-US")} not moved.` : ""}${r.errors.length ? listHtml(r.errors) : ""}`, "status")}
+      ${cl.undone ? noteHtml("info", "✓ Undone. The mail is back where it was.", "status") : (r.moved ? `<div>Look through the folder <strong>${esc(r.folder)}</strong> in Outlook. When you are sure, delete it there. Until then you can undo this here or in the History tab.</div>` : "")}`;
+  }
+
   function cleanupResultHtml() {
     const cl = state.cleanup;
     const u = cl.usage;
@@ -3943,13 +4066,18 @@
           <select id="selCleanupStore">${stores.map((s) =>
             `<option value="${esc(yearStoreId(s))}" ${yearStoreId(s) === cl.store ? "selected" : ""}>${esc(shownStoreName(s))}${s.size_gb ? ` (${s.size_gb} GB)` : ""}</option>`).join("")}</select>
         </label></div>
-        <div class="muted" style="font-size:12px;">Scanning only reads sizes and dates. It does not change anything.</div>` : noteHtml("warning", "No store is open. Connect to Outlook first.")),
+        <div class="muted" style="font-size:12px;"><strong>Scan folders</strong> shows sizes and finds empty folders. <strong>Find duplicates</strong> looks for the same email saved more than once in one PST. Both only read.</div>` : noteHtml("warning", "No store is open. Connect to Outlook first.")),
       job: () => `
-        <div role="status">${cl.job.kind === "usage" ? "Measuring" : "Removing empty folders from"} <strong>${esc(shownStoreName(cl.store))}</strong></div>
+        <div role="status">${{ usage: "Measuring", cleanup: "Removing empty folders from", duplicates: "Looking for duplicate mail in", dedupe: "Moving extra copies in" }[cl.job.kind]} <strong>${esc(shownStoreName(cl.store))}</strong></div>
         <progress id="cleanupProgress" class="job-progress" aria-label="Progress"></progress>
         <div id="cleanupProgressText">Looking up folders...</div>
         <div class="muted" style="font-size:12px;">You can close this window and come back later.</div>`,
       result: cleanupResultHtml,
+      dupResult: dupResultHtml,
+      dupDone: dupDoneHtml,
+      dupConfirm: () => `<div>Move ${plural(dupCount(), "extra copy", "extra copies")} to the folder <strong>_Cleanup</strong> of <strong>${esc(shownStoreName(cl.store))}</strong>?</div>
+        ${noteHtml("info", "Nothing is deleted. Right before each move the app checks that the copy to keep is still there. You can undo this.")}
+        <div class="card">${list(dupChosen().map((f) => f.path))}</div>`,
       confirm: () => {
         const paths = cleanupChosen().map((f) => f.path);
         return `<div>Remove ${plural(paths.length, "empty folder")} from <strong>${esc(shownStoreName(cl.store))}</strong>?</div>
@@ -3969,9 +4097,12 @@
     document.getElementById("cleanupBody").scrollTop = scroll;
     const count = cl.phase === "result" || cl.phase === "confirm" ? cleanupChosen().length : 0;
     document.getElementById("cleanupFooter").innerHTML = button("btnCleanupClose", "Close") + {
-      setup: () => button("btnCleanupScan", "Scan", "btn-primary", !cl.store || cl.busy),
+      setup: () => button("btnCleanupScan", "Scan folders", "btn-primary", !cl.store || cl.busy) + button("btnDupFind", "Find duplicates", "btn-primary", !cl.store || cl.busy),
       job: () => button("btnCleanupStop", cl.job.stopping ? "Stopping..." : "Stop", "btn-danger", cl.job.stopping),
       result: () => button("btnCleanupBack", "Another file") + button("btnCleanupReview", `Remove ${plural(count, "empty folder")}...`, "btn-primary", !count),
+      dupResult: () => button("btnCleanupBack", "Back") + button("btnDupReview", `Put aside ${plural(dupCount(), "copy", "copies")}...`, "btn-primary", !dupCount()),
+      dupConfirm: () => button("btnDupToResult", "Back", "btn-secondary", cl.busy) + button("btnDupMove", `Move ${plural(dupCount(), "copy", "copies")}`, "btn-danger", cl.busy),
+      dupDone: () => (cl.dupDone.moved && !cl.undone ? button("btnDupUndo", cl.busy ? "Undoing..." : "↩ Undo", "btn-secondary", cl.busy) : "") + button("btnCleanupBack", "Done", "btn-primary", cl.busy),
       confirm: () => button("btnCleanupToResult", "Back", "btn-secondary", cl.busy) + button("btnCleanupRemove", `Remove ${plural(count, "folder")}`, "btn-danger", cl.busy),
       done: () => (cl.removed.removed.length ? button("btnCleanupRestore", cl.busy ? "Creating..." : "↩ Create again", "btn-secondary", cl.busy) : "") + button("btnCleanupAgain", "Scan again", "btn-primary", cl.busy),
     }[cl.phase]();
@@ -3985,7 +4116,7 @@
     if (!bar || !job || !job.total) return;
     bar.max = job.total;
     bar.value = job.processed;
-    document.getElementById("cleanupProgressText").textContent = `${job.processed.toLocaleString("en-US")} of ${plural(job.total, "folder")}`;
+    document.getElementById("cleanupProgressText").textContent = `${job.processed.toLocaleString("en-US")} of ${plural(job.total, job.kind === "dedupe" ? "email" : "folder")}`;
   }
 
   function bindCleanup() {
@@ -4002,7 +4133,27 @@
     on("selCleanupStore", (e) => { cl.store = e.target.value; }, "onchange");
     on("btnCleanupScan", startCleanupScan);
     on("btnCleanupAgain", startCleanupScan);
-    on("btnCleanupBack", () => { cl.usage = null; go("setup"); });
+    on("btnCleanupBack", () => { Object.assign(cl, { usage: null, dups: null }); go("setup"); });
+    on("btnDupFind", () => runCleanupJob("duplicates", "/api/cleanup/find-duplicates", { store: cl.store }, "setup"));
+    on("btnDupReview", () => go("dupConfirm"));
+    on("btnDupToResult", () => go("dupResult"));
+    on("btnDupMove", () => runCleanupJob("dedupe", "/api/cleanup/move-duplicates", { scan_job_id: cl.dupJobId, folders: [...cl.dupFolders] }, "dupConfirm"));
+    on("btnDupUndo", async () => {
+      cl.busy = true;
+      renderCleanup();
+      const res = await undoRun(cl.dupDone.run_id);
+      cl.undone = Boolean(res && !res.unknown && !(res.failed || []).length);
+      cl.busy = false;
+      renderCleanup();
+    });
+    document.querySelectorAll("#cleanupBody [data-dup-folder]").forEach((box) => {
+      box.onchange = () => {
+        cl.dupFolders[box.checked ? "add" : "delete"](box.dataset.dupFolder);
+        const btn = document.getElementById("btnDupReview");
+        btn.textContent = `Put aside ${plural(dupCount(), "copy", "copies")}...`;
+        btn.disabled = !dupCount();
+      };
+    });
     on("btnCleanupReview", () => go("confirm"));
     on("btnCleanupToResult", () => go("result"));
     on("btnCleanupAll", () => { cleanupTree(); cl.chosen = new Set(cl.usage.folders.filter((f) => f.top).map((f) => f.path)); again("btnCleanupAll"); });
@@ -4101,6 +4252,14 @@
       } else {
         Object.assign(cl, { phase: "setup", error: res.status === "cancelled" ? "" : `The scan failed: ${res.error}` });
       }
+    } else if (job.kind === "duplicates") {
+      if (res.status === "done") Object.assign(cl, { phase: "dupResult", dups: res.result, dupJobId: job.id, dupFolders: new Set(res.result.folders.map((f) => f.path)) });
+      else Object.assign(cl, { phase: "setup", error: res.status === "cancelled" ? "" : `The search failed: ${res.error}` });
+    } else if (job.kind === "dedupe") {
+      sourceFolderCache.clear();
+      if (res.result) Object.assign(cl, { phase: "dupDone", dupDone: res.result, undone: false, dups: null });
+      else Object.assign(cl, { phase: backTo, error: res.error });
+      loadAll(true);
     } else {
       sourceFolderCache.clear();
       if (res.result) Object.assign(cl, { phase: "done", removed: res.result, removeJobId: job.id, usage: null, chosen: new Set() });
@@ -4108,7 +4267,7 @@
       renderSourcePickers();
     }
     renderCleanup();
-    if (!isModalOpen("cleanupModal")) toast(job.kind === "usage" ? "Clean Up: the scan has finished." : "Clean Up: removing folders has finished.", "info");
+    if (!isModalOpen("cleanupModal")) toast(`Clean Up: ${{ usage: "the scan", cleanup: "removing folders", duplicates: "the search for duplicates", dedupe: "moving extra copies" }[job.kind]} has finished.`, "info");
   }
 
   // -------------------------------------------------------------------------

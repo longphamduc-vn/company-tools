@@ -238,15 +238,32 @@ def _connection_problem(exc: Exception, busy_seconds: float) -> str:
     return str(exc)
 
 
-def _set_store_name(store: Any, display_name: str) -> None:
-    """Name a PST. Store.DisplayName is read-only, so Microsoft documents PropertyAccessor for this."""
-    if str(store.DisplayName).strip() == display_name:
-        return
-    try:
+def _set_store_name(store: Any, display_name: str) -> str:
+    """Name a PST; returns why that failed, or "". The name is cosmetic: the PST works under its default name too.
+
+    Store.DisplayName is read-only. Microsoft documents PropertyAccessor for this, but some Outlook versions deny it;
+    the folder pane shows the name of the root folder, so that is tried as well.
+    """
+    def _by_property() -> None:
         store.PropertyAccessor.SetProperty(PR_DISPLAY_NAME, display_name)
-    except Exception:
-        # The name is cosmetic: the PST works under its default name too
-        pass
+
+    def _by_root_folder() -> None:
+        store.GetRootFolder().Name = display_name
+
+    problems: list[str] = []
+    for rename in (_by_property, _by_root_folder):
+        if str(store.DisplayName).strip() == display_name:
+            return ""
+        try:
+            rename()
+        except Exception as exc:
+            problems.append(str(exc))
+    try:
+        if display_name in (str(store.DisplayName).strip(), str(store.GetRootFolder().Name).strip()):
+            return ""
+    except Exception as exc:
+        problems.append(str(exc))
+    return "; ".join(problems) or "Outlook kept the old name"
 
 
 class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnector):
@@ -258,6 +275,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
         self._worker = _OutlookSTAWorker()
         self._mail_folder_ids: dict[tuple[str, str], str] = {}
         self._move_warning = ""
+        self.store_name_problem = ""
         self._move_targets: dict[tuple[str, str], tuple[float, Any, str]] = {}
 
     def close(self) -> None:
@@ -928,7 +946,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
             if is_new_file:
                 # An existing PST keeps the name its owner gave it
-                _set_store_name(target_store, display_name)
+                self.store_name_problem = _set_store_name(target_store, display_name)
             resolved_name = str(getattr(target_store, "DisplayName", "") or display_name)
 
             size_bytes = os.path.getsize(abs_path) if os.path.exists(abs_path) else 0
@@ -952,7 +970,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
             for store in ns.Stores:
                 path = str(getattr(store, "FilePath", "") or "")
                 if path and os.path.normcase(os.path.abspath(path)) == wanted:
-                    _set_store_name(store, display_name)
+                    self.store_name_problem = _set_store_name(store, display_name)
                     return str(store.DisplayName)
             raise ValueError(f"'{file_path}' is not open in Outlook.")
 

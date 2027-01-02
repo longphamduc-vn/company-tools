@@ -32,13 +32,15 @@
    - **Match Preview** cho xem mail nào trong Inbox khớp rule nào, không di chuyển mail.
    - **Run on existing mail** nhờ Outlook chạy rule trên mail cũ; thao tác này **không hoàn tác được** trong app.
 5. **Tách mail theo năm gửi (Split by Year)**:
+   - Mail được xếp vào đúng thư mục theo rule của bạn; mail không khớp rule nào giữ thư mục cũ. Có thể tắt, hoặc sắp lại ngay trong một file đã tách trước đó.
    - Chỉ chạy khi bạn yêu cầu: quét, xem số mail từng năm, chọn PST đích rồi xác nhận. Có tiến độ, nút dừng và Undo.
-   - Sau khi quét, app tự chọn PST có năm trong tên cho từng năm, hoặc đề xuất file mới. Năm trùng với tên file nguồn được giữ nguyên. Bạn vẫn đổi được từng năm.
+   - Sau khi quét, app tự chọn PST có năm trong tên cho từng năm, hoặc đề xuất file mới. Mail của năm trùng với tên file nguồn vẫn ở trong file đó. Bạn vẫn đổi được từng năm.
    - Chỉ tạo file PST mới khi bạn xác nhận chuyển hoặc bấm tạo; việc này không làm đổi PST đang dùng.
    - **Mail chuyển vào PST sẽ rời máy chủ** và chỉ còn trên máy này. Hãy sao lưu các file PST.
 6. **Dọn dẹp (Clean Up)**:
    - Xem số mail, dung lượng, mail cũ nhất và mới nhất của từng thư mục trong một file PST hoặc hộp thư.
    - Xóa thư mục rỗng trong các PST lưu trữ, chỉ khi bạn chọn và xác nhận. Mỗi thư mục được kiểm tra lại ngay trước khi xóa. Không xóa mail.
+   - Tìm mail trùng trong một PST lưu trữ (giống Message-ID, tiêu đề và giờ gửi). Giữ lại một bản, chuyển bản thừa vào thư mục `_Cleanup` của chính file đó, có Undo. Không xóa mail.
    - Hộp thư, PST đang nhận mail, thư mục mặc định của Outlook và thư mục có trong cây rule chỉ được xem.
 7. **Chế độ Sandbox Offline**: thử các tính năng mà không cần Outlook.
 

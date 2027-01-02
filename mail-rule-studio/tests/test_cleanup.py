@@ -12,8 +12,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from test_year_split import NO_DATE, ComFolder, ComFolders, ComStore, _com, _row, _utc, _wait, _ws
 
-from mail_rule_studio.core.cleanup import CleanupManager, summarise
-from mail_rule_studio.core.models import FolderStat, StoreRef
+from mail_rule_studio.connectors.outlook_year_split import PR_INTERNET_MESSAGE_ID
+from mail_rule_studio.core.cleanup import CleanupManager, find_duplicates, summarise
+from mail_rule_studio.core.models import FolderStat, MailHeader, StoreRef
 
 
 class Items(list):
@@ -169,3 +170,110 @@ def test_nothing_is_removed_once_the_file_receives_new_mail(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="New mail"):
         cleanup.start_remove(scan_id, ["Empty"])
     assert "Empty" in fake._store_folders["Old"]
+
+
+# --- Duplicate mail ---------------------------------------------------------
+
+
+def _mail(eid: str, folder: str, mid: str = "<1>", size: int = 100, **kw: str) -> MailHeader:
+    fields = {"subject": "Hi", "sent_at": "2024-01-01T10:00:00", **kw}
+    return MailHeader(entry_id=eid, folder_path=folder, message_id=mid, size_bytes=size, **fields)
+
+
+def _pairs(mails: list[MailHeader], *kept: str) -> list[tuple[str, str]]:
+    return sorted((extra.entry_id, stays.entry_id) for extra, stays in find_duplicates(mails, set(kept)))
+
+
+def test_only_true_copies_count_as_duplicates() -> None:
+    mails = [
+        _mail("a", "A"),
+        _mail("deep", "A/B"),
+        _mail("other subject", "A", subject="Alarm 2"),  # a system that reuses its Message-ID
+        _mail("other time", "A", sent_at="2024-01-02T10:00:00"),
+        _mail("other id", "A", mid="<2>"),
+        _mail("no id 1", "A", mid=""),
+        _mail("no id 2", "A", mid=""),
+        _mail("no date 1", "A", mid="<3>", sent_at=""),
+        _mail("no date 2", "A", mid="<3>", sent_at=""),
+    ]
+    assert _pairs(mails) == [("a", "deep")]
+
+
+def test_complete_copy_and_rule_tree_folders_stay() -> None:
+    # The deeper copy lost its attachments
+    assert _pairs([_mail("full", "A", size=5000), _mail("cut", "A/B", size=100)]) == [("cut", "full")]
+    tree = [_mail("t1", "Team"), _mail("t2", "Team"), _mail("x", "Old/Deep")]
+    assert _pairs(tree, "Team") == [("x", "t1")]
+    # The only complete copy is outside the tree: nothing may be lost
+    assert _pairs([_mail("t", "Team", size=100), _mail("full", "Old", size=5000)], "Team") == []
+
+
+def _with_duplicates(tmp_path: Path) -> tuple[Any, Any, CleanupManager]:
+    ws, fake = _ws(tmp_path)
+    fake.add_store("Old")
+    for eid, folder in (("keep", "P/Mail"), ("x1", "Copy"), ("x2", "Copy2"), ("bin", "Drafts"), ("single", "Copy")):
+        fake.add_mail(eid, "2024-01-01T10:00:00", "2024-01-01 10:00", folder=folder, store="Old")
+        fake._mails[eid].subject = "Hi"
+        fake._mails[eid].headers = {"Message-ID": "<2>" if eid == "single" else "<1>"}
+    return ws, fake, CleanupManager(ws)
+
+
+def _run(ws: Any, job_id: str) -> dict[str, Any]:
+    _wait(ws, job_id)
+    job = ws.year_split.get_job(job_id).public()
+    assert job["status"] == "done", job
+    return job["result"]
+
+
+def test_duplicates_move_to_cleanup_and_back(tmp_path: Path) -> None:
+    ws, fake, cleanup = _with_duplicates(tmp_path)
+    scan_id = cleanup.start_find_duplicates("Old")
+    found = _run(ws, scan_id)
+    assert (found["checked"], found["count"]) == (4, 2)  # Drafts are not looked at
+    assert [f["path"] for f in found["folders"]] == ["Copy", "Copy2"]
+    assert {e["kept_in"] for e in found["examples"]} == {"P/Mail"}
+
+    done = _run(ws, cleanup.start_move_duplicates(scan_id, ["Copy"]))
+    assert (done["moved"], done["errors"]) == (1, [])
+    folders = sorted(m.folder_path for m in fake._mails.values())
+    assert folders == ["Copy", "Copy2", "Drafts", "P/Mail", "_Cleanup/Copy"]
+    with pytest.raises(ValueError, match="No extra copies"):
+        cleanup.start_move_duplicates(scan_id, ["Copy"])
+    # What was put aside is not compared again
+    assert _run(ws, cleanup.start_find_duplicates("Old"))["count"] == 1
+
+    assert ws.undo_run(done["run_id"])["restored"] == 1
+    assert sorted(m.folder_path for m in fake._mails.values()) == ["Copy", "Copy", "Copy2", "Drafts", "P/Mail"]
+
+
+def test_extra_copy_stays_when_the_kept_one_is_gone(tmp_path: Path) -> None:
+    ws, fake, cleanup = _with_duplicates(tmp_path)
+    scan_id = cleanup.start_find_duplicates("Old")
+    _run(ws, scan_id)
+    fake._mails["keep"].folder_path = "Deleted Items"
+    done = _run(ws, cleanup.start_move_duplicates(scan_id, ["Copy", "Copy2"]))
+    assert done["moved"] == 0 and len(done["errors"]) == 2 and "no longer in 'P/Mail'" in done["errors"][0]
+    assert {"x1", "x2"} <= set(fake._mails)
+
+
+def test_duplicates_are_not_looked_for_where_mail_arrives(tmp_path: Path) -> None:
+    ws, _, cleanup = _with_duplicates(tmp_path)
+    for store in ("me@c.com", "Work"):
+        with pytest.raises(ValueError, match="archive PST"):
+            cleanup.start_find_duplicates(store)
+
+
+def test_outlook_message_ids_and_kept_copy() -> None:
+    conn, _, f = _real()
+    f["mail"].rows[0][PR_INTERNET_MESSAGE_ID] = "<a@b>"
+    f["mail"].rows[1][PR_INTERNET_MESSAGE_ID] = "<" + "x" * 254  # cut off by Outlook
+    headers, _ = conn.iter_folder_headers("Old", "Team/A%2FB", 0, 10)
+    assert [h.message_id for h in headers] == ["<a@b>", ""]
+
+    stats = {s.path: s for s in conn.list_all_folders("Old")}
+    where = {"1": f["mail"], "2": f["deleted"]}
+    conn2, ns = _com(ComStore("Old"))
+    ns.GetItemFromID = lambda eid, _sid="": type("Item", (), {"Parent": where[eid]})()
+    assert conn2.mail_is_in_folder("1", "S", stats["Team/A%2FB"])
+    assert not conn2.mail_is_in_folder("2", "S", stats["Team/A%2FB"])
+    assert not conn2.mail_is_in_folder("gone", "S", stats["Team/A%2FB"])

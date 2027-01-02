@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import threading
 import time
 import uuid
@@ -226,6 +227,7 @@ class WorkspaceManager:
         self._outlook_jobs_lock = threading.Lock()
         self.rules_running = False
         self._reader: Optional[FolderReader] = None
+        self._named_psts: set[str] = set()  # files whose name in Outlook was already set or refused
         self._loading = 0  # full loads that are waiting for Outlook right now
         # Mails last read per source, listed while the source is read again so that the list never goes blank
         self._seen_mails: dict[tuple[Any, ...], list[MailMessage]] = {}
@@ -729,6 +731,27 @@ class WorkspaceManager:
         self.save_storage(cfg)
         return True
 
+    def _name_year_psts(self, stores: list[StoreHealthInfo]) -> bool:
+        """Name the PSTs in the archive folder after their files while Outlook shows its default name for them."""
+        cfg = self.storage_config
+        base = os.path.normcase(os.path.abspath(cfg.store_policy.base_dir or default_pst_base_dir()))
+        by_name = {sf.store.strip().lower() for sf in cfg.source_folders}  # settings that would no longer find it
+        changed = False
+        for store in stores:
+            path = os.path.normcase(os.path.abspath(store.file_path)) if store.file_path else ""
+            name = store.name.strip().lower()
+            if (
+                store.store_type != "pst"
+                or name not in DEFAULT_PST_NAMES
+                or name in by_name
+                or os.path.dirname(path) != base
+                or path in self._named_psts
+            ):
+                continue
+            self._named_psts.add(path)
+            changed |= self.get_connector().rename_store(store.file_path, Path(store.file_path).stem) != store.name
+        return changed
+
     @_locked
     def ensure_target_pst(self, stores: list[StoreHealthInfo]) -> Optional[str]:
         """When no PST is the target yet, open this year's PST or create it. Returns what was done.
@@ -1010,7 +1033,7 @@ class WorkspaceManager:
                     except Exception as exc:
                         warnings.append(str(exc))
                     try:
-                        if self._name_target_pst(raw_stores):
+                        if self._name_target_pst(raw_stores) | self._name_year_psts(raw_stores):
                             raw_stores = conn.list_stores()
                     except TimeoutError:
                         raise
@@ -1103,6 +1126,7 @@ class WorkspaceManager:
         return {
             "mode": self._active_mode,
             "data_dir": str(self.data_dir),
+            "store_name_problem": getattr(conn, "store_name_problem", ""),
             "file_paths": {
                 "personal_rules_yaml": str(self.personal_rules_path.resolve()),
                 "storage_config_yaml": str(self.storage_config_path.resolve()),
@@ -1497,11 +1521,13 @@ class WorkspaceManager:
         store_label: str = "",
         on_progress: Optional[Callable[[MoveJob, bool], None]] = None,
         should_stop: Optional[Callable[[], bool]] = None,
+        check: Optional[Callable[[MoveJob], None]] = None,
     ) -> ExecutionRunSummary:
         """Move/copy mails one by one, persisting each undo record as soon as the mail has moved.
 
         `root_subfolder=None` means the one configured for the active store. `store_label` is the store shown in
         the history when jobs carry their own `target_store`. `on_progress` gets each job and whether it moved.
+        `check` runs right before each move and raises when that mail must stay.
         """
         conn = self.get_connector()
         audit = self.audit
@@ -1552,6 +1578,8 @@ class WorkspaceManager:
                     break
                 where = f"'{job.mail.subject}' -> '{job.target_folder_path}'"
                 try:
+                    if check is not None:
+                        check(job)
                     result = conn.move_mail(
                         mail=job.mail,
                         target_store_name=job.target_store or summary.active_store,

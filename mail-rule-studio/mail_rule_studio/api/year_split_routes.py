@@ -28,6 +28,11 @@ class YearCreateStoreReq(BaseModel):
 class YearMoveReq(BaseModel):
     scan_job_id: str
     targets: dict[str, str] = Field(default_factory=dict)
+    arrange_job_id: str = ""
+
+
+class YearArrangeReq(BaseModel):
+    scan_job_id: str
 
 
 @contextmanager
@@ -53,6 +58,11 @@ def register_year_split_routes(app: FastAPI, ws: WorkspaceManager) -> None:
         with _http_errors():
             return {"job_id": ws.year_split.start_scan(req.store, req.folder_path, req.include_subfolders)}
 
+    @app.post("/api/year-split/arrange")
+    def api_year_arrange(req: YearArrangeReq) -> dict[str, Any]:
+        with _http_errors():
+            return {"job_id": ws.year_split.start_arrange(req.scan_job_id)}
+
     @app.get("/api/year-split/jobs/{job_id}")
     def api_year_job(job_id: str) -> dict[str, Any]:
         with _http_errors():
@@ -74,4 +84,4 @@ def register_year_split_routes(app: FastAPI, ws: WorkspaceManager) -> None:
     @app.post("/api/year-split/move")
     def api_year_move(req: YearMoveReq) -> dict[str, Any]:
         with _http_errors():
-            return {"job_id": ws.year_split.start_move(req.scan_job_id, req.targets)}
+            return {"job_id": ws.year_split.start_move(req.scan_job_id, req.targets, req.arrange_job_id)}

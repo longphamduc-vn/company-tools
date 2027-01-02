@@ -181,6 +181,10 @@ class MailConnector(ABC):
         """Delete the folder, or raise when it holds anything or is not the folder that was listed."""
         raise NotImplementedError
 
+    def mail_is_in_folder(self, entry_id: str, store_id: str, folder: FolderStat) -> bool:
+        """Whether this mail still exists and is directly in `folder`."""
+        raise NotImplementedError
+
     # --- Managed Outlook rules ---------------------------------------------
 
     def read_managed_rules(self) -> list[dict[str, Any]]:

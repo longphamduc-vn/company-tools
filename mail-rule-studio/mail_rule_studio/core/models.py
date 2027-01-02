@@ -211,8 +211,27 @@ class MailHeader:
     sent_at: str = ""
     received_at: str = ""
     size_bytes: int = 0
+    message_id: str = ""
+    sender_name: str = ""
+    has_attachment: bool = False
     # Path to use in another store; differs from folder_path only for an inbox with a localised name
     archive_path: str = ""
+
+    def to_mail(self) -> MailMessage:
+        """Without body, recipients and headers, which a scan does not read."""
+        return MailMessage(
+            entry_id=self.entry_id,
+            store_id=self.store_id,
+            store_name=self.store_name,
+            folder_path=self.folder_path,
+            subject=self.subject,
+            sender_name=self.sender_name,
+            sender_email=self.sender_email,
+            sent_at=self.sent_at,
+            received_at=self.received_at,
+            has_attachment=self.has_attachment,
+            details_loaded=False,
+        )
 
 
 @dataclass
