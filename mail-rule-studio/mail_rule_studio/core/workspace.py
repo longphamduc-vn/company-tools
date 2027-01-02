@@ -567,6 +567,10 @@ class WorkspaceManager:
             out.append(
                 m.model_copy(
                     update={
+                        # The fast reader may only know the internal Exchange name of a colleague
+                        "sender_email": full.sender_email
+                        if "@" in full.sender_email and "@" not in m.sender_email
+                        else m.sender_email,
                         "to": list(full.to),
                         "cc": list(full.cc),
                         "attachments": list(full.attachments),

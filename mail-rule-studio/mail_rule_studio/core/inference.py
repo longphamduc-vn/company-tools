@@ -203,7 +203,7 @@ def suggest_rules_for_mails(
                 rules=[r_one],
             )
         )
-    else:
+    elif senders:
         sender_rules = [parse_rule_entry(addr) for addr, _ in senders]
         options.append(
             SuggestedRuleOption(

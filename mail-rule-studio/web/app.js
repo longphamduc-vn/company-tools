@@ -751,7 +751,7 @@
       if (!payload) return;
 
       if (payload.type === "mails") {
-        await openDropRuleBuilder(payload.mailIds, path);
+        await openDropRuleBuilder(payload.mailIds, path, [], { direct: true });
       } else if (payload.type === "rule") {
         if (payload.sourcePath.toLowerCase() === path.toLowerCase()) return;
         openMoveRuleModal(payload.sourcePath, payload.ruleId, path);
@@ -1273,7 +1273,42 @@
   // -------------------------------------------------------------------------
   // Drag-and-Drop Rule Inference Modal
   // -------------------------------------------------------------------------
-  async function openDropRuleBuilder(mailIds, targetFolderPath, inlineMails = []) {
+  const SENDER_OPTIONS = ["exact_sender", "common_sender", "distinct_senders"];
+
+  /** The suggested sender rule, or null when a sender has no usable address and the user has to choose. */
+  function senderOption(options) {
+    const opt = options.find((o) => SENDER_OPTIONS.includes(o.key));
+    const usable = opt?.rules.length && opt.rules.every((r) =>
+      [...(r.all || []), ...(r.any || [])].every((a) => String(a.value).includes("@")));
+    return usable ? opt : null;
+  }
+
+  /** Mail dropped on a folder: add its sender right away. The toast leads to the other conditions. */
+  async function addSenderRule(pd, opt) {
+    const path = pd.targetFolderPath;
+    const ruleIds = () => (findTreeNode(state.full.effective_doc.tree, path)?.rules || []).map((r) => r.id);
+    let before = [];
+    let saved = false;
+    await mutateAndReload(async () => {
+      before = ruleIds();
+      const res = await api("/api/tree/rule", {
+        method: "POST",
+        body: JSON.stringify({ folder_path: path, rules: opt.rules }),
+      });
+      saved = true;
+      return res;
+    }, "", path);
+    if (!saved) return;
+    pd.replaceIds = ruleIds().filter((id) => !before.includes(id));
+    const who = opt.rules.length === 1 ? ruleChipLabel(opt.rules[0]) : `${opt.rules.length} senders`;
+    toast(
+      pd.replaceIds.length ? `Mail from ${who} → '${path}'` : `'${path}' already has ${who}`,
+      pd.replaceIds.length ? "success" : "info",
+      { label: "Other conditions...", onClick: () => showDropModal(pd) },
+    );
+  }
+
+  async function openDropRuleBuilder(mailIds, targetFolderPath, inlineMails = [], { direct = false } = {}) {
     try {
       const res = await api("/api/infer", {
         method: "POST",
@@ -1293,25 +1328,37 @@
       const dropped = [...inlineMails, ...mailIds.map((id) => byId.get(id)).filter(Boolean)];
       const defaultOpt = options.find((o) => o.recommended) || options[0];
 
-      state.pendingDrop = {
+      const pd = {
         targetFolderPath,
         mails: dropped,
         options,
         selectedKey: defaultOpt.key,
+        replaceIds: [], // rules the drop already added; another choice replaces them
       };
-
-      document.getElementById("dropModalSubtitle").textContent =
-        `Dropped ${dropped.length} email(s) onto '${targetFolderPath}'`;
-
-      document.getElementById("dropMailPreview").innerHTML = dropped.slice(0, 4).map((m) =>
-        `<div>✉ <strong>${esc(m.subject)}</strong> <span class="muted">(${esc(m.sender_email)})</span></div>`
-      ).join("") + (dropped.length > 4 ? `<div class="muted">...and ${dropped.length - 4} more</div>` : "");
-
-      renderDropOptions();
-      openModal("dropRuleModal");
+      const sender = direct ? senderOption(options) : null;
+      if (sender) {
+        state.selectedMailIds.clear();
+        await addSenderRule(pd, sender);
+      } else {
+        showDropModal(pd);
+      }
     } catch (err) {
       toast(`Rule inference failed: ${err.message}`, "error");
     }
+  }
+
+  function showDropModal(pd) {
+    const dropped = pd.mails;
+    state.pendingDrop = pd;
+    document.getElementById("dropModalSubtitle").textContent =
+      `Dropped ${dropped.length} email(s) onto '${pd.targetFolderPath}'`;
+
+    document.getElementById("dropMailPreview").innerHTML = dropped.slice(0, 4).map((m) =>
+      `<div>✉ <strong>${esc(m.subject)}</strong> <span class="muted">(${esc(m.sender_email)})</span></div>`
+    ).join("") + (dropped.length > 4 ? `<div class="muted">...and ${dropped.length - 4} more</div>` : "");
+
+    renderDropOptions();
+    openModal("dropRuleModal");
   }
 
   function renderDropOptions() {
@@ -1347,19 +1394,29 @@
     const chosen = pd.options.find((o) => o.key === pd.selectedKey);
     if (!chosen) return;
     closeModal("dropRuleModal");
+    if (pd.replaceIds.length && SENDER_OPTIONS.includes(chosen.key)) return; // the drop already added it
     state.selectedMailIds.clear();
     const targetPath = chosen.kind === "create_subfolder"
       ? `${pd.targetFolderPath}/${chosen.subfolder_name}`
       : pd.targetFolderPath;
     expandAncestors(targetPath);
-    await mutateAndReload(() => api("/api/tree/rule", {
-      method: "POST",
-      body: JSON.stringify({
-        folder_path: pd.targetFolderPath,
-        rules: chosen.rules,
-        create_subfolder: chosen.kind === "create_subfolder" ? chosen.subfolder_name : null,
-      }),
-    }), `Rule added to '${targetPath}'`, targetPath);
+    await mutateAndReload(async () => {
+      let res = await api("/api/tree/rule", {
+        method: "POST",
+        body: JSON.stringify({
+          folder_path: pd.targetFolderPath,
+          rules: chosen.rules,
+          create_subfolder: chosen.kind === "create_subfolder" ? chosen.subfolder_name : null,
+        }),
+      });
+      for (const id of pd.replaceIds) {
+        res = await api("/api/tree/rule", {
+          method: "DELETE",
+          body: JSON.stringify({ folder_path: pd.targetFolderPath, rule_id: id }),
+        });
+      }
+      return res;
+    }, `Rule added to '${targetPath}'`, targetPath);
   }
 
   async function handleDroppedMailFiles(files, targetFolderPath = "") {
@@ -1374,7 +1431,7 @@
       if (res.mails && res.mails.length) {
         await loadAll(true);
         if (targetFolderPath) {
-          await openDropRuleBuilder([], targetFolderPath, res.mails);
+          await openDropRuleBuilder([], targetFolderPath, res.mails, { direct: true });
         } else {
           toast(`Loaded ${res.mails.length} email file(s) into Source Emails.`, "success");
         }

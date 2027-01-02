@@ -426,3 +426,17 @@ def test_moving_a_folder_to_a_missing_parent_is_a_clear_error(tmp_path: Path) ->
     with pytest.raises(ValueError, match="Target folder not found"):
         ws.move_folder_node("B", "Nowhere")
     assert find_node(ws.personal_doc.tree, "B") is not None
+
+
+def test_dropped_exchange_mail_suggests_the_real_sender_address(tmp_path: Path) -> None:
+    dn = "/o=exchangelabs/ou=x/cn=recipients/cn=an"
+    ws, fake = _real(tmp_path, TREE, [_mail("1", dn, details_loaded=False)])
+    fake.details["1"] = _mail("1", "an@c.com")
+    option = ws.infer_for_drop(["1"], "A")[0]
+    assert option.key == "exact_sender" and option.recommended
+    assert option.rules[0].all[0].value == "an@c.com"
+
+
+def test_dropping_mails_without_any_sender_suggests_no_empty_rule(tmp_path: Path) -> None:
+    ws, _ = _real(tmp_path, TREE, [_mail("1", ""), _mail("2", "")])
+    assert all(o.rules for o in ws.infer_for_drop(["1", "2"], "A"))
