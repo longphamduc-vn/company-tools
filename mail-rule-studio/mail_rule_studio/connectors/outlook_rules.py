@@ -5,7 +5,8 @@ Uses only members documented in the Outlook object model. Managed rules are the 
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from ..core.conflict_detector import OUTLOOK_CONDITIONS
 from ..core.outlook_rules import (
@@ -142,52 +143,78 @@ def _read_rule(rule: Any, order: int) -> dict[str, Any]:
     return result
 
 
-def _write_conditions(block: Any, values: dict[str, Any]) -> None:
+def _error_text(exc: Exception) -> str:
+    """Outlook's own sentence instead of the raw COM error tuple."""
+    info = getattr(exc, "excepinfo", None)
+    return str(info[2]).strip() if info and len(info) > 2 and info[2] else str(exc)
+
+
+@contextmanager
+def _step(label: str) -> Iterator[None]:
+    """Say which part of a rule Outlook rejected; its own message never does."""
+    try:
+        yield
+    except Exception as exc:
+        raise ValueError(f"{label}: {_error_text(exc)}") from exc
+
+
+def _write_conditions(block: Any, values: dict[str, Any], label: str) -> None:
     # Value first, then Enabled: Outlook rejects enabling an empty condition
     for key, member in OUTLOOK_CONDITIONS.items():
         if not values[key]:
             continue
-        cond = getattr(block, member)
-        if key == "from":
-            recipients = cond.Recipients
-            for address in values[key]:
-                recipients.Add(address)
-            if not recipients.ResolveAll():
-                raise ValueError("Outlook could not resolve every sender address")
-        elif key in ("sender_address", "recipient_address"):
-            cond.Address = values[key]
-        else:
-            cond.Text = values[key]
-        cond.Enabled = True
+        with _step(f"{label} '{key}' ({', '.join(values[key][:3])})"):
+            cond = getattr(block, member)
+            if key == "from":
+                recipients = cond.Recipients
+                for address in values[key]:
+                    recipients.Add(address)
+                if not recipients.ResolveAll():
+                    raise ValueError("Outlook could not resolve every sender address")
+            elif key in ("sender_address", "recipient_address"):
+                cond.Address = values[key]
+            else:
+                cond.Text = values[key]
+            cond.Enabled = True
     if values["has_attachment"]:
-        block.HasAttachment.Enabled = True
+        with _step(f"{label} 'has_attachment'"):
+            block.HasAttachment.Enabled = True
 
 
 def _create_rule(rules: Any, wanted: dict[str, Any], folder: Any) -> Any:
     conditions = wanted["conditions"]
     if not any(conditions.values()):
         raise ValueError("rule has no condition and would match every mail")
-    rule = rules.Create(wanted["name"], OL_RULE_RECEIVE)
-    _write_conditions(rule.Conditions, conditions)
-    _write_conditions(rule.Exceptions, wanted["exceptions"])
+    with _step("create the rule"):
+        rule = rules.Create(wanted["name"], OL_RULE_RECEIVE)
+    _write_conditions(rule.Conditions, conditions, "condition")
+    _write_conditions(rule.Exceptions, wanted["exceptions"], "exception")
 
     actions = wanted["actions"]
     for key, member in (("move_to", "MoveToFolder"), ("copy_to", "CopyToFolder")):
         if actions[key]:
-            action = getattr(rule.Actions, member)
-            action.Folder = folder
-            action.Enabled = True
+            with _step(f"target folder '{actions[key]['store']}/{actions[key]['path']}'"):
+                action = getattr(rule.Actions, member)
+                # Enabled first: Outlook silently ignores the folder of an action that is still off
+                action.Enabled = True
+                action.Folder = folder
+                if action.Folder is None:
+                    raise ValueError("Outlook did not accept this folder")
     if actions["categories"]:
-        category = rule.Actions.AssignToCategory
-        category.Categories = actions["categories"]
-        category.Enabled = True
+        with _step("category"):
+            category = rule.Actions.AssignToCategory
+            category.Categories = actions["categories"]
+            category.Enabled = True
     if actions["flag"]:
-        task = rule.Actions.MarkAsTask
-        task.MarkInterval = OL_MARK_NO_DATE
-        task.FlagTo = "Follow up"
-        task.Enabled = True
-    rule.Actions.Stop.Enabled = True
-    rule.Enabled = True
+        with _step("flag"):
+            task = rule.Actions.MarkAsTask
+            task.MarkInterval = OL_MARK_NO_DATE
+            task.FlagTo = "Follow up"
+            task.Enabled = True
+    with _step("stop processing"):
+        rule.Actions.Stop.Enabled = True
+    with _step("turn the rule on"):
+        rule.Enabled = True
     return rule
 
 
@@ -287,7 +314,7 @@ class OutlookRulesMixin:
             try:
                 rules.Save(False)
             except Exception as exc:
-                return failed_apply([f"Outlook refused to save the rules: {exc}"], [])
+                return failed_apply([f"Outlook refused to save the rules: {_error_text(exc)}"], [])
 
             try:
                 saved = _get_rules(ns)

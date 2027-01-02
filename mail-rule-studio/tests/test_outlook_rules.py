@@ -58,7 +58,8 @@ class Recipients:
 
 def _part(type_member: str, kind: int, value_member: str = "") -> Any:
     """A RuleCondition/RuleAction that has exactly the documented members."""
-    members = [type_member, "_enabled", *([value_member] if value_member else [])]
+    stored = "_folder" if value_member == "Folder" else value_member
+    members = [type_member, "_enabled", *([stored] if stored else [])]
     if kind == 41:
         members += ["FlagTo", "MarkInterval"]
 
@@ -71,7 +72,7 @@ def _part(type_member: str, kind: int, value_member: str = "") -> Any:
 
         @Enabled.setter
         def Enabled(self, on: bool) -> None:
-            if on and value_member and value_member != "Recipients" and not getattr(self, value_member):
+            if on and value_member and value_member not in ("Recipients", "Folder") and not getattr(self, value_member):
                 raise RuntimeError("empty condition or action")
             self._enabled = on
 
@@ -79,14 +80,23 @@ def _part(type_member: str, kind: int, value_member: str = "") -> Any:
             clone = type(self)()
             for m in members:
                 # Folders are references into the PST, not part of the rule
-                setattr(clone, m, getattr(self, m) if value_member == "Folder" else copy.deepcopy(getattr(self, m), memo))
+                setattr(clone, m, getattr(self, m) if m == "_folder" else copy.deepcopy(getattr(self, m), memo))
             return clone
+
+    if value_member == "Folder":
+
+        def set_folder(self: Any, folder: Any) -> None:
+            # Real Outlook silently ignores the folder of an action that is still off
+            if self._enabled:
+                self._folder = folder
+
+        Part.Folder = property(lambda self: self._folder, set_folder)  # type: ignore[attr-defined]
 
     part = Part()
     setattr(part, type_member, kind)
     part._enabled = False
     if value_member:
-        setattr(part, value_member, Recipients() if value_member == "Recipients" else None)
+        setattr(part, stored, Recipients() if value_member == "Recipients" else None)
     if kind == 41:
         part.FlagTo, part.MarkInterval = "", 0
     return part
@@ -130,20 +140,31 @@ class RuleActions(_Collection):
 
 
 class Rule:
-    __slots__ = ("Name", "Enabled", "Conditions", "Exceptions", "Actions", "_owner")
+    __slots__ = ("Name", "_enabled", "Conditions", "Exceptions", "Actions", "_owner")
 
     def __init__(self, name: str) -> None:
         self.Name = name
-        self.Enabled = False
+        self._enabled = False
         self.Conditions, self.Exceptions, self.Actions = RuleConditions(), RuleConditions(), RuleActions()
         self._owner: Any = None
 
     def clone(self, owner: Any) -> "Rule":
         rule = Rule(self.Name)
-        rule.Enabled, rule._owner = self.Enabled, owner
+        rule._enabled, rule._owner = self._enabled, owner
         for block in ("Conditions", "Exceptions", "Actions"):
             setattr(rule, block, copy.deepcopy(getattr(self, block)))
         return rule
+
+    @property
+    def Enabled(self) -> bool:
+        return self._enabled
+
+    @Enabled.setter
+    def Enabled(self, on: bool) -> None:
+        for action in (self.Actions.MoveToFolder, self.Actions.CopyToFolder):
+            if on and action.Enabled and action.Folder is None:
+                raise RuntimeError("One or more rules cannot be saved because of invalid actions or conditions.")
+        self._enabled = on
 
     @property
     def ExecutionOrder(self) -> int:
@@ -461,6 +482,20 @@ tree:
     assert a.Actions.AssignToCategory.Categories == ["Red"] and a.Actions.MarkAsTask.MarkInterval == 4
     assert b.Actions.CopyToFolder.Enabled and not b.Actions.MoveToFolder.Enabled
     assert b.Conditions.SenderAddress.Address == ["@b.c"]
+
+
+def test_rejected_rule_names_the_step_and_shows_outlooks_own_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class ComError(Exception):
+        excepinfo = (4096, "Microsoft Outlook", "Invalid conditions.", None, 0, -2147352567)
+
+    def refuse(self: Rule, on: bool) -> None:
+        raise ComError(-2147352567, "Exception occurred.")
+
+    ws, ns = make_ws(tmp_path, rules_yaml(A='"a@b.c"'))
+    monkeypatch.setattr(Rule, "Enabled", property(lambda self: False, refuse))
+    res = apply(ws)
+    assert res["errors"] == ["[MRS:A]: turn the rule on: Invalid conditions."]
+    assert ns.server.saves == 0
 
 
 def test_apply_is_idempotent_and_keeps_the_users_own_rules(tmp_path: Path) -> None:
