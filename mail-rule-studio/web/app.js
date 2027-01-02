@@ -286,7 +286,7 @@
 
   function renderSourcePickers() {
     const storeSel = document.getElementById("selQuickSourceInbox");
-    const folderSel = document.getElementById("selSourceFolder");
+    const folderBtn = document.getElementById("btnSourceFolder");
     const subWrap = document.getElementById("sourceSubfolders");
     const cur = state.pickingStore ? { store: state.pickingStore, path: "" } : currentSource();
     const open = (state.full.stores_info.stores || []).filter((s) => s.status !== "error");
@@ -299,10 +299,11 @@
     });
     const isCur = (c) => [c.id, c.path].some((v) => v && v.toLowerCase() === cur.store.toLowerCase());
     if (cur.store && !choices.some(isCur)) choices.unshift({ id: cur.store, label: cur.store });
-    storeSel.disabled = folderSel.disabled = !choices.length;
+    storeSel.disabled = folderBtn.disabled = !choices.length;
     if (!choices.length) {
       storeSel.innerHTML = `<option value="">📬 Default Inbox</option>`;
-      folderSel.innerHTML = "";
+      folderBtn.querySelector(".source-folder-name").textContent = "";
+      openSourceTree(false);
       subWrap.classList.add("hidden");
       return;
     }
@@ -317,23 +318,149 @@
     for (const p of [chosen === ALL_FOLDERS ? "" : chosen, inbox]) {
       if (p && !paths.some((x) => x.toLowerCase() === p.toLowerCase())) paths.unshift(p);
     }
-    const opts = paths.map((p) => {
-      const parts = p.split("/");
-      const nested = parts.length > 1 && folders.length;
-      const text = nested ? `${"\u00a0".repeat(4 * (parts.length - 1))}${shownFolderName(parts.at(-1))}` : shownFolderName(p);
-      return `<option value="${esc(p)}" title="${esc(shownFolderName(p))}" ${p.toLowerCase() === chosen.toLowerCase() ? "selected" : ""}>${esc(text)}</option>`;
-    });
-    if (state.pickingStore) opts.unshift(`<option value="" selected disabled>${entry.folders ? "Choose a folder..." : "Loading folders..."}</option>`);
-    else if (entry.loading) opts.push(`<option disabled>Loading folders...</option>`);
-    if (entry.error) opts.push(`<option disabled>⚠ ${esc(entry.error)}</option>`);
-    opts.push(`<option value="${ALL_FOLDERS}" ${chosen === ALL_FOLDERS ? "selected" : ""}>🗂 All folders (slow for large files)</option>`);
-    folderSel.innerHTML = opts.join("");
-    folderSel.title = chosen && chosen !== ALL_FOLDERS ? shownFolderName(chosen) : "Folder to show mail from";
+    let label = sourceLabel(chosen);
+    if (state.pickingStore) label = entry.folders ? "Choose a folder..." : "Loading folders...";
+    folderBtn.querySelector(".source-folder-name").textContent = label;
+    folderBtn.title = chosen && chosen !== ALL_FOLDERS ? shownFolderName(chosen) : "Folder to show mail from";
+    folderBtn.dataset.value = chosen;
+    renderSourceTree(cur.store, paths, chosen, entry);
 
     const hasChildren = chosen && folders.some((f) => f.toLowerCase().startsWith(`${chosen.toLowerCase()}/`));
     subWrap.classList.toggle("hidden", !hasChildren && !cur.path.endsWith(SUBFOLDERS));
     document.getElementById("chkSourceSubfolders").checked = cur.path.endsWith(SUBFOLDERS);
     loadSourceFolders(cur.store);
+  }
+
+  // Folder tree under the folder button. Only the way to the chosen folder is open at first.
+  const sourceTreeOpened = new Map(); // store id -> Set of expanded paths (lower case)
+
+  function renderSourceTree(store, paths, chosen, entry) {
+    const box = document.getElementById("sourceTree");
+    const known = new Set(paths.map((p) => p.toLowerCase()));
+    const parentOf = (p) => {
+      for (let at = p.lastIndexOf("/"); at > 0; at = p.lastIndexOf("/", at - 1)) {
+        if (known.has(p.slice(0, at).toLowerCase())) return p.slice(0, at).toLowerCase();
+      }
+      return "";
+    };
+    const kids = new Map();
+    for (const p of paths) {
+      const up = parentOf(p);
+      if (!kids.has(up)) kids.set(up, []);
+      kids.get(up).push(p);
+    }
+    const opened = sourceTreeOpened.get(store) || new Set();
+    if (entry.folders && !sourceTreeOpened.has(store)) {
+      sourceTreeOpened.set(store, opened);
+      for (let up = parentOf(chosen); up; up = parentOf(up)) opened.add(up);
+      const top = kids.get("") || [];
+      if (top.length === 1) opened.add(top[0].toLowerCase());
+    }
+
+    const row = (path, text, level, mark, expanded) => {
+      const isChosen = path.toLowerCase() === chosen.toLowerCase();
+      return `<div class="source-tree-row" role="treeitem" tabindex="-1" aria-level="${level}" aria-selected="${isChosen}"
+        ${expanded === undefined ? "" : `aria-expanded="${expanded}"`} data-path="${esc(path)}"
+        style="padding-left:${4 + (level - 1) * 14}px" title="${esc(path === ALL_FOLDERS ? text : shownFolderName(path))}"
+        ><span class="chevron">${mark}</span><span class="source-tree-name">${esc(text)}</span></div>`;
+    };
+    const rows = [];
+    const addRows = (up, level) => {
+      for (const p of kids.get(up) || []) {
+        const key = p.toLowerCase();
+        const hasKids = kids.has(key);
+        const expanded = hasKids ? opened.has(key) : undefined;
+        rows.push(row(p, shownFolderName(up ? p.slice(up.length + 1) : p), level, hasKids ? (expanded ? "▾" : "▸") : "", expanded));
+        if (expanded) addRows(key, level + 1);
+      }
+    };
+    addRows("", 1);
+    const note = entry.error ? `⚠ ${entry.error}` : (entry.loading ? "Loading folders..." : "");
+    if (note) rows.push(`<div class="source-tree-note" role="none">${esc(note)}</div>`);
+    rows.push(row(ALL_FOLDERS, "🗂 All folders (slow for large files)", 1, ""));
+
+    const focused = box.contains(document.activeElement) ? document.activeElement.dataset.path : undefined;
+    const scroll = box.scrollTop;
+    box.innerHTML = rows.join("");
+    box.scrollTop = scroll;
+    if (focused !== undefined) focusSourceRow(focused);
+  }
+
+  function focusSourceRow(path) {
+    const rows = [...document.querySelectorAll("#sourceTree .source-tree-row")];
+    const row = rows.find((r) => r.dataset.path === path) || rows[0];
+    if (row) row.focus();
+  }
+
+  function openSourceTree(open, focusInside = false) {
+    const box = document.getElementById("sourceTree");
+    const btn = document.getElementById("btnSourceFolder");
+    box.classList.toggle("hidden", !open);
+    btn.setAttribute("aria-expanded", String(open));
+    if (!open) return;
+    const chosen = box.querySelector('[aria-selected="true"]');
+    if (chosen) chosen.scrollIntoView({ block: "nearest" });
+    if (focusInside) focusSourceRow(chosen ? chosen.dataset.path : "");
+  }
+
+  function expandSourceRow(row, expand) {
+    const store = state.pickingStore || currentSource().store;
+    const opened = sourceTreeOpened.get(store) || new Set();
+    sourceTreeOpened.set(store, opened);
+    opened[expand ? "add" : "delete"](row.dataset.path.toLowerCase());
+    renderSourcePickers();
+  }
+
+  function chooseSourceRow(row) {
+    openSourceTree(false);
+    document.getElementById("btnSourceFolder").focus();
+    switchSource(state.pickingStore || currentSource().store, row.dataset.path);
+  }
+
+  function bindSourceTree() {
+    const box = document.getElementById("sourceTree");
+    const btn = document.getElementById("btnSourceFolder");
+    btn.onclick = () => openSourceTree(box.classList.contains("hidden"), true);
+    box.onclick = (e) => {
+      const row = e.target.closest(".source-tree-row");
+      if (!row) return;
+      if (e.target.closest(".chevron") && row.hasAttribute("aria-expanded")) {
+        row.focus();
+        expandSourceRow(row, row.getAttribute("aria-expanded") !== "true");
+      } else {
+        chooseSourceRow(row);
+      }
+    };
+    box.onkeydown = (e) => {
+      const row = e.target.closest(".source-tree-row");
+      if (!row) return;
+      const rows = [...box.querySelectorAll(".source-tree-row")];
+      const at = rows.indexOf(row);
+      const expanded = row.getAttribute("aria-expanded"); // null without subfolders
+      const level = Number(row.getAttribute("aria-level"));
+      const go = (r) => r && r.focus();
+      if (e.key === "ArrowDown") go(rows[at + 1]);
+      else if (e.key === "ArrowUp") go(rows[at - 1]);
+      else if (e.key === "Home") go(rows[0]);
+      else if (e.key === "End") go(rows.at(-1));
+      else if (e.key === "ArrowRight") {
+        if (expanded === "false") expandSourceRow(row, true);
+        else if (expanded === "true") go(rows[at + 1]);
+      } else if (e.key === "ArrowLeft") {
+        if (expanded === "true") expandSourceRow(row, false);
+        else go(rows.slice(0, at).reverse().find((r) => Number(r.getAttribute("aria-level")) < level));
+      } else if (e.key === "Enter" || e.key === " ") chooseSourceRow(row);
+      else if (e.key === "Escape") { openSourceTree(false); btn.focus(); }
+      else return;
+      e.preventDefault();
+    };
+    document.addEventListener("mousedown", (e) => {
+      if (!e.target.closest(".source-folder-picker")) openSourceTree(false);
+    });
+    // Tab moves on to the next control
+    box.addEventListener("focusout", (e) => {
+      if (e.relatedTarget && !e.relatedTarget.closest(".source-folder-picker")) openSourceTree(false);
+    });
   }
 
   async function loadSourceFolders(store, refresh = false) {
@@ -359,8 +486,12 @@
     const inbox = (state.full.source_folders || []).find((sf) => sf.store === store)?.path
       || (info && info.store_type !== "pst" ? "Inbox" : ""); // a mailbox always has one
     state.pickingStore = inbox ? null : store;
-    if (inbox) return switchSource(store, inbox);
+    if (inbox) {
+      openSourceTree(false);
+      return switchSource(store, inbox);
+    }
     renderSourcePickers();
+    openSourceTree(true);
     renderMails();
     return undefined;
   }
@@ -3945,8 +4076,7 @@
 
     // Source Inbox quick switcher in Column 1 + click-to-copy path chips
     document.getElementById("selQuickSourceInbox").onchange = (e) => pickStore(e.target.value);
-    document.getElementById("selSourceFolder").onchange = (e) =>
-      switchSource(state.pickingStore || currentSource().store, e.target.value);
+    bindSourceTree();
     document.getElementById("chkSourceSubfolders").onchange = (e) => {
       const cur = currentSource();
       return switchSource(cur.store, withoutSubfolders(cur.path) + (e.target.checked ? SUBFOLDERS : ""));
