@@ -209,7 +209,10 @@ def create_app(
     # -------------------------------------------------------------------
 
     @app.get("/api/state")
-    def get_state(refresh: bool = False) -> dict[str, Any]:
+    def get_state(refresh: bool = False, reuse: bool = False) -> dict[str, Any]:
+        """`reuse` keeps what was last read from Outlook; used to follow a source that is still being read."""
+        if reuse:
+            return ws.get_edit_state()
         return ws.get_full_state(force_refresh_mails=refresh)
 
     @app.post("/api/connector/switch")
@@ -246,6 +249,13 @@ def create_app(
     # -------------------------------------------------------------------
     # Mails, Grab Selected, Upload .eml/.msg, Inference
     # -------------------------------------------------------------------
+
+    @app.get("/api/source-folders")
+    def list_source_mail_folders(store: str, refresh: bool = False) -> dict[str, Any]:
+        try:
+            return {"folders": ws.list_source_mail_folders(store, refresh=refresh)}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/mails")
     def list_mails(
@@ -595,6 +605,9 @@ def create_app(
                     SourceFolderConfig(store=req.source_store.strip(), path=(req.source_path or "Inbox").strip())
                 ]
             ws.save_storage(cfg)
+        if req.model_fields_set <= {"source_store", "source_path"}:
+            # Only another mail source: the stores themselves need no new check
+            return {"ok": True, "state": ws.get_edit_state()}
         auto_attached = None
         auto_attach_error = None
         try:

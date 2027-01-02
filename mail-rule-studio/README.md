@@ -7,7 +7,7 @@
 1. **Tree-as-Rule (Cây thư mục chính là Cây Rule)**:
    - Cấu trúc trực quan theo đúng tổ chức công việc (`team 1 → part 1 → _rule: [nguoi_1, nguoi_2]` và `part 2`).
    - Hỗ trợ linh hoạt cả **gom chung vào thư mục** (Kiểu 1) lẫn **tách thư mục con theo từng người** (Kiểu 2) trong cùng một cây.
-   - Chọn nguồn mail ở cột 1: **mọi hộp thư và file PST đang mở trong Outlook**, từng thư mục hoặc **All folders** (trừ thư đã gửi). Chỉ để xem và tạo rule; không di chuyển mail.
+   - Chọn nguồn mail ở cột 1: **mọi hộp thư và file PST đang mở trong Outlook**, từng thư mục, kèm thư mục con (**Include subfolders**) hoặc **All folders** (trừ thư đã gửi). Nhiều thư mục được đọc nền, mail hiện dần. Chỉ để xem và tạo rule; không di chuyển mail.
    - Ô tìm mail nhận cả **danh sách**: ngăn cách bằng `;` hoặc `,`, hay dán thẳng một cột từ Excel. Mail khớp bất kỳ mục nào sẽ hiện; **Select all** để kéo tất cả vào thư mục.
    - Kéo-thả 1 hoặc nhiều email (hoặc file `.eml` / `.msg`) vào thư mục → **thêm ngay rule theo người gửi**. Bấm **Other conditions...** trên thông báo để đổi sang domain, tiêu đề, người nhận hoặc thư mục con, kèm số lượng mail Inbox sẽ khớp.
    - Kéo chip rule giữa các thư mục để chuyển phân công trong 1 giây; kéo thư mục để tái cấu trúc cây. Sửa cây không phải chờ Outlook: app dùng lại dữ liệu đọc gần nhất, bấm Refresh để đọc mail mới.

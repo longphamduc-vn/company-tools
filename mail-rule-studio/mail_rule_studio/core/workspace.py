@@ -18,6 +18,7 @@ from ..connectors.sandbox import SandboxConnector
 from .audit_log import AuditLogStore
 from .conflict_detector import analyze_native_compatibility, compile_native_rules_plan, detect_conflicts
 from .inference import suggest_rules_for_mails
+from .source_reader import FolderReader, is_multi_folder
 from .models import (
     ActionConfig,
     BranchOverride,
@@ -216,6 +217,10 @@ class WorkspaceManager:
         # What the last full refresh read from Outlook, reused after edits that only touch the YAML
         self._outlook_snapshot: Optional[dict[str, Any]] = None
         self._outlook_generation = 0
+        self._reader_lock = threading.Lock()
+        self._reader: Optional[FolderReader] = None
+        self._folder_lists: dict[str, list[str]] = {}
+        self._folder_list_lock = threading.Lock()
         # (path, error) of the last automatic PST creation, so a blocked folder is not retried on every refresh
         self._auto_create_failure: Optional[tuple[str, str]] = None
 
@@ -228,6 +233,13 @@ class WorkspaceManager:
         self._inbox_cache = None
         self._outlook_snapshot = None
         self._outlook_generation += 1
+        self._stop_reader()
+
+    def _stop_reader(self) -> None:
+        with self._reader_lock:
+            if self._reader is not None:
+                self._reader.cancel()
+                self._reader = None
 
     def _bind_profile_dir(self) -> None:
         self.data_dir = self.sandbox_data_dir if self._active_mode == "demo" else self.real_data_dir
@@ -716,6 +728,12 @@ class WorkspaceManager:
         use_store = source_store or s_store
         use_path = source_path or s_path
 
+        if use_store and is_multi_folder(use_path):
+            mails = self._read_many(use_store, use_path, restart=force_refresh)
+            return self._with_dropped(mails) if include_dropped else mails
+        if not is_multi_folder(s_path):
+            self._stop_reader()  # the user left a large source; its remaining folders would only slow Outlook down
+
         # Use short TTL cache in Real Outlook mode so searches/filters/edits never stall COM
         if (
             not force_refresh
@@ -737,6 +755,36 @@ class WorkspaceManager:
 
         return self._with_dropped(mails) if include_dropped else mails
 
+    def list_source_mail_folders(self, store: str, refresh: bool = False) -> list[str]:
+        """Folders of a store, remembered because walking a large PST takes long."""
+        key = f"{self._active_mode}:{store.casefold()}"
+        with self._folder_list_lock:  # the folder picker and the reader often ask at the same time
+            if refresh or key not in self._folder_lists:
+                self._folder_lists[key] = self.get_connector().list_mail_folders(store)
+            return self._folder_lists[key]
+
+    def _read_many(self, store: str, path: str, restart: bool) -> list[MailMessage]:
+        """What the background reader has found so far; starts it when this source is not being read yet."""
+        limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
+        with self._reader_lock:
+            reader = self._reader
+            if reader is None or restart or reader.key != (store.casefold(), path.casefold(), limit):
+                if reader is not None:
+                    reader.cancel()
+                reader = self._reader = FolderReader(
+                    self.get_connector(), store, path, limit, self.list_source_mail_folders
+                )
+                started = True
+            else:
+                started = False
+        if started:
+            reader.start()
+        return reader.mails()
+
+    def _source_progress(self) -> Optional[dict[str, Any]]:
+        reader = self._reader
+        return reader.progress() if reader and is_multi_folder(self.active_source_folder()[1]) else None
+
     def _with_dropped(self, mails: list[MailMessage]) -> list[MailMessage]:
         if self.storage_config.connector != "outlook_com":
             return mails
@@ -752,7 +800,6 @@ class WorkspaceManager:
         return (
             self._active_mode,
             str(self.data_dir),
-            self.active_source_folder(),
             (active.name, active.path) if active else None,
         )
 
@@ -789,8 +836,16 @@ class WorkspaceManager:
             raw_stores = snap["stores"]
             source_folders = snap["sources"]
             warnings.extend(snap["warnings"])
-            # Only opens mails in Outlook when the edit added a rule that needs more than the list shows
-            mails = self.hydrate_for_rules(eff_doc, self._with_dropped(snap["mails"]))
+            source = self.active_source_folder()
+            try:
+                if snap["source"] != source or is_multi_folder(source[1]):
+                    limit = max(20, min(500, int(self.storage_config.inbox_limit or 100)))
+                    snap["mails"] = self.fetch_inbox_mails(limit=limit)
+                    snap["source"] = source
+                # Only opens mails in Outlook when the edit added a rule that needs more than the list shows
+                mails = self.hydrate_for_rules(eff_doc, self._with_dropped(snap["mails"]))
+            except Exception as exc:
+                warnings.append(f"Connector read warning: {exc}")
         elif status.get("connected"):
             try:
                 raw_stores = conn.list_stores()
@@ -841,6 +896,7 @@ class WorkspaceManager:
                         "status": status,
                         "stores": raw_stores,
                         "sources": source_folders,
+                        "source": self.active_source_folder(),
                         "mails": mails,
                         "warnings": warnings[doc_warnings:],
                     }
@@ -915,6 +971,7 @@ class WorkspaceManager:
             "storage_config": cfg.model_dump(),
             "stores_info": stores_info,
             "source_folders": source_folders,
+            "source_progress": self._source_progress(),
             "mails": enriched_mails,
             "effective_doc": eff_doc.model_dump(),
             "personal_doc": personal.model_dump(),

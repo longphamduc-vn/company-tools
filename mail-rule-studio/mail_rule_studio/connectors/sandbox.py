@@ -17,7 +17,7 @@ from ..core.models import (
 )
 from ..core.outlook_rules import SandboxRulesMixin
 from ..core.yaml_store import normalize_folder_path
-from .base import ALL_FOLDERS, MailConnector
+from .base import MailConnector
 
 
 def _default_demo_mails() -> list[MailMessage]:
@@ -421,7 +421,7 @@ class SandboxConnector(SandboxRulesMixin, MailConnector):
         results = [
             m.model_copy(deep=True)
             for m in self._mails.values()
-            if norm_path in (ALL_FOLDERS, normalize_folder_path(m.folder_path).lower())
+            if normalize_folder_path(m.folder_path).lower() == norm_path
             and (
                 not effective_store
                 or m.store_name.lower() == effective_store.lower()

@@ -26,6 +26,8 @@ class OperationPendingError(TimeoutError):
 
 # Source path that means "every mail folder of the store"
 ALL_FOLDERS = "*"
+# Ending of a source path that means "this folder and everything below it"
+SUBFOLDERS_SUFFIX = "/*"
 
 
 class MailConnector(ABC):
@@ -118,6 +120,19 @@ class MailConnector(ABC):
     def list_mail_folders(self, store_name: str) -> list[str]:
         """Mail folder paths relative to the store root, without Drafts, Outbox, Deleted, Junk and search folders."""
         raise NotImplementedError
+
+    def read_mail_folders(
+        self, store_name: str, folder_paths: list[str], limit: int
+    ) -> tuple[list[MailMessage], list[str]]:
+        """Newest `limit` mails of each folder, plus one message for each folder that could not be read."""
+        mails: list[MailMessage] = []
+        errors: list[str] = []
+        for path in folder_paths:
+            try:
+                mails.extend(self.fetch_mails(store_name, path, limit, fallback_to_default_inbox=False))
+            except Exception as exc:
+                errors.append(f"{path}: {exc}")
+        return mails, errors
 
     def iter_folder_headers(
         self, store_name: str, folder_path: str, start: int, count: int

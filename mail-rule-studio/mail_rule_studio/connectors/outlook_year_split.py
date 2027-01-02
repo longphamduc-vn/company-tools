@@ -165,6 +165,7 @@ class OutlookYearSplitMixin:
     _worker: Any
     _find_store: Any
     # Only touched on the COM thread
+    _mail_folder_ids: dict[tuple[str, str], str]
     _header_cursor: Optional[tuple[tuple[str, str], _HeaderCursor]] = None
 
     def list_mail_folders(self, store_name: str) -> list[str]:
@@ -203,6 +204,7 @@ class OutlookYearSplitMixin:
                 path = f"{parent}/{escaped}" if parent else escaped
                 if int(getattr(folder, "DefaultItemType", OL_MAIL_ITEM)) == OL_MAIL_ITEM:
                     found.append(path)
+                    self._mail_folder_ids[(store_name.casefold(), path)] = str(getattr(folder, "EntryID", ""))
                 _push_children(folder, path, depth + 1)
             return bool(stack)
 

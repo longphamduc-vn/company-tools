@@ -27,7 +27,7 @@ from ..core.models import (
 )
 from ..core.store_manager import find_scanpst_hint
 from ..core.yaml_store import normalize_folder_path
-from .base import ALL_FOLDERS, MailConnector, OperationPendingError
+from .base import MailConnector, OperationPendingError
 from .outlook_rules import OutlookRulesMixin
 from .outlook_year_split import (
     INBOX_NAMES,
@@ -39,9 +39,6 @@ from .outlook_year_split import (
 )
 
 OL_FOLDER_INBOX = 6
-OL_FOLDER_SENT = 5
-SENT_FOLDER_NAMES = ("sent items", "sent", "sent mail", "thư đã gửi", "mục đã gửi")
-READ_FOLDERS_BATCH = 5
 
 
 class SameNameStoresError(ValueError):
@@ -221,6 +218,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
     def __init__(self) -> None:
         self._worker = _OutlookSTAWorker()
+        self._mail_folder_ids: dict[tuple[str, str], str] = {}
         self._move_warning = ""
 
     def close(self) -> None:
@@ -644,44 +642,42 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
                 continue
         return results
 
-    def _fetch_all_folders(self, store_name: str, limit: int) -> list[MailMessage]:
-        """Newest mails of a whole store. Sent mail is left out: its sender is always the user."""
-        paths = self.list_mail_folders(store_name)
-        found: list[MailMessage] = []
-        read = 0
-        errors: list[str] = []
-        # Small batches keep the single COM thread responsive for other requests
-        for start in range(0, len(paths), READ_FOLDERS_BATCH):
-            batch = paths[start : start + READ_FOLDERS_BATCH]
-
-            def _run(app: Any, ns: Any, batch: list[str] = batch) -> list[MailMessage]:
-                nonlocal read
-                store = self._find_store(ns, store_name)
-                sid, sname = str(store.StoreID), str(store.DisplayName)
+    def read_mail_folders(
+        self, store_name: str, folder_paths: list[str], limit: int
+    ) -> tuple[list[MailMessage], list[str]]:
+        def _run(app: Any, ns: Any) -> tuple[list[MailMessage], list[str]]:
+            store = self._find_store(ns, store_name)
+            sid, sname = str(store.StoreID), str(store.DisplayName)
+            mails: list[MailMessage] = []
+            errors: list[str] = []
+            for path in folder_paths:
                 try:
-                    sent_id = str(store.GetDefaultFolder(OL_FOLDER_SENT).EntryID)
-                except Exception:
-                    sent_id = ""
-                out: list[MailMessage] = []
-                for path in batch:
-                    if path.rsplit("/", 1)[-1].casefold() in SENT_FOLDER_NAMES:
+                    folder = self._folder_by_id(ns, store_name, sid, path) or _resolve_folder(store, path)[0]
+                    if self._is_empty(folder):
                         continue
-                    try:
-                        folder, real_path = _resolve_folder(store, path)
-                        if sent_id and str(getattr(folder, "EntryID", "")) == sent_id:
-                            continue
-                        out.extend(self._read_folder(folder, sname, sid, real_path, limit))
-                        read += 1
-                    except Exception as exc:
-                        errors.append(f"{path}: {exc}")  # one unreadable folder must not hide the others
-                return out
+                    mails.extend(self._read_folder(folder, sname, sid, path, limit))
+                except Exception as exc:
+                    errors.append(f"{path}: {exc}")
+            return mails, errors
 
-            found.extend(self._worker.submit(_run, timeout=60.0))
-            found.sort(key=lambda m: m.received_at, reverse=True)
-            del found[limit:]
-        if errors and not read:
-            raise RuntimeError(f"The folders of '{store_name}' could not be read. {errors[0]}")
-        return found
+        return self._worker.submit(_run, timeout=120.0)
+
+    def _folder_by_id(self, ns: Any, store_name: str, store_id: str, path: str) -> Any:
+        """Open a listed folder directly; finding it by name compares every sibling on every level."""
+        entry_id = self._mail_folder_ids.get((store_name.casefold(), path))
+        if not entry_id:
+            return None
+        try:
+            return ns.GetFolderFromID(entry_id, store_id)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_empty(folder: Any) -> bool:
+        try:
+            return int(folder.Items.Count) == 0
+        except Exception:
+            return False
 
     def fetch_mails(
         self,
@@ -690,9 +686,6 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
         limit: int = 100,
         fallback_to_default_inbox: bool = True,
     ) -> list[MailMessage]:
-        if source_store and source_path.strip() == ALL_FOLDERS:
-            return self._fetch_all_folders(source_store, limit)
-
         def _run(app: Any, ns: Any) -> list[MailMessage]:
             resolved_path = source_path or "Inbox"
             folder = None
@@ -722,7 +715,7 @@ class OutlookCOMConnector(OutlookRulesMixin, OutlookYearSplitMixin, MailConnecto
 
             return self._read_folder(folder, sname, sid, resolved_path, limit)
 
-        return self._worker.submit(_run, timeout=30.0)
+        return self._worker.submit(_run, timeout=90.0)
 
     def get_mail_detail(self, entry_id: str, store_id: str = "") -> MailDetail:
         def _run(app: Any, ns: Any) -> MailDetail:

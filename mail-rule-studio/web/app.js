@@ -77,6 +77,7 @@
     sortTree: localStorage.getItem("mrs_sort_tree") !== "0",
     yamlTree: [],
     switchingSource: null,
+    pickingStore: null, // store whose folder still has to be chosen
     pendingDrop: null,
     pendingMoveRule: null,
     advRuleTargetFolder: null,
@@ -231,6 +232,7 @@
     renderDryRunTab();
     renderHistoryTab();
     loadOutlookStatus();
+    followSource();
   }
 
   async function reloadMailsOnly() {
@@ -252,7 +254,9 @@
   // Topbar & Warning Banner
   // -------------------------------------------------------------------------
   const ALL_FOLDERS = "*";
-  const sourceFolderCache = new Map(); // store name -> its mail folders, or null while loading
+  const SUBFOLDERS = "/*"; // path ending: this folder and everything below it
+  const SOURCE_POLL_MS = 1200;
+  const sourceFolderCache = new Map(); // store id -> { folders } | { loading } | { error }
 
   function currentSource() {
     if (state.switchingSource) return state.switchingSource; // the choice being loaded
@@ -260,8 +264,13 @@
     return { store: fp.source_store_name || "", path: fp.source_folder_path || "Inbox" };
   }
 
+  const readsManyFolders = (path) => path === ALL_FOLDERS || path.endsWith(SUBFOLDERS);
+  const withoutSubfolders = (path) => (path.endsWith(SUBFOLDERS) ? path.slice(0, -SUBFOLDERS.length) : path);
+  const shownFolderName = (path) => path.replace(/%2F/gi, "/").replace(/%5C/gi, "\\");
+
   function sourceLabel(path) {
-    return path === ALL_FOLDERS ? "All folders" : path;
+    if (path === ALL_FOLDERS) return "All folders";
+    return shownFolderName(withoutSubfolders(path)) + (path.endsWith(SUBFOLDERS) ? " + subfolders" : "");
   }
 
   /** <option>s for the source selects in the dialogs. The current source is always one of them, so saving keeps it. */
@@ -278,7 +287,8 @@
   function renderSourcePickers() {
     const storeSel = document.getElementById("selQuickSourceInbox");
     const folderSel = document.getElementById("selSourceFolder");
-    const cur = currentSource();
+    const subWrap = document.getElementById("sourceSubfolders");
+    const cur = state.pickingStore ? { store: state.pickingStore, path: "" } : currentSource();
     const open = (state.full.stores_info.stores || []).filter((s) => s.status !== "error");
     // Outlook gives many PST files the same name; those are chosen by file path
     const choices = open.map((s) => {
@@ -293,42 +303,83 @@
     if (!choices.length) {
       storeSel.innerHTML = `<option value="">📬 Default Inbox</option>`;
       folderSel.innerHTML = "";
+      subWrap.classList.add("hidden");
       return;
     }
     storeSel.innerHTML = choices.map((c) =>
       `<option value="${esc(c.id)}" ${isCur(c) ? "selected" : ""}>📬 ${esc(c.label)}</option>`).join("");
+
+    const entry = sourceFolderCache.get(cur.store) || {};
+    const folders = entry.folders || [];
     const inbox = (state.full.source_folders || []).find((sf) => sf.store.toLowerCase() === cur.store.toLowerCase())?.path;
-    const paths = [ALL_FOLDERS];
-    for (const p of [inbox, cur.path, ...(sourceFolderCache.get(cur.store) || [])]) {
-      if (p && !paths.some((x) => x.toLowerCase() === p.toLowerCase())) paths.push(p);
+    const chosen = withoutSubfolders(cur.path);
+    const paths = [...folders];
+    for (const p of [chosen === ALL_FOLDERS ? "" : chosen, inbox]) {
+      if (p && !paths.some((x) => x.toLowerCase() === p.toLowerCase())) paths.unshift(p);
     }
-    folderSel.innerHTML = paths.map((p) =>
-      `<option value="${esc(p)}" ${p.toLowerCase() === cur.path.toLowerCase() ? "selected" : ""}>${p === ALL_FOLDERS ? "🗂" : "📁"} ${esc(sourceLabel(p))}</option>`).join("");
+    const opts = paths.map((p) => {
+      const parts = p.split("/");
+      const nested = parts.length > 1 && folders.length;
+      const text = nested ? `${"\u00a0".repeat(4 * (parts.length - 1))}${shownFolderName(parts.at(-1))}` : shownFolderName(p);
+      return `<option value="${esc(p)}" title="${esc(shownFolderName(p))}" ${p.toLowerCase() === chosen.toLowerCase() ? "selected" : ""}>${esc(text)}</option>`;
+    });
+    if (state.pickingStore) opts.unshift(`<option value="" selected disabled>${entry.folders ? "Choose a folder..." : "Loading folders..."}</option>`);
+    else if (entry.loading) opts.push(`<option disabled>Loading folders...</option>`);
+    if (entry.error) opts.push(`<option disabled>⚠ ${esc(entry.error)}</option>`);
+    opts.push(`<option value="${ALL_FOLDERS}" ${chosen === ALL_FOLDERS ? "selected" : ""}>🗂 All folders (slow for large files)</option>`);
+    folderSel.innerHTML = opts.join("");
+    folderSel.title = chosen && chosen !== ALL_FOLDERS ? shownFolderName(chosen) : "Folder to show mail from";
+
+    const hasChildren = chosen && folders.some((f) => f.toLowerCase().startsWith(`${chosen.toLowerCase()}/`));
+    subWrap.classList.toggle("hidden", !hasChildren && !cur.path.endsWith(SUBFOLDERS));
+    document.getElementById("chkSourceSubfolders").checked = cur.path.endsWith(SUBFOLDERS);
     loadSourceFolders(cur.store);
   }
 
-  async function loadSourceFolders(store) {
+  async function loadSourceFolders(store, refresh = false) {
     if (!store || sourceFolderCache.has(store) || !state.full.status.connected) return;
-    sourceFolderCache.set(store, null);
+    sourceFolderCache.set(store, { loading: true });
+    let entry;
     try {
-      const res = await api(`/api/year-split/folders?store=${encodeURIComponent(store)}`);
-      sourceFolderCache.set(store, res.folders || []);
-      if (currentSource().store === store) renderSourcePickers();
-    } catch {
-      sourceFolderCache.delete(store); // tried again on the next refresh
+      const res = await api(`/api/source-folders?store=${encodeURIComponent(store)}${refresh ? "&refresh=true" : ""}`);
+      entry = { folders: res.folders || [] };
+    } catch (err) {
+      entry = { error: err.message }; // ↻ tries again
     }
+    sourceFolderCache.set(store, entry);
+    if ((state.pickingStore || currentSource().store) !== store) return;
+    renderSourcePickers();
+    if (state.pickingStore) renderMails();
+  }
+
+  /** A PST without an Inbox: list its folders first. Reading all of them can take minutes for a large file. */
+  function pickStore(store) {
+    state.selectedMailIds.clear();
+    const info = (state.full.stores_info.stores || []).find((s) => s.name === store);
+    const inbox = (state.full.source_folders || []).find((sf) => sf.store === store)?.path
+      || (info && info.store_type !== "pst" ? "Inbox" : ""); // a mailbox always has one
+    state.pickingStore = inbox ? null : store;
+    if (inbox) return switchSource(store, inbox);
+    renderSourcePickers();
+    renderMails();
+    return undefined;
   }
 
   async function switchSource(store, path) {
     const wanted = { store, path };
     const list = document.getElementById("mailList");
     state.selectedMailIds.clear();
+    state.pickingStore = null;
     state.switchingSource = wanted;
     renderSourcePickers();
     list.setAttribute("aria-busy", "true");
+    renderMails();
+    let saved = false;
     await mutateAndReload(async () => {
       try {
-        return await saveStorePolicy({ source_store: store, source_path: path });
+        const res = await saveStorePolicy({ source_store: store, source_path: path });
+        saved = true;
+        return res;
       } finally {
         if (state.switchingSource === wanted) state.switchingSource = null;
       }
@@ -336,9 +387,55 @@
     if (state.switchingSource) return; // another choice was made meanwhile
     list.removeAttribute("aria-busy");
     renderSourcePickers();
+    renderMails();
     const problem = (state.full.warnings || []).find((w) => w.startsWith("Connector read warning"));
     if (problem) toast(problem, "error");
-    else toast(`${(state.full.mails || []).length} email(s) from ${store} / ${sourceLabel(path)}`, "success");
+    else if (saved && !sourceIsLoading()) toast(`${(state.full.mails || []).length} email(s) from ${store} / ${sourceLabel(path)}`, "success");
+  }
+
+  function sourceIsLoading() {
+    return Boolean(state.full.source_progress && !state.full.source_progress.finished);
+  }
+
+  function renderSourceProgress() {
+    const bar = document.getElementById("sourceProgress");
+    const pr = state.pickingStore || state.switchingSource ? null : state.full.source_progress;
+    bar.classList.toggle("hidden", !pr || (pr.finished && !pr.error));
+    if (!pr) return;
+    bar.textContent = pr.finished
+      ? `⚠ ${pr.error}`
+      : (pr.total ? `Reading folders: ${pr.done} of ${pr.total}. Newest mail so far is shown.` : "Looking up folders...");
+  }
+
+  let sourcePollTimer = null;
+  function followSource() {
+    clearTimeout(sourcePollTimer);
+    if (!sourceIsLoading()) return;
+    sourcePollTimer = setTimeout(async () => {
+      const seq = editSeq;
+      try {
+        const full = await api("/api/state?reuse=true");
+        // An edit or a new source brings its own, newer state
+        if (seq === editSeq && !editsPending && !state.switchingSource) {
+          for (const key of ["mails", "dry_run", "source_progress"]) state.full[key] = full[key];
+          state.mails = filterLocalMails(state.full.mails);
+          renderMails(mailStats());
+          // Redrawing would interrupt typing or dragging in the tree
+          if (!state.dragPayload && !state.renamingFolderPath && state.addingSubfolderUnder === null) renderTree();
+          renderDryRunTab();
+        }
+      } catch { /* tried again below */ }
+      followSource();
+    }, SOURCE_POLL_MS);
+  }
+
+  function mailStats() {
+    return {
+      total: (state.full.mails || []).length,
+      filtered: state.mails.length,
+      matched_count: state.full.dry_run.matched_count,
+      unmatched_count: state.full.dry_run.unmatched_count,
+    };
   }
 
   function renderTopbar() {
@@ -454,6 +551,7 @@
     }
 
     renderSearchInfo();
+    renderSourceProgress();
 
     const selBar = document.getElementById("mailSelectionBar");
     if (state.selectedMailIds.size > 0) {
@@ -462,6 +560,14 @@
         `${state.selectedMailIds.size} selected — drag onto a folder`;
     } else {
       selBar.classList.add("hidden");
+    }
+
+    if (state.pickingStore || state.switchingSource || (!state.mails.length && sourceIsLoading())) {
+      const entry = sourceFolderCache.get(state.pickingStore) || {};
+      const text = !state.pickingStore ? "Reading mail from Outlook..."
+        : (entry.folders ? "Choose a folder above to show its mail." : (entry.error || "Loading the folder list..."));
+      list.innerHTML = `<div class="empty-state"><div class="empty-icon">📂</div><p>${esc(text)}</p></div>`;
+      return;
     }
 
     if (!state.mails.length) {
@@ -477,7 +583,7 @@
         document.getElementById("btnEmptyRetryOutlook").onclick = () => loadAll(true);
         return;
       }
-      list.innerHTML = `<div class="empty-state"><div class="empty-icon">📭</div><p>No emails match the current filter.</p></div>`;
+      list.innerHTML = `<div class="empty-state"><div class="empty-icon">📭</div><p>${(state.full?.mails || []).length ? "No emails match the current filter." : "No emails in this folder."}</p></div>`;
       return;
     }
 
@@ -512,7 +618,7 @@
         <div class="mail-subject">${esc(m.subject)}</div>
         <div class="mail-footer">
           ${matchBadge}
-          ${currentSource().path === ALL_FOLDERS ? `<span class="badge badge-muted" title="Folder this email is in">📁 ${esc(m.folder_path)}</span>` : ""}
+          ${readsManyFolders(currentSource().path) ? `<span class="badge badge-muted" title="Folder this email is in">📁 ${esc(shownFolderName(m.folder_path))}</span>` : ""}
           ${attachBadge}
         </div>
       `;
@@ -3554,6 +3660,7 @@
   async function saveStorePolicy(payload) {
     const res = await api("/api/stores/policy", { method: "PUT", body: JSON.stringify(payload) });
     const active = res.state?.storage_config?.store_policy?.active_store;
+    if (!("auto_attach_error" in res)) return res; // only the mail source changed
     state.attachIssue = res.auto_attach_error && active?.path
       ? {
           message: res.auto_attach_error,
@@ -3837,12 +3944,13 @@
     });
 
     // Source Inbox quick switcher in Column 1 + click-to-copy path chips
-    document.getElementById("selQuickSourceInbox").onchange = (e) => {
-      const store = e.target.value;
-      const inbox = (state.full.source_folders || []).find((sf) => sf.store === store)?.path;
-      return switchSource(store, inbox || ALL_FOLDERS); // most PST files have no Inbox
+    document.getElementById("selQuickSourceInbox").onchange = (e) => pickStore(e.target.value);
+    document.getElementById("selSourceFolder").onchange = (e) =>
+      switchSource(state.pickingStore || currentSource().store, e.target.value);
+    document.getElementById("chkSourceSubfolders").onchange = (e) => {
+      const cur = currentSource();
+      return switchSource(cur.store, withoutSubfolders(cur.path) + (e.target.checked ? SUBFOLDERS : ""));
     };
-    document.getElementById("selSourceFolder").onchange = (e) => switchSource(currentSource().store, e.target.value);
 
     const copyPathChip = async (el) => {
       const p = el.dataset.copyPath;
@@ -3890,7 +3998,9 @@
       renderMails();
     };
     document.getElementById("btnRefreshMails").onclick = () => {
+      const store = state.pickingStore || currentSource().store;
       sourceFolderCache.clear();
+      loadSourceFolders(store, true);
       return loadAll(true, true);
     };
     document.getElementById("btnResetSandbox").onclick = async () => {

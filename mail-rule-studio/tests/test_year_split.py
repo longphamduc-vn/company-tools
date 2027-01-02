@@ -23,7 +23,8 @@ from mail_rule_studio.connectors.outlook_year_split import (
     PR_SENDER_SMTP_ADDRESS,
 )
 from mail_rule_studio.connectors.sandbox import SandboxConnector
-from mail_rule_studio.core import year_split
+from mail_rule_studio.core import source_reader, year_split
+from mail_rule_studio.core.source_reader import FolderReader
 from mail_rule_studio.core.models import (
     ActionConfig,
     ExecutionMoveRecord,
@@ -896,6 +897,13 @@ def test_old_records_still_restore_through_the_new_path(tmp_path: Path) -> None:
     assert fake.where() == {"a": ("me@c.com", "Inbox")}
 
 
+def _read(conn: Any, store: str, path: str, limit: int = 100) -> FolderReader:
+    reader = FolderReader(conn, store, path, limit, conn.list_mail_folders)
+    reader.start()
+    assert reader.finished.wait(5)
+    return reader
+
+
 def test_com_mail_list_reads_any_folder_of_a_pst() -> None:
     pst = ComStore("P25")  # a PST without an Inbox
 
@@ -907,12 +915,16 @@ def test_com_mail_list_reads_any_folder_of_a_pst() -> None:
     ComFolder("Sent Items", pst.root, rows=[at("9", 9)])
     conn, _ = _com(ComStore("me"), pst)
 
-    assert [(m.entry_id, m.folder_path) for m in conn.fetch_mails("P25", "*")] == [
+    reader = _read(conn, "P25", "*")
+    assert [(m.entry_id, m.folder_path) for m in reader.mails()] == [
         ("3", "Team"),
         ("2", "Team/Q%2FA"),
         ("1", "Team"),
     ]
-    assert [m.entry_id for m in conn.fetch_mails("P25", "*", limit=1)] == ["3"]
+    assert reader.progress() == {"done": 2, "total": 2, "finished": True, "error": ""}
+    assert [m.entry_id for m in _read(conn, "P25", "*", limit=1).mails()] == ["3"]
+    assert [m.entry_id for m in _read(conn, "P25", "Team/Q%2FA/*").mails()] == ["2"]
+    assert "'Gone' not found" in _read(conn, "P25", "Gone/*").progress()["error"]
     assert [m.entry_id for m in conn.fetch_mails("P25", "Team/Q%2FA")] == ["2"]
     with pytest.raises(ValueError, match="not found"):
         conn.fetch_mails("P25", "Gone")
@@ -946,7 +958,7 @@ def _same_name_stores() -> tuple[ComStore, ComStore, ComStore]:
 
 def test_com_pst_files_with_the_same_name_are_told_apart_by_path() -> None:
     conn, _ = _com(*_same_name_stores())
-    assert [m.entry_id for m in conn.fetch_mails("D:\\a\\Old.pst", "*")] == ["old"]
+    assert [m.entry_id for m in _read(conn, "D:\\a\\Old.pst", "*").mails()] == ["old"]
     assert [m.entry_id for m in conn.fetch_mails("D:\\a\\New.pst", "Inbox")] == ["new"]
     assert [e["store"] for e in conn.list_source_folders()] == ["me", "D:\\a\\New.pst"]
     # Never another mailbox's mail without saying so
@@ -962,8 +974,7 @@ def test_com_unreadable_store_is_an_error_not_an_empty_list(monkeypatch: pytest.
         raise RuntimeError("table refused")
 
     monkeypatch.setattr(folder, "GetTable", broken)
-    with pytest.raises(RuntimeError, match="could not be read"):
-        _com(store)[0].fetch_mails("P", "*")
+    assert "could not be read. A:" in _read(_com(store)[0], "P", "*").progress()["error"]
 
 
 def test_source_chosen_by_path_survives_a_reload(tmp_path: Path) -> None:
@@ -976,3 +987,80 @@ def test_source_chosen_by_path_survives_a_reload(tmp_path: Path) -> None:
         paths = ws.get_full_state(force_refresh_mails=True)["file_paths"]
         assert (paths["source_store_name"], paths["source_folder_path"]) == ("D:\\a\\Old.pst", "*")
         assert paths["source_file_path"] == "D:\\a\\Old.pst"
+
+
+def test_large_source_is_read_in_the_background(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source_reader, "FIRST_RESULT_WAIT_S", 0.05)
+    ws, fake = _ws(tmp_path)
+    for i in range(8):
+        fake.add_mail(f"m{i}", "", f"2026-01-0{i + 1} 10:00", folder=f"T/F{i}", store="Work")
+    gate = threading.Event()
+    real, walks = fake.read_mail_folders, []
+
+    def read(store: str, paths: list[str], limit: int) -> Any:
+        if "T/F7" in paths:
+            assert gate.wait(5)
+        return real(store, paths, limit)
+
+    monkeypatch.setattr(fake, "read_mail_folders", read)
+    real_list = fake.list_mail_folders
+    monkeypatch.setattr(fake, "list_mail_folders", lambda s: (walks.append(s), real_list(s))[1])
+    cfg = ws.storage_config
+    cfg.source_folders = [SourceFolderConfig(store="Work", path="T/*")]
+    ws.save_storage(cfg)
+
+    first = ws.get_full_state()
+    assert first["source_progress"]["finished"] is False
+    assert first["source_progress"]["total"] == 8
+    gate.set()
+    assert ws._reader is not None and ws._reader.finished.wait(5)
+    # Following the progress starts nothing anew and returns the rest
+    last = ws.get_edit_state()
+    assert last["source_progress"]["finished"] is True
+    assert [m["entry_id"] for m in last["mails"]] == [f"m{i}" for i in range(7, -1, -1)]
+    assert walks == ["Work"]
+
+
+def test_switching_the_source_does_not_check_the_stores_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("a", "", "2026-01-01 10:00", folder="T", store="Work")
+    ws.get_full_state()
+    calls: list[str] = []
+    monkeypatch.setattr(fake, "list_stores", lambda: calls.append("stores"))
+    cfg = ws.storage_config
+    cfg.source_folders = [SourceFolderConfig(store="Work", path="T")]
+    ws.save_storage(cfg)
+    assert [m["entry_id"] for m in ws.get_edit_state()["mails"]] == ["a"]
+    assert calls == []
+
+
+def test_leaving_a_large_source_stops_reading_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source_reader, "FIRST_RESULT_WAIT_S", 0.05)
+    ws, fake = _ws(tmp_path)
+    fake.add_mail("main", "", "2026-01-01 10:00")
+    for i in range(6):
+        fake.add_mail(f"m{i}", "", "2026-01-01 10:00", folder=f"F{i}", store="Work")
+    gate, reads = threading.Event(), []
+
+    def read(store: str, paths: list[str], limit: int) -> Any:
+        reads.append(paths)
+        assert gate.wait(5)
+        return [], []
+
+    monkeypatch.setattr(fake, "read_mail_folders", read)
+    cfg = ws.storage_config
+    cfg.source_folders = [SourceFolderConfig(store="Work", path="*")]
+    ws.save_storage(cfg)
+    ws.get_full_state()
+    reader = ws._reader
+    assert reader is not None
+
+    cfg = ws.storage_config
+    cfg.source_folders = [SourceFolderConfig(store="me@c.com", path="Inbox")]
+    ws.save_storage(cfg)
+    state = ws.get_edit_state()
+    assert [m["entry_id"] for m in state["mails"]] == ["main"]
+    assert state["source_progress"] is None
+    gate.set()
+    assert reader.finished.wait(5)
+    assert len(reads) == 1
