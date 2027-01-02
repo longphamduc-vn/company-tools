@@ -60,8 +60,9 @@ def _part(type_member: str, kind: int, value_member: str = "") -> Any:
     """A RuleCondition/RuleAction that has exactly the documented members."""
     stored = "_folder" if value_member == "Folder" else value_member
     members = [type_member, "_enabled", *([stored] if stored else [])]
-    if kind == 41:
-        members += ["FlagTo", "MarkInterval"]
+    is_flag = type_member == "ActionType" and kind == 29
+    if is_flag:
+        members += ["_flag_to", "_interval"]
 
     class Part:
         __slots__ = tuple(members)
@@ -82,6 +83,18 @@ def _part(type_member: str, kind: int, value_member: str = "") -> Any:
                 # Folders are references into the PST, not part of the rule
                 setattr(clone, m, getattr(self, m) if m == "_folder" else copy.deepcopy(getattr(self, m), memo))
             return clone
+
+    if is_flag:
+
+        def flag_property(name: str) -> property:
+            def put(self: Any, value: Any) -> None:
+                # Assumed to behave like Folder: ignored while the action is off
+                if self._enabled:
+                    setattr(self, name, value)
+
+            return property(lambda self: getattr(self, name), put)
+
+        Part.FlagTo, Part.MarkInterval = flag_property("_flag_to"), flag_property("_interval")  # type: ignore[attr-defined]
 
     if value_member == "Folder":
 
@@ -108,8 +121,8 @@ def _part(type_member: str, kind: int, value_member: str = "") -> Any:
     part._enabled = False
     if value_member:
         setattr(part, stored, Recipients() if value_member == "Recipients" else None)
-    if kind == 41:
-        part.FlagTo, part.MarkInterval = "", 0
+    if is_flag:
+        part._flag_to, part._interval = "", 0
     return part
 
 
@@ -145,7 +158,7 @@ class RuleActions(_Collection):
     def __init__(self) -> None:
         for name, kind, value in (
             ("MoveToFolder", 1, "Folder"), ("CopyToFolder", 5, "Folder"), ("AssignToCategory", 2, "Categories"),
-            ("MarkAsTask", 41, ""), ("Stop", 21, ""), ("Delete", 3, ""),
+            ("MarkAsTask", 29, ""), ("Stop", 21, ""), ("Delete", 3, ""),
         ):
             setattr(self, name, _part("ActionType", kind, value))
 
@@ -495,7 +508,8 @@ tree:
     assert a.Conditions.Subject.Text == ["x", "y"]
     assert a.Exceptions.Body.Text == ["no"] and a.Exceptions.RecipientAddress.Enabled
     assert a.Actions.MoveToFolder.Folder.Name == "A" and a.Actions.Stop.Enabled and a.Enabled
-    assert a.Actions.AssignToCategory.Categories == ["Red"] and a.Actions.MarkAsTask.MarkInterval == 4
+    assert a.Actions.AssignToCategory.Categories == ["Red"]
+    assert (a.Actions.MarkAsTask.MarkInterval, a.Actions.MarkAsTask.FlagTo) == (4, "Follow up")
     assert b.Actions.CopyToFolder.Enabled and not b.Actions.MoveToFolder.Enabled
     assert b.Conditions.SenderAddress.Address == ["@b.c"]
 
@@ -512,6 +526,26 @@ def test_rejected_rule_names_the_step_and_shows_outlooks_own_text(tmp_path: Path
     res = apply(ws)
     assert res["errors"] == ["[MRS:A]: turn the rule on: Invalid conditions."]
     assert ns.server.saves == 0
+
+
+def test_rules_never_go_to_a_mailbox_when_the_pst_cannot_be_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws, ns = make_ws(tmp_path, AB)
+    assert "Target: 'Work' (D:\\pst\\Work.pst)" in apply(ws)["message"]
+    saves = ns.server.saves
+
+    def blocked(name: str, path: str) -> Any:
+        raise RuntimeError("blocked by policy")
+
+    monkeypatch.setattr(ws.get_connector(), "create_and_mount_store", blocked)
+    cfg = ws.storage_config
+    cfg.store_policy.base_dir = str(tmp_path)
+    cfg.store_policy.active_store = StoreRef(name="me@c.com", path="C:\\me.ost")
+    ws.save_storage(cfg)
+    assert "blocked by policy" in outlook_rules.get_preview(ws)["warnings"][0]
+    res = apply(ws)
+    assert not res["ok"] and "blocked by policy" in res["message"] and ns.server.saves == saves
 
 
 def test_parts_outlook_adds_by_itself_are_accepted_and_named(tmp_path: Path) -> None:
@@ -547,6 +581,7 @@ def test_mailbox_as_target_is_pointed_out_and_never_chosen_automatically(tmp_pat
     ws, ns = make_ws(tmp_path, rules_yaml(A='"a@b.c"'))
     assert not any("not a PST" in w for w in outlook_rules.get_preview(ws)["warnings"])
     cfg = ws.storage_config
+    cfg.store_policy.auto_create_pst = False
     cfg.store_policy.active_store = StoreRef(name="me@c.com", path="C:\\me.ost")
     ws.save_storage(cfg)
     assert any("'me@c.com' is a mailbox, not a PST" in w for w in outlook_rules.get_preview(ws)["warnings"])

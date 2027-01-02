@@ -234,6 +234,19 @@ def _load_context(ws: "WorkspaceManager") -> _Context:
     )
 
 
+def _ensure_target(ws: "WorkspaceManager") -> str:
+    """Make sure a PST is the target before rules are written; returns the reason when that failed."""
+    try:
+        ws.ensure_target_pst(ws.get_connector().list_stores())
+    except Exception as exc:
+        return str(exc)
+    return ""
+
+
+def _target_text(ctx: _Context) -> str:
+    return f"'{ctx.target_name}' ({ctx.target_path})" if ctx.target_path else f"'{ctx.target_name}'"
+
+
 def _read_actual(conn: Any) -> tuple[bool, str, list[dict[str, Any]]]:
     try:
         rules = conn.read_managed_rules()
@@ -425,6 +438,7 @@ def _describe(rule: dict[str, Any]) -> list[str]:
 
 
 def get_preview(ws: "WorkspaceManager") -> dict[str, Any]:
+    target_problem = _ensure_target(ws)
     ctx = _load_context(ws)
     supported, message, actual = _read_actual(ctx.conn)
     unsupported = [
@@ -470,6 +484,8 @@ def get_preview(ws: "WorkspaceManager") -> dict[str, Any]:
         add("remove", rule["name"], _owner_folder(rule["name"], snapshot), [reason])
 
     warnings = list(ctx.warnings)
+    if target_problem:
+        warnings.insert(0, target_problem)
     if not ctx.target_name:
         warnings.append(
             "No active PST is selected, so the rules cannot be applied. Create or choose one in Stores & Rescue."
@@ -494,7 +510,8 @@ def get_preview(ws: "WorkspaceManager") -> dict[str, Any]:
         warnings.append("Applying moves the rules of this app above your own Outlook rules.")
     return {
         "supported": True,
-        "message": f"{len(changes)} change(s) to apply." if changes else "Outlook already matches the YAML rules.",
+        "message": (f"{len(changes)} change(s) to apply." if changes else "Outlook already matches the YAML rules.")
+        + (f" Target: {_target_text(ctx)}." if ctx.target_name else ""),
         "changes": changes,
         "unsupported": unsupported,
         "warnings": warnings,
@@ -518,6 +535,9 @@ def apply_rules(ws: "WorkspaceManager", token: str) -> dict[str, Any]:
         if not supported:
             return result(False, message, [message])
         # Re-opens an existing PST; raises when the file is gone instead of creating it
+        problem = _ensure_target(ws)
+        if problem:
+            return result(False, problem, [problem])
         ws.ensure_active_store_attached()
         ctx = _load_context(ws)
         supported, message, actual = _read_actual(ctx.conn)
@@ -547,7 +567,7 @@ def apply_rules(ws: "WorkspaceManager", token: str) -> dict[str, Any]:
         finish(outcome)
         if outcome["ok"]:
             skipped = len(ctx.plan["runner_only_rules"])
-            message = f"Applied {outcome['applied']} rule(s) to Outlook." + (
+            message = f"Applied {outcome['applied']} rule(s) to Outlook. Target: {_target_text(ctx)}." + (
                 f" {skipped} YAML rule(s) cannot be created in Outlook." if skipped else ""
             )
             added = sorted({x for rule in outcome["rules"] for x in rule["other"]})

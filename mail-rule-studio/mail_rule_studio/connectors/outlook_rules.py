@@ -31,8 +31,9 @@ PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
 # olRuleConditionType values this app writes: From, Subject, Body, MessageHeader, RecipientAddress, SenderAddress,
 # HasAttachment. 27/28 (local/other machine) are set by Outlook itself on client-side rules.
 KNOWN_CONDITION_TYPES = {1, 2, 13, 15, 16, 17, 20, 27, 28}
-# olRuleActionType values this app writes: MoveToFolder, AssignToCategory, CopyToFolder, Stop, MarkAsTask
-KNOWN_ACTION_TYPES = {1, 2, 5, 21, 41}
+# olRuleActionType values this app writes: MoveToFolder, AssignToCategory, CopyToFolder, Stop, MarkAsTask.
+# MarkAsTask is documented as 41, but Outlook reports 29.
+KNOWN_ACTION_TYPES = {1, 2, 5, 21, 29, 41}
 
 # Names for messages, from olRuleConditionType and olRuleActionType
 CONDITION_NAMES = {
@@ -245,9 +246,12 @@ def _create_rule(rules: Any, wanted: dict[str, Any], folder: Any) -> Any:
     if actions["flag"]:
         with _step("flag"):
             task = rule.Actions.MarkAsTask
+            # Enabled first, like the folder: values set while it is off leave a rule marked "(Error)"
+            task.Enabled = True
             task.MarkInterval = OL_MARK_NO_DATE
             task.FlagTo = "Follow up"
-            task.Enabled = True
+            if int(task.MarkInterval) != OL_MARK_NO_DATE or not task.FlagTo:
+                raise ValueError("Outlook did not accept the flag settings")
     with _step("stop processing"):
         rule.Actions.Stop.Enabled = True
     with _step("turn the rule on"):
