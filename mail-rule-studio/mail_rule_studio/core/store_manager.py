@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 from datetime import datetime
@@ -86,14 +87,34 @@ def find_year_store_file(policy: StorePolicy, year: Optional[int] = None) -> str
     return ""
 
 
+def same_file(a: str, b: str) -> bool:
+    return bool(a.strip() and b.strip()) and (
+        ntpath.normcase(ntpath.normpath(a.strip())) == ntpath.normcase(ntpath.normpath(b.strip()))
+    )
+
+
+def find_configured_store(ref: Optional[StoreRef], stores: list[StoreHealthInfo]) -> Optional[StoreHealthInfo]:
+    """The open store that `ref` means. A PST is known by its file, because Outlook names many of them alike."""
+    if ref is None:
+        return None
+    for store in stores:
+        if same_file(store.file_path, ref.path):
+            return store
+    name = ref.name.strip().casefold()
+    is_pst = ref.path.strip().lower().endswith(".pst")
+    named = [
+        s for s in stores if name and s.name.strip().casefold() == name and not (is_pst and s.file_path.strip())
+    ]
+    return named[0] if len(named) == 1 else None
+
+
 def evaluate_store_health(
     raw_stores: list[StoreHealthInfo],
     config: StorageLocalConfig,
 ) -> list[StoreHealthInfo]:
     """Enrich connector-reported stores with active flag, usage %, thresholds, and scanpst hints."""
     policy = config.store_policy
-    active_name = (policy.active_store.name if policy.active_store else "").strip().lower()
-    active_path = (policy.active_store.path if policy.active_store else "").strip().lower()
+    active = find_configured_store(policy.active_store, raw_stores)
     max_gb = max(policy.max_size_gb, 0.5)
     warn_pct = policy.warn_ratio * 100.0
 
@@ -103,10 +124,7 @@ def evaluate_store_health(
         item.max_size_gb = max_gb
         item.size_gb = round(item.size_bytes / (1024**3), 2) if item.size_bytes > 0 else round(item.size_gb, 2)
         item.usage_pct = round((item.size_gb / max_gb) * 100.0, 1) if max_gb > 0 else 0.0
-        item.is_active = bool(
-            (active_name and item.name.strip().lower() == active_name)
-            or (active_path and item.file_path.strip().lower() == active_path)
-        )
+        item.is_active = s is active
         if item.status == "error":
             item.scanpst_hint = item.scanpst_hint or find_scanpst_hint()
         elif item.store_type in ("pst", "sandbox"):
@@ -131,7 +149,7 @@ def scan_disk_pst_files(base_dir: str, mounted_stores: list[StoreHealthInfo]) ->
         for s in mounted_stores
         if s.file_path
     }
-    mounted_names = {s.name.strip().lower() for s in mounted_stores if s.name}
+    mounted_names = {s.name.strip().lower() for s in mounted_stores if s.name and not s.file_path}
 
     found: list[dict[str, object]] = []
     try:
@@ -180,12 +198,17 @@ def record_rotation_in_config(
     """Update StorageLocalConfig after rotating to a brand-new PST store."""
     updated = config.model_copy(deep=True)
     old = updated.store_policy.active_store
-    if old is not None and old.name.lower() != new_store_name.lower():
+    if old is not None and not (
+        same_file(old.path, new_store_path) if old.path and new_store_path else old.name.lower() == new_store_name.lower()
+    ):
         archived = old.model_copy(deep=True)
         archived.status = "corrupted_replaced" if mark_old_corrupted else "archived"
         archived.notes = reason
         # Avoid duplicates in archive_stores
-        if not any(a.name.lower() == archived.name.lower() for a in updated.archive_stores):
+        if not any(
+            same_file(a.path, archived.path) if a.path and archived.path else a.name.lower() == archived.name.lower()
+            for a in updated.archive_stores
+        ):
             updated.archive_stores.insert(0, archived)
 
     updated.store_policy.active_store = StoreRef(

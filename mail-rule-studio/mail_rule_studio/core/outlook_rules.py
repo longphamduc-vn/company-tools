@@ -558,7 +558,7 @@ def apply_rules(ws: "WorkspaceManager", token: str) -> dict[str, Any]:
         try:
             with ws.outlook_first():
                 outcome = ctx.conn.apply_managed_rules(
-                    ctx.plan["compiled_rules"], ctx.target_name, ctx.root_subfolder
+                    ctx.plan["compiled_rules"], ws.active_store_address(), ctx.root_subfolder
                 )
         except OperationPendingError as exc:
             exc.future.add_done_callback(lambda fut: None if fut.exception() else finish(fut.result()))
@@ -689,15 +689,18 @@ class SandboxRulesMixin:
     def apply_managed_rules(
         self, compiled: list[dict[str, Any]], target_store_name: str, root_subfolder: str
     ) -> dict[str, Any]:
-        store = next((s for s in self.list_stores() if s.name.lower() == target_store_name.lower()), None)  # type: ignore[attr-defined]
+        wanted = target_store_name.lower()
+        stores = self.list_stores()  # type: ignore[attr-defined]
+        store = next((s for s in stores if wanted in (s.name.lower(), s.file_path.lower())), None)
+        store_name = store.name if store else target_store_name
         errors: list[str] = []
         staged: list[dict[str, Any]] = []
         for order, item in enumerate(compiled, start=1):
             try:
-                rule = desired_rule(item, order, target_store_name, store.file_path if store else "", root_subfolder)
+                rule = desired_rule(item, order, store_name, store.file_path if store else "", root_subfolder)
                 target = rule["actions"]["move_to"] or rule["actions"]["copy_to"]
                 if target:
-                    self.ensure_folder_path(target_store_name, target["path"])  # type: ignore[attr-defined]
+                    self.ensure_folder_path(store_name, target["path"])  # type: ignore[attr-defined]
                 staged.append(rule)
             except Exception as exc:
                 errors.append(f"{item['rule_name']}: {exc}")

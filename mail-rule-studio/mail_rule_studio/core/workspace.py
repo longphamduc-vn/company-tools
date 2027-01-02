@@ -46,12 +46,13 @@ from .store_manager import (
     default_pst_base_dir,
     detect_year_rollover_needed,
     evaluate_store_health,
+    find_configured_store,
     find_year_store_file,
     record_rotation_in_config,
     scan_disk_pst_files,
     suggest_next_store,
 )
-from .year_split import YearSplitManager
+from .year_split import YearSplitManager, store_address
 from .yaml_store import (
     add_folder,
     apply_import_yaml,
@@ -397,27 +398,12 @@ class WorkspaceManager:
 
             # Fill an empty active_store, or one left over from the sandbox
             active_ref = cfg.store_policy.active_store
-            by_path = next(
-                (
-                    s
-                    for s in stores
-                    if active_ref
-                    and active_ref.path
-                    and s.file_path.strip().lower() == active_ref.path.strip().lower()
-                ),
-                None,
-            )
-            if active_ref and by_path and active_ref.name.strip().lower() not in valid_store_names:
+            open_store = find_configured_store(active_ref, stores)
+            if active_ref and open_store and active_ref.name != open_store.name:
                 # Same file, renamed in Outlook
-                active_ref.name = by_path.name
+                active_ref.name = open_store.name
                 changed = True
-            active_valid = bool(
-                active_ref
-                and (
-                    active_ref.name.strip().lower() in valid_store_names
-                    or (active_ref.path and active_ref.path.strip().lower() in valid_store_paths)
-                )
-            )
+            active_valid = open_store is not None
             # A chosen PST that is merely unmounted must never be swapped for another store
             keep_unmounted = bool(active_ref and active_ref.path.lower().endswith(".pst") and not demo_leftover)
             if not active_valid and not keep_unmounted:
@@ -569,15 +555,7 @@ class WorkspaceManager:
         conn = self.get_connector()
         if not conn.get_status().get("connected"):
             return None
-        mounted = conn.list_stores()
-        want_name = active.name.strip().lower()
-        want_path = active.path.strip().lower()
-        already = any(
-            s.name.strip().lower() == want_name
-            or (s.file_path and s.file_path.strip().lower() == want_path)
-            for s in mounted
-        )
-        if already:
+        if find_configured_store(active, conn.list_stores()):
             return None
         if not Path(active.path).is_file():
             raise MissingStoreFileError(
@@ -598,11 +576,13 @@ class WorkspaceManager:
         return conn.create_and_mount_store(name, path)
 
     def _active_store_is_mounted(self, stores: list[Any]) -> bool:
-        active = self.storage_config.store_policy.active_store
-        if active is None:
-            return False
-        name, path = active.name.strip().lower(), active.path.strip().lower()
-        return any(s.name.strip().lower() == name or (path and s.file_path.strip().lower() == path) for s in stores)
+        return find_configured_store(self.storage_config.store_policy.active_store, stores) is not None
+
+    def active_store_address(self) -> str:
+        """What to call the active store in Outlook calls; its name alone may belong to several files."""
+        stores = self.get_connector().list_stores()
+        store = find_configured_store(self.storage_config.store_policy.active_store, stores)
+        return store_address(store, stores) if store else self.active_store_name()
 
     def _load_details(self, mails: list[MailMessage]) -> None:
         fetched = self.get_connector().load_mail_details(mails)
@@ -703,7 +683,7 @@ class WorkspaceManager:
 
         provisioned: list[str] = []
         if provision_folders:
-            provisioned = self.provision_active_store_folders(store_name=mounted.name)
+            provisioned = self.provision_active_store_folders(store_name=store_address(mounted, conn.list_stores()))
 
         return {
             "store": mounted.model_dump(),
@@ -792,10 +772,9 @@ class WorkspaceManager:
             self._auto_create_failure = (path, message)
             raise ValueError(message) from exc
         self._auto_create_failure = None
-        store_name = result["store"]["name"]
         done = f"{'Opened' if existing else 'Created'} '{path}' and set it as the target for your mail."
         try:
-            self.provision_active_store_folders(store_name=store_name)
+            self.provision_active_store_folders(store_name=self.active_store_address())
         except Exception as exc:
             done += f" Its folders could not be created yet: {exc}"
         return done
@@ -1675,7 +1654,7 @@ class WorkspaceManager:
             self.ensure_active_store_attached()
         eff_doc, _ = self.effective_doc()
         conn = self.get_connector()
-        target_store = store_name or self.active_store_name()
+        target_store = store_name or self.active_store_address()
         root_sub = self.active_root_subfolder()
         paths = [node.remapped_folder or fpath for fpath, node, _, _ in iter_tree(eff_doc.tree) if node.enabled]
         with self.outlook_first():
@@ -1715,7 +1694,7 @@ class WorkspaceManager:
         self.save_storage(updated_cfg)
 
         # 3. Provision 100% of YAML folder tree in the new PST store
-        provisioned = self.provision_active_store_folders(store_name=mounted.name)
+        provisioned = self.provision_active_store_folders(store_name=self.active_store_address())
 
         return {
             "new_store": mounted.model_dump(),
